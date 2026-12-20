@@ -9,6 +9,8 @@
 #include "core/host.h"
 
 namespace tvr::guest {
+std::uint32_t silk_rgb();
+bool silk_known();  // 0.6.11: silk_rgb told by the game this run (else its first value, white)
 
 // A hook at a guest address, run before the instruction there (the runtime's hooks::install_at). `fn` returns true
 // to return from the hooked function at once (r0 as it set), false to run it.

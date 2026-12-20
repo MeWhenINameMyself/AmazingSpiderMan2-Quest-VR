@@ -87,6 +87,8 @@ struct Scene {
     std::vector<Ball> b;  // his own hands as the game drew them
     bool flip_x = false, flip_y = false;  // how the scene's depth copy lies against the eye's picture
     bool nan = false;
+    float rough = 0;  // 0.6.5: metres the surfaces are off flat, either way, another each time they are looked at
+    mutable unsigned seed = 1;
 };
 
 constexpr float kNearU = 5.0f, kFarU = 100000.0f, kScale = 100.0f;  // the game's projection (game units)
@@ -135,6 +137,10 @@ float draw_depth(const Scene& sc, const DepthSpace& d, float u, float v) {
         if (t > 0.01f) best = std::min(best, t);
     }
     if (best > 1e8f) return 1.0f;  // nothing drawn
+    if (sc.rough > 0) {
+        sc.seed = sc.seed * 1664525u + 1013904223u;
+        best += sc.rough * (static_cast<float>(sc.seed >> 16) / 32767.5f - 1.0f);
+    }
     const float vz = -best * kScale;
     const float ndc = (d.p22 * vz + d.p23) / (d.p32 * vz + d.p33);
     float w = std::min(std::max(ndc * 0.5f + 0.5f, 0.0f), 0.9999999f);
@@ -165,12 +171,14 @@ struct Run {
     float back = -0.1f;  // fingers bent back at most this far (set_back_bend: tasm2vr.cpp's -0.1, session 16)
     std::vector<tvr::BodyCapsule> body;  // his posed limbs as tasm2vr's overlay_body gives them (0.6.0)
     tvr::WorldFromRoom world;  // the room in the game's world this frame (0.6.0: first person)
+    float dt = 1.0f / 72.0f;   // seconds a frame (0.6.5)
+    bool held = false;         // 0.6.5: the right hand's place is the world's (a hold on a wall)
 
     void frame() {
         ov.set_back_bend(back);
         for (int h = 0; h < 2; h++) {
             shown[h] = tracked[h];
-            ov.touch_adjust(h, shown[h]);  // the main loop (before the game's frame)
+            ov.touch_adjust(h, shown[h], dt, held && h == 1);  // the main loop (before the game's frame)
         }
         OverlayFrame f;
         for (int h = 0; h < 2; h++) f.hand[h] = tracked[h];
@@ -716,6 +724,261 @@ void test_no_implied_on_floor() {
     check(r.ov.solids_at(1).n == 1 && !r.ov.solids_at(1).implied, what);
 }
 
+// ---- 0.6.5: the hand against the world without jumps (vr/touch_ease.h), at the 30 pictures a second the owner's headset drew
+// in a fight. Each case fails on 0.6.4's touch (noted: what it gave).
+
+// The wall before the right palm as he sees it, his own drawn hand in front of it; the hand `into` metres in it.
+struct AtWall {
+    static constexpr float kWall = -0.45f;
+    Run r;
+    Vec3 last{0, 0, 0};
+    float step = 0;  // metres the drawn hand moved against the controller in the last frame
+    explicit AtWall(bool there = true) {
+        r.eye = eye_looking({0, 0, 0}, 0);
+        r.dt = 1.0f / 30.0f;
+        if (there) wall(true);
+    }
+    void wall(bool there) {
+        r.sc.s.clear();
+        if (there) r.sc.s.push_back({{0, 0, kWall}, {0, 0, 1}});
+    }
+    void at(float into) { r.tracked[1] = hand(1, {0.12f, -0.12f, kWall + 0.013f - into}, {0, 1, 0}, {0, 0, 1}, 0.0f); }
+    void frame() {
+        Vec3 w, f, b;
+        if (r.shown[1].valid) {
+            wrist_frame(r.shown[1], 1, w, f, b);
+            r.sc.b.assign(1, Ball{w + f * 0.06f, 0.045f});
+        }
+        r.frame();
+        step = quest::length(r.ov.push_of(1) - last);
+        last = r.ov.push_of(1);
+    }
+    float skin() {  // the palm's skin before the wall (metres; below 0 in it)
+        Vec3 w, f, b;
+        wrist_frame(r.shown[1], 1, w, f, b);
+        return (w - b * 0.013f).z - kWall;
+    }
+};
+
+void test_rough_wall() {
+    AtWall a;
+    a.r.sc.rough = 0.010f;  // bricks, a window's frame
+    a.at(0.03f);
+    float most = 0;
+    double sum = 0;
+    for (int i = 0; i < 90; i++) {
+        a.frame();
+        if (i < 15) continue;
+        most = std::max(most, a.step);
+        sum += a.step * a.step;
+    }
+    char what[200];
+    const double rms = std::sqrt(sum / 75);
+    std::snprintf(what, sizeof what, "rough wall: the resting hand moves %.2f mm a frame, %.2f at most (0.6.4: 0.91, 2.2)", rms * 1000,
+                  most * 1000);
+    std::printf("  %s\n", what);
+    check(rms < 0.0005 && most < 0.0015f, what);
+    check(a.r.started[1] == 1, "rough wall: one tick");
+}
+
+void test_missing_answers() {
+    AtWall a;
+    a.at(0.06f);
+    float most = 0, deep = 1;
+    for (int i = 0; i < 60; i++) {
+        a.wall(i < 10 || i % 7 != 0);  // now and then an answer with no surface in it
+        a.frame();
+        if (i < 14) continue;
+        most = std::max(most, a.step);
+        deep = std::min(deep, a.skin());
+    }
+    char what[200];
+    std::snprintf(what, sizeof what, "missing answers: the hand moves %.1f mm in a frame at most, its palm %.1f mm before the wall at "
+                  "least (0.6.4: 42, 18 in it)", most * 1000, deep * 1000);
+    std::printf("  %s\n", what);
+    check(most < 0.002f && deep > 0.003f, what);
+    check(a.r.started[1] == 1, "missing answers: one tick");
+}
+
+void test_flash() {
+    // a fight: for one answer something is there with the hand 20 cm in it
+    AtWall a(false);
+    a.at(0.20f);
+    float most = 0;
+    for (int i = 0; i < 30; i++) {
+        a.wall(i == 10 || i == 20);
+        a.frame();
+        most = std::max(most, quest::length(a.r.ov.push_of(1)));
+    }
+    char what[200];
+    std::snprintf(what, sizeof what, "flash: the hand stays at the controller (%.0f mm off at most; 0.6.4: 224)", most * 1000);
+    std::printf("  %s\n", what);
+    check(most < 0.001f, what);
+    check(a.r.started[1] == 0, "flash: no tick");
+}
+
+void test_found_late() {
+    // a surface that shows itself with the hand 10 cm in it: out of it over a few frames
+    AtWall a(false);
+    a.at(0.10f);
+    for (int i = 0; i < 5; i++) a.frame();
+    a.wall(true);
+    float most = 0, push = 0;
+    int in = 0;
+    for (int i = 0; i < 15; i++) {
+        a.frame();
+        most = std::max(most, a.step);
+        push = quest::length(a.r.ov.push_of(1));
+        if (a.skin() < 0.002f) in = i;
+    }
+    char what[200];
+    std::snprintf(what, sizeof what, "found late: the hand moves %.0f mm in a frame at most, out of the wall after %d frames, %.0f mm in "
+                  "all (0.6.4: 124 in one)", most * 1000, in + 1, push * 1000);
+    std::printf("  %s\n", what);
+    check(most < 0.45f * push && in < 10 && a.skin() > 0.003f, what);
+}
+
+void test_no_lag() {
+    // a punch in free air: the drawn hand IS the controller's; a hand put to a wall it knows stops at it in the same frame
+    AtWall a(false);
+    float off = 0;
+    for (int i = 0; i < 30; i++) {
+        a.at(-0.30f + 0.20f * static_cast<float>(i % 5));  // 6 m/s
+        a.frame();
+        off = std::max(off, quest::length(a.r.shown[1].grip.position - a.r.tracked[1].grip.position));
+    }
+    check(off == 0.0f, "no lag: a punch in free air is the controller's to the bit");
+    AtWall b;
+    float deep = 1;
+    for (int i = 0; i < 24; i++) {
+        b.at(std::min(-0.20f + 0.05f * static_cast<float>(i), 0.12f));  // 1.5 m/s, then 12 cm in
+        b.frame();
+        deep = std::min(deep, b.skin());
+    }
+    char what[160];
+    std::snprintf(what, sizeof what, "no lag: a hand put to a wall at 1.5 m/s is never in it (%.1f mm before it at least)", deep * 1000);
+    std::printf("  %s\n", what);
+    check(deep > 0.002f, what);
+}
+
+void test_pushed_through() {
+    // leaning on: 45 cm into the wall, 1 m/s; the hand stays on it (0.6.4 let it through at 30: 45 in it)
+    AtWall a;
+    float deep = 1, most = 0;
+    for (int i = 0; i < 40; i++) {
+        a.at(std::min(-0.05f + 0.033f * static_cast<float>(i), 0.45f));
+        const Vec3 was = a.r.shown[1].grip.position;
+        a.frame();
+        if (i < 4) continue;
+        deep = std::min(deep, a.skin());
+        most = std::max(most, quest::length(a.r.shown[1].grip.position - was));
+    }
+    char what[200];
+    std::snprintf(what, sizeof what, "pushed through: the palm %.1f mm before the wall at least, the hand %.0f mm in a frame at most", deep * 1000,
+                  most * 1000);
+    std::printf("  %s\n", what);
+    check(deep > 0.002f && most < 0.04f, what);
+}
+
+void test_enemy_comes() {
+    // an enemy walking into his hand at 1.5 m/s, 60 cm past it: never a wall to him, his hand held out 30 cm at most
+    AtWall a;
+    a.at(0.02f);
+    float most = 0, end = 0;
+    for (int i = 0; i < 30; i++) {
+        a.r.sc.s.clear();
+        a.r.sc.s.push_back({{0, 0, AtWall::kWall + std::min(0.05f * static_cast<float>(i), 0.60f)}, {0, 0, 1}});
+        a.frame();
+        end = quest::length(a.r.ov.push_of(1));
+        most = std::max(most, end);
+    }
+    char what[160];
+    std::snprintf(what, sizeof what, "an enemy walks in: the hand held out %.0f mm at most, then the controller's again (%.1f mm)", most * 1000,
+                  end * 1000);
+    std::printf("  %s\n", what);
+    check(most < 0.33f && end < 0.005f, what);
+}
+
+void test_turned_hand() {
+    // a fingertip on the wall as the wrist turns at 600 degrees a second: the push is the hand's own, never late
+    AtWall a;
+    float deep = 1;
+    for (int i = 0; i < 24; i++) {
+        const float t = 0.35f * std::fabs(static_cast<float>(i % 8) - 4.0f);  // 0 to 80 degrees and back
+        a.r.tracked[1] = hand(1, {0.12f, -0.12f, AtWall::kWall + 0.10f}, {0, std::cos(t), -std::sin(t)}, {0, std::sin(t), std::cos(t)}, 0.0f);
+        a.frame();
+        if (i < 8) continue;
+        Vec3 w, f, b;
+        wrist_frame(a.r.shown[1], 1, w, f, b);
+        for (float c : {0.06f, 0.10f}) deep = std::min(deep, (w + f * c).z - AtWall::kWall);
+    }
+    char what[160];
+    std::snprintf(what, sizeof what, "a turning wrist: the hand %.0f mm before the wall at least", deep * 1000);
+    std::printf("  %s\n", what);
+    check(deep > 0.0f, what);
+}
+
+void test_fingers_by_time() {
+    // his fingers come to rest on a floor in the same time at 30 pictures a second as at 72
+    float took[2] = {0, 0};
+    for (int k = 0; k < 2; k++) {
+        Run r;
+        r.dt = k == 0 ? 1.0f / 72.0f : 1.0f / 30.0f;
+        r.eye = eye_looking({0, 0, 0}, -0.7f);
+        r.tracked[1] = hand(1, {0.12f, -0.41f, -0.40f}, {0, -0.25f, -1}, {0, 1, -0.25f}, 0.15f);
+        r.sc.s.push_back({{0, -0.45f, 0}, {0, 1, 0}});
+        float seen[200], end = 0;
+        const int n = static_cast<int>(1.6f / r.dt);
+        for (int i = 0; i < n; i++) {
+            r.frame();
+            end = seen[i] = r.shown[1].curl[2];
+        }
+        for (int i = 0; i < n; i++)
+            if (std::fabs(seen[i] - end) > 0.15f * std::fabs(end - 0.15f) + 0.01f) took[k] = static_cast<float>(i + 1) * r.dt;
+    }
+    char what[160];
+    std::snprintf(what, sizeof what, "fingers: on the floor in %.2f s at 72 a second, %.2f at 30", took[0], took[1]);
+    std::printf("  %s\n", what);
+    check(took[0] > 0.02f && std::fabs(took[0] - took[1]) < 0.10f, what);
+}
+
+void test_held() {
+    // a hand whose place is the world's (a hold on a wall): no surface moves it, and what was drawn of one goes over some frames
+    AtWall a;
+    a.at(0.06f);
+    for (int i = 0; i < 12; i++) a.frame();
+    const float was = quest::length(a.r.ov.push_of(1));
+    a.r.held = true;
+    float most = 0;
+    for (int i = 0; i < 12; i++) {
+        a.frame();
+        most = std::max(most, a.step);
+    }
+    check(was > 0.05f && most < 0.45f * was, "held: let go of the surface over some frames");
+    check(quest::length(a.r.shown[1].grip.position - a.r.tracked[1].grip.position) < 1e-4f, "held: the hand where it was given");
+    check(!a.r.last.touching[1], "held: no touch felt from the surfaces");
+}
+
+void test_own_fingers() {
+    tvr::OwnFingers o;
+    const float pose[5] = {0.85f, 1, 1, 1, 1};
+    float most = 0, last = 0.3f;
+    bool same = true;
+    for (int i = 0; i < 20; i++) {
+        float c[5] = {0.3f, 0.3f, 0.3f, 0.3f, 0.3f};  // as a wall has them
+        o.step(i >= 5 && i < 12, pose, c, 1.0f / 30.0f);
+        if (i < 5) same = same && c[1] == 0.3f;
+        if (i == 7 || i == 11) same = same && c[1] == 1.0f;
+        most = std::max(most, std::fabs(c[1] - last));
+        last = c[1];
+    }
+    check(same, "own fingers: the wall's before, his own within 50 ms");
+    check(most < 0.55f && std::fabs(last - 0.3f) < 1e-6f, "own fingers: never in one frame (0.6.4: 0.70), and the wall's again");
+    float same_pose[5] = {0.85f, 1, 1, 1, 1};
+    o.step(true, pose, same_pose, 0.033f);
+    check(same_pose[1] == 1.0f, "own fingers: the same either way in free air");
+}
+
 void test_touch_off() {
     Run r;
     r.eye = eye_looking({0, 0, 0}, 0);
@@ -788,6 +1051,21 @@ void test_web_rays() {
         r.eye = eye_looking({0, 1.6f, 0}, 0.3f);
         const tvr::RayAnswer a = shoot(r, 1, {0.2f, 1.3f, -0.3f}, {0, 0.6f, -1}, false, asks);
         check(!a.hit && a.seen >= 4, "web ray: the sky is no hit");
+        // 0.6.5: and the picture shows it clear (most) of its reach: a "nothing" that may be trusted
+        char what[120];
+        std::snprintf(what, sizeof what, "web ray: the sky clear to %.1f of %.0f m", a.clear_to, tvr::kWebReach);
+        check(a.clear_to >= 0.7f * tvr::kWebReach, what);
+    }
+    {
+        // 0.6.5 (log 10: no web held on a building): shot up out of the top of the view, only its first metres are in the
+        // picture, all clear: that is no "nothing" (web_swing.h's nothing needs clear_to of most of the reach)
+        Run r;
+        r.eye = eye_looking({0, 1.6f, 0}, -0.1f);  // (looking down a little)
+        r.sc.s.push_back({{0, 0, -20}, {0, 0, 1}});  // a building 20 m off, its face high above the view
+        const tvr::RayAnswer a = shoot(r, 1, {0.2f, 1.3f, -0.3f}, {0, 1.0f, -1}, false, asks);
+        char what[160];
+        std::snprintf(what, sizeof what, "web ray: shot up out of the view: hit %d, seen %d, clear to %.1f m", a.hit, a.seen, a.clear_to);
+        check(!a.hit && a.seen >= 4 && a.clear_to < 0.7f * tvr::kWebReach && tvr::depth_heard(a) == tvr::Heard::kWaiting, what);
     }
     {
         Run r;  // a lamp 3 m ahead hides some of the shot from the eye, far behind it: not what the web meets
@@ -806,7 +1084,7 @@ void test_web_rays() {
         Run r;  // shot behind him: none of it in the picture, and said so
         r.eye = eye_looking({0, 1.6f, 0}, 0);
         const tvr::RayAnswer a = shoot(r, 0, {-0.2f, 1.3f, 0.1f}, {0, 0.3f, 1}, false, asks);
-        check(!a.hit && a.seen == 0, "web ray: behind him: not seen");
+        check(!a.hit && a.seen == 0 && a.clear_to == 0, "web ray: behind him: not seen");
     }
     {
         // the touch's own answers are the same with a web's points before them
@@ -827,10 +1105,172 @@ void test_web_rays() {
     }
 }
 
+// 0.6.6 (stereo39): the comfort vignette's ring (overlay.cpp kVignetteFs, the same sums): each eye is handed only its own
+// columns of the scene's picture, so the middles of the two pictures are two directions; the ring must lie about one
+// direction (the view's forward) in both eyes, and without a reach be what it was (the picture's own middle and edges).
+void test_vignette_ring() {
+    const auto d_at = [](const float span[4], const float ring[4], float u, float v, float d[2]) {  // the shader's d
+        d[0] = (span[0] + (span[1] - span[0]) * u - ring[0]) / ring[2];
+        d[1] = (span[2] + (span[3] - span[2]) * v - ring[1]) / ring[3];
+    };
+    const float none[2] = {0, 0};
+    // 1. no reach: (uv - 0.5) * 2, any picture
+    float worst_old = 0;
+    for (int i = 0; i < 200; i++) {
+        const float fov[4] = {-0.3f - 0.004f * i, 0.2f + 0.005f * i, 0.25f + 0.004f * i, -0.35f - 0.003f * i};
+        float span[4], ring[4], d[2];
+        tvr::vignette_ring(fov, none, span, ring);
+        for (int k = 0; k < 25; k++) {
+            const float u = 0.04f * k, v = 1.0f - 0.037f * k;
+            d_at(span, ring, u, v, d);
+            worst_old = std::max({worst_old, std::fabs(d[0] - (u - 0.5f) * 2.0f), std::fabs(d[1] - (v - 0.5f) * 2.0f)});
+        }
+    }
+    check(worst_old < 1e-4f, "vignette: no reach: the picture's own middle and edges, as until 0.6.5");
+    // 2. one camera frustum (tangents -2..2 across, -1.6..1.6 up), each eye handed its own columns of it
+    const float reach[2] = {2.0f, 1.6f};
+    const float eye_fov[2][4] = {{std::atan(-2.0f), std::atan(1.1f), std::atan(1.6f), std::atan(-1.6f)},
+                                 {std::atan(-1.1f), std::atan(2.0f), std::atan(1.6f), std::atan(-1.6f)}};
+    float worst_new = 0, worst_was = 0;
+    for (int k = 0; k < 400; k++) {
+        const float tx = -1.05f + 2.1f * static_cast<float>(k % 20) / 19.0f, ty = -1.5f + 3.0f * static_cast<float>(k / 20) / 19.0f;
+        float d_new[2][2], d_was[2][2];
+        for (int e = 0; e < 2; e++) {
+            float span[4], ring[4];
+            const float l = std::tan(eye_fov[e][0]), r = std::tan(eye_fov[e][1]);
+            const float u = (tx - l) / (r - l), v = (ty + 1.6f) / 3.2f;  // (where the direction is in that eye's picture)
+            tvr::vignette_ring(eye_fov[e], reach, span, ring);
+            d_at(span, ring, u, v, d_new[e]);
+            tvr::vignette_ring(eye_fov[e], none, span, ring);
+            d_at(span, ring, u, v, d_was[e]);
+        }
+        worst_new = std::max(worst_new, std::hypot(d_new[0][0] - d_new[1][0], d_new[0][1] - d_new[1][1]));
+        worst_was = std::max(worst_was, std::hypot(d_was[0][0] - d_was[1][0], d_was[0][1] - d_was[1][1]));
+    }
+    std::printf("vignette: a direction's place in the ring, left eye against right: %.6f apart (about each picture's own "
+                "middle: %.3f)\n", worst_new, worst_was);
+    check(worst_new < 1e-4f, "vignette: the same ring in both eyes");
+    check(worst_was > 0.3f, "vignette: (each picture's own middle: two rings)");
+    // 3. the whole picture with 0.6.4's reach: the ring as it was there
+    {
+        const float whole[4] = {std::atan(-2.0f), std::atan(2.0f), std::atan(1.6f), std::atan(-1.6f)};
+        float span[4], ring[4], d[2];
+        tvr::vignette_ring(whole, reach, span, ring);
+        float worst = 0;
+        for (int k = 0; k < 25; k++) {
+            const float u = 0.04f * k, v = 0.03f * k;
+            d_at(span, ring, u, v, d);
+            worst = std::max({worst, std::fabs(d[0] - (u - 0.5f) * 2.0f), std::fabs(d[1] - (v - 0.5f) * 2.0f)});
+        }
+        check(worst < 1e-4f, "vignette: 0.6.4's whole picture: the ring as it was");
+    }
+    // 4. no field of view: the texture's own 0..1
+    {
+        const float bad[4] = {std::nanf(""), 0.5f, 0.5f, -0.5f};
+        float span[4], ring[4];
+        tvr::vignette_ring(bad, reach, span, ring);
+        check(span[0] == 0 && span[1] == 1 && span[2] == 0 && span[3] == 1 && ring[0] == 0.5f && ring[2] == 0.5f,
+              "vignette: no field of view: about the picture's middle");
+    }
+}
+
 }  // namespace
 
+// 1.0.0 (session 74; the owner's video: an open hand's fingers "spread stiff, flat"): an open hand at rest has its fingers a
+// little bent, more from the first to the little one; they go flat as its palm is pushed out or it reaches, and on a wall.
+void test_open_hand() {
+    char what[240];
+    float rest[5], flat[5], on[5];
+    tvr::open_curls(0, 0, false, false, false, 0.0f, rest);
+    tvr::open_curls(0, 0, true, true, false, 0.0f, on);
+    tvr::open_curls(0, 0, false, false, false, 1.0f, flat);
+    std::snprintf(what, sizeof what, "open hand at rest: bent a little, more to the little finger (%.2f %.2f %.2f %.2f %.2f)",
+                  rest[0], rest[1], rest[2], rest[3], rest[4]);
+    check(rest[1] > 0.1f && rest[2] > rest[1] && rest[3] > rest[2] && rest[4] > rest[3] && rest[4] < 0.45f && rest[0] > 0.15f, what);
+    check(on[1] > rest[1] && on[0] > rest[0] && on[2] == rest[2], "  the finger on its trigger and the thumb on the stick more");
+    check(flat[0] < 0.125f && flat[1] < 0.01f && flat[2] < 0.055f && flat[4] < 0.055f, "  held out flat: 0.6.x's open hand");
+    {  // the way to the fist: never back, a fist at the end; the trigger bends the first finger only
+        bool mono = true;
+        float was[5] = {0, 0, 0, 0, 0};
+        for (int i = 0; i <= 20; i++) {
+            float c[5];
+            tvr::open_curls(i / 20.0f, 0, true, false, false, 0.3f, c);
+            for (int f = 0; f < 5; f++) mono = mono && c[f] >= was[f] - 1e-6f && c[f] <= 1.0f, was[f] = c[f];
+        }
+        check(mono && was[1] == 1.0f && was[2] == 1.0f && was[4] == 1.0f && was[0] >= 0.85f, "  the grip closes it to the fist, never back");
+        float c[5];
+        tvr::open_curls(0, 1.0f, true, false, false, 0.0f, c);
+        check(c[1] > 0.89f && c[2] == rest[2], "  the trigger bends the first finger alone");
+    }
+    // when it is flat: (the shoulder 18 cm out, 11 down, 6 ahead of the neck; a 56 cm arm; 72 frames a second)
+    const Vec3 sh{0.18f, -0.11f, -0.06f};
+    const float dt = 1.0f / 72.0f;
+    const auto settle = [&](Vec3 wrist, Vec3 palm) {
+        tvr::OpenHand o;
+        for (int i = 0; i < 72; i++) o.step(true, wrist, sh, palm, 0.56f, false, dt);
+        return o.flat;
+    };
+    const float idle = settle(sh + Vec3{0, -0.30f, -0.28f}, {-1, 0, 0}), hang = settle(sh + Vec3{0.05f, -0.55f, 0.0f}, {-1, 0, 0});
+    const float out = settle(sh + Vec3{0, 0.02f, -0.55f}, {0, -1, 0}), up = settle(sh + Vec3{0.1f, 0.53f, -0.1f}, {0, 0, -1});
+    std::snprintf(what, sizeof what, "open hand: at rest before him %.2f flat, hanging down %.2f; reaching ahead %.2f, up %.2f", idle, hang, out, up);
+    std::printf("  %s\n", what);
+    check(idle < 0.01f && hang < 0.05f && out > 0.7f && up > 0.7f, what);
+    {  // a palm pushed out at 2 m/s for 15 cm, then held: flat as it goes, at rest again after, no step over a finger's share
+        tvr::OpenHand o;
+        Vec3 at = sh + Vec3{-0.05f, 0.0f, -0.20f};
+        float most = 0, step = 0, was = 0, at_end = 0;
+        for (int i = 0; i < 100; i++) {
+            if (i >= 20 && i < 26) at.z -= 2.0f * dt;
+            o.step(true, at, sh, {0, 0, -1}, 0.56f, false, dt);
+            step = std::max(step, std::fabs(o.flat - was)), was = o.flat;
+            most = std::max(most, o.flat), at_end = o.flat;
+        }
+        std::snprintf(what, sizeof what, "open hand: a palm pushed out is flat (%.2f; %.2f a frame at most), at rest after (%.2f)", most, step, at_end);
+        std::printf("  %s\n", what);
+        check(most > 0.85f && step < 0.35f && at_end < 0.1f, what);
+        tvr::OpenHand b;  // drawn back at the same speed: at rest
+        at = sh + Vec3{-0.05f, 0.0f, -0.35f};
+        most = 0;
+        for (int i = 0; i < 26; i++) {
+            if (i >= 20) at.z += 2.0f * dt;
+            b.step(true, at, sh, {0, 0, -1}, 0.56f, false, dt);
+            most = std::max(most, b.flat);
+        }
+        tvr::OpenHand c;
+        c.step(true, Vec3{NAN, 0, 0}, sh, {0, 0, -1}, 0.56f, false, dt);
+        check(most < 0.01f && c.flat == 0.0f, "open hand: pulled back stays at rest; no controller, no NaN");
+    }
+    // a palm laid on a wall: the resting fingers lie on it as 0.6.x's flat ones did, the hand no further off it
+    float got[2][5], push[2];
+    for (int k = 0; k < 2; k++) {
+        Run r;
+        r.eye = eye_looking({0, 0, 0}, 0);
+        r.ov.set_back_bend(-0.1f);
+        const float wall = -0.45f;
+        r.sc.s.push_back({{0, 0, wall}, {0, 0, 1}});
+        r.tracked[1] = hand(1, {0.12f, -0.12f, wall + 0.005f}, {0, 1, 0}, {0, 0, 1}, 0.0f);
+        std::copy(k ? flat : rest, (k ? flat : rest) + 5, r.tracked[1].curl);
+        Vec3 w, f, b;
+        for (int i = 0; i < 60; i++) {
+            wrist_frame(r.shown[1], 1, w, f, b);
+            r.sc.b.assign(1, Ball{w + f * 0.06f, 0.045f});
+            r.frame();
+        }
+        std::copy(r.shown[1].curl, r.shown[1].curl + 5, got[k]);
+        push[k] = r.ov.push_of(1).z;
+    }
+    float off = 0;
+    for (int f = 1; f < 5; f++) off = std::max(off, std::fabs(got[0][f] - got[1][f]));
+    std::snprintf(what, sizeof what, "open hand on a wall: at rest %.2f %.2f %.2f %.2f %.2f, flat %.2f %.2f %.2f %.2f %.2f; push %.1f and %.1f mm",
+                  got[0][0], got[0][1], got[0][2], got[0][3], got[0][4], got[1][0], got[1][1], got[1][2], got[1][3], got[1][4], push[0] * 1000, push[1] * 1000);
+    std::printf("  %s\n", what);
+    check(off < 0.06f && std::fabs(push[0] - push[1]) < 0.004f, what);
+}
+
 int main() {
+    test_open_hand();
     test_frame_math();
+    test_vignette_ring();
     test_no_depth();
     test_wall(false, false);
     test_wall(false, true);
@@ -844,6 +1284,17 @@ int main() {
     test_fingers_bend();
     test_free_air();
     test_bad_input();
+    test_rough_wall();
+    test_missing_answers();
+    test_flash();
+    test_found_late();
+    test_no_lag();
+    test_pushed_through();
+    test_enemy_comes();
+    test_turned_hand();
+    test_fingers_by_time();
+    test_held();
+    test_own_fingers();
     test_touch_off();
     test_given_body();
     test_carried_with_world();

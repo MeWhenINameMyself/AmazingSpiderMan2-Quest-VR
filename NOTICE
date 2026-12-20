@@ -12,7 +12,7 @@ WHAT THE RELEASED APK CARRIES BESIDES THE PORT'S CODE
   characters are trademarks of Marvel.
 - TASM2 Revived by RedMemories (https://github.com/RedMemories/TheAmazingSpiderman2Revived): its runtime
   (libtasm2.so, shipped renamed as libtasmr.so; libtasm2aot.so; the libtasm2arm32.so guest image), its Java glue and
-  its HD textures, shipped as in their release (v1.9.1) and used with credit. The runtime includes dynarmic (0BSD) and
+  its HD textures, shipped as in their release (v1.10) and used with credit. The runtime includes dynarmic (0BSD) and
   oaknut (MIT) by their authors.
 - The OpenXR loader for Android (libopenxr_loader.so), Copyright The Khronos Group Inc., Apache License 2.0.
 

@@ -6,6 +6,7 @@
 #include <functional>
 
 #include "vr/cutscene.h"
+#include "xr/frame_metric.h"
 
 using namespace tvr;
 
@@ -46,6 +47,24 @@ static Run run(double length, const std::function<CutsceneRead(double)>& at, boo
 }
 
 int main() {
+    CineDolly camera;
+    auto cut = [&](float x, float y = 0, float c = 1) {
+        float step[] = {x, y, 0};
+        return camera.cut(step, c);
+    };
+    int cuts = 0;
+    for (int i=0; i<30; ++i) cuts += cut(1.01f + (i%2)*.02f);
+    check(cuts == 2, "log 17 steady dolly guarded at entry");
+    check(cut(1.02f, 0, .93f) && cut(1.02f), "turn cuts and resets history");
+    check(cut(1.02f) && !cut(1.02f) && cut(0, 1.02f), "same speed sideways edit");
+    check(cut(0, 1.02f) && !cut(0, 1.02f) && cut(0, 2), "speed jump");
+    check(cut(5) && cut(5) && cut(5) && cut(12), "large jumps always guarded");
+    check(!cut(.1f) && cut(1.01f) && cut(NAN), "slow camera, edit and invalid step");
+    check(!quest::valid_metric(0, 18446744027136.0) && !quest::valid_metric(2, 1001)
+          && !quest::valid_metric(0, -1) && !quest::valid_metric(1, NAN)
+          && quest::valid_metric(0, 1000) && quest::valid_metric(0, 18.5)
+          && quest::valid_metric(1, 4500) && quest::valid_metric(5, 2000),
+          "drop wrapped GPU samples, retain CPU stalls and cumulative drops");
     const auto playing = [](double from, double to) {
         return [=](double t) { return CutsceneRead{t >= from && t < to, false}; };
     };

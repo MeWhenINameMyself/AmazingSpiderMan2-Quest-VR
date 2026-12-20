@@ -1,5 +1,9 @@
 # Builds tests/space_warp_test.cpp with src/native/vr/space_warp_math.cpp for the PC (LLVM for Windows' clang++) and runs it.
 # Usage: python -I tools/test_warp.py     Exit 0 when every case holds.
+# 0.6.5: first checks that the shader (space_warp.cpp kFs) still has the steps space_warp_math.cpp warp_sample/warp_pixel
+# mirror (the PC cases test those): the reach, the weight, the blend, the corners, the limbs found in this frame's base
+# space, the bound.
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -8,9 +12,42 @@ ROOT = Path(__file__).resolve().parent.parent
 CLANG = Path("C:/Program Files/LLVM/bin/clang++.exe")
 
 
+def shader_mirrors():
+    vr = ROOT / "src/native/vr"
+    head = (vr / "space_warp.h").read_text(encoding="utf-8")
+    gl = (vr / "space_warp.cpp").read_text(encoding="utf-8")
+    cpp = (vr / "space_warp_math.cpp").read_text(encoding="utf-8")
+    bad = []
+    reach_h = re.search(r"constexpr float kWarpReach = ([0-9.]+)f;", head)
+    reach_s = re.search(r"const float kReach = ([0-9.]+);", gl)
+    if not reach_h or not reach_s or float(reach_h.group(1)) != float(reach_s.group(1)):
+        bad.append("the reach: space_warp.h kWarpReach and the shader's kReach differ")
+    for text, where, what in (
+            ("body = 1.0 - smoothstep(1.0, kReach, sqrt(best));", gl, "the shader's weight"),
+            ("s.body = 1.0f - smoothstep01(1.0f, kWarpReach, std::sqrt(best));", cpp, "warp_sample's weight"),
+            ("before = before * (1.0 - body) + limb * body;", gl, "the shader's blend"),
+            ("before[k] = before[k] * (1.0f - s.body) + limb[k] * s.body;", cpp, "warp_sample's blend"),
+            ("(k & 1) != 0 ? 0.5 : -0.5, (k & 2) != 0 ? 0.5 : -0.5", gl, "the shader's corners"),
+            ("(k & 1) != 0 ? 0.5f : -0.5f), frag_y + ((k & 2) != 0 ? 0.5f : -0.5f)", cpp, "warp_pixel's corners"),
+            ("if (b > body || (b > 0.0 && b == body && e.w < c.w))", gl, "the shader's choice of corner"),
+            ("if (e.body > c.body || (e.body > 0.0f && e.body == c.body && e.depth < c.depth)) c = e;", cpp,
+             "warp_pixel's choice of corner"),
+            ("glUniformMatrix4fv(m_u_base, 1, GL_FALSE, m.to_base[eye].m);", gl, "u_base: this frame's base space"),
+            ("mul4(m.to_base[eye], now, h);", cpp, "warp_sample: this frame's base space"),
+            ("if (dot(o3, o3) < u_bound.w * u_bound.w) {", gl, "the shader's bound"),
+            ("glUniform4fv(m_u_bound, 1, m.bound);", gl, "u_bound given")):
+        if text not in where:
+            bad.append("%s: not found: %s" % (what, text))
+    for b in bad:
+        print("test_warp: the shader and its C++ mirror: " + b)
+    return not bad
+
+
 def main():
     if not CLANG.is_file():
         sys.exit("test_warp: no clang++ at %s" % CLANG)
+    if not shader_mirrors():
+        sys.exit("test_warp: space_warp.cpp's shader and space_warp_math.cpp's mirror of it differ")
     out = ROOT / "build/tests"
     out.mkdir(parents=True, exist_ok=True)
     exe = out / "space_warp_test.exe"

@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// TASM2 Quest VR 0.6.10 (regress64; the owner's 0.6.9 test, point 6: "as soon as I shoot the web, I should hear the web sound,
+// not when it hits the building"). On the PC: the real web_sound.h (copies, drop) and web_swing.h (web_flight) in a model of
+// one frame of the port and the game's steps as read in the game's file: the port's sound queue (spidey_sense.cpp game_sound:
+// four for each step, taken by the game's step hook), his webs (the shot, the flight, the hold, a miss), the frame's flag
+// before the game's step (tasm2vr.cpp), the game starting its swing when the port's web holds and its swing start clip's
+// events (anims/spiderman_anim.bdae: "S_audio-p-ev_mc_web_fly" at 66..467 ms of the clip) through the hook (game_events.cpp
+// anim_event_hook: left out, or the game plays it). The same cases with 0.6.9's rules show what he heard.
+// Build and run: python -I tools/test_web_sound.py. Exit 0 when every case holds.
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "vr/web_sound.h"
+#include "vr/web_swing.h"
+
+using namespace tvr;
+
+namespace {
+
+int g_checks = 0, g_failed = 0;
+void check(bool ok, const char* fmt, ...) {
+    g_checks++;
+    if (ok) return;
+    g_failed++;
+    if (g_failed > 40) return;
+    va_list ap;
+    va_start(ap, fmt);
+    std::printf("FAIL ");
+    std::vprintf(fmt, ap);
+    std::printf("\n");
+    va_end(ap);
+}
+
+constexpr double kFrame = 1.0 / 72.0;
+// The swing start clips' "S_audio-p-ev_mc_web_fly" (ms into the clip; swing_start_basic, a front one, left_lefthand,
+// right_righthand, ground_front_righthand_new, ground_up, bothhands, straight_up2)
+constexpr double kClipFly[] = {0.200, 0.100, 0.234, 0.233, 0.467, 0.066, 0.067, 0.167};
+constexpr int kClips = sizeof(kClipFly) / sizeof(kClipFly[0]);
+const char* const kOther[] = {"swing_web_shoot", "S_audio-p-ev_sfx_whoosh_swing", "S_audio-p-ev_mc_web_shot",
+                              "S_audio-p-ev_mc_web_tension", "landing_sound", "combatshootl"};
+
+struct Shot {
+    int hand = 0;
+    double at = 0;        // the trigger
+    float dist = 20;      // where it holds (m); <= 0: a miss
+    double hold = 1.0;    // held this long, then let go
+    double again = 0;     // the game starts its swing on it again every `again` s while it is held (0: once)
+};
+
+struct Sound {
+    double t;
+    std::string name;
+    bool by_port;
+    int shot;             // the shot it is for (-1: none of his)
+};
+
+struct World {
+    bool manager = true, calls = true, hook = true;  // the game's sound manager, the port's calls, the game's step hook
+    bool physics = true, first_person = true, play = true, fight = false;
+    int step_every = 1;                // a game step every N frames
+    std::vector<double> queue_full;    // times at which the four places are taken by other sounds for that frame
+    bool rules_069 = false;            // 0.6.9: the shot played "ev_mc_web_shot", nothing was left out
+};
+
+struct Web {
+    bool live = false, held = false, sounded = false;
+    double end_flight = 0, let_go = 0;
+    int shot = -1;
+};
+
+struct ClipEvent {
+    double t;
+    const char* name;
+    int shot;
+};
+
+struct Result {
+    std::vector<Sound> sounds;
+    std::vector<double> haptic;        // the "leaves the wrist" clip (tasm2vr.cpp: the rope's state 1)
+    int left_out = 0;
+};
+
+Result run(const World& w, const std::vector<Shot>& shots, double until, const std::vector<ClipEvent>& extra = {}) {
+    Result r;
+    Web web[2];
+    struct Queued {
+        const char* name = nullptr;
+        int shot = -1;
+    } queue[4];
+    web_sound::Copies copies_state;
+    std::vector<ClipEvent> events = extra;  // the game's animation events still to come
+    double drained_at = -100;
+    // (frames counted, not times summed: a time on a frame's edge is that one frame's)
+    const auto frame_of = [](double at) { return static_cast<int>(std::ceil(at / kFrame - 1e-6)); };
+    for (int frame = 0; frame * kFrame < until; frame++) {
+        const double t = frame * kFrame;
+        // the port's frame: motion.cpp shoots only out of fights, with Physics, in play (a fight lets his webs go)
+        for (int h = 0; h < 2; h++) {
+            Web& b = web[h];
+            if (b.live && (w.fight || !w.physics || t >= b.let_go)) b = Web{};
+            if (b.live && !b.held && t >= b.end_flight) {
+                const Shot& s = shots[b.shot];
+                if (s.dist <= 0) {
+                    b = Web{};  // a miss: slack, gone
+                } else {
+                    b.held = true;  // it holds: the game starts its swing on it at its next step, the clip's sound in it
+                    const int c = b.shot % kClips;
+                    for (double k = 0; k < s.hold - 0.05; k += s.again > 0 ? s.again : 1e9) {
+                        const double start = t + k + kFrame * w.step_every;
+                        events.push_back({start, "swing_web_shoot", b.shot});
+                        events.push_back({start + kClipFly[c], web_sound::kGameCopy, b.shot});
+                        events.push_back({start + kClipFly[c], "S_audio-p-ev_sfx_whoosh_swing", b.shot});
+                    }
+                }
+            }
+        }
+        for (std::size_t i = 0; i < shots.size(); i++) {
+            const Shot& s = shots[i];
+            if (frame_of(s.at) != frame) continue;
+            if (!w.physics) {  // the game's own style: its own swing and its own web, its clip's sound as always
+                const double start = t + kFrame * w.step_every;
+                events.push_back({start + kClipFly[i % kClips], web_sound::kGameCopy, static_cast<int>(i)});
+                continue;
+            }
+            if (w.fight || !w.play || !w.first_person) continue;
+            Web& b = web[s.hand];
+            b = Web{};
+            b.live = true;
+            b.shot = static_cast<int>(i);
+            b.end_flight = t + web_flight(s.dist > 0 ? s.dist : kWebReach);
+            b.let_go = t + (s.dist > 0 ? web_flight(s.dist) : web_flight(kWebReach)) + s.hold;
+            r.haptic.push_back(t);
+            bool full = false;
+            for (double q : w.queue_full) full = full || frame_of(q) == frame;
+            const auto push = [&](const char* name) {
+                if (full) return false;
+                for (auto& slot : queue) {
+                    if (slot.name == nullptr) {
+                        slot.name = name;
+                        slot.shot = static_cast<int>(i);
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (w.rules_069) {
+                push("ev_mc_web_shot");
+            } else {
+                // tasm2vr.cpp: p.sounded = game_sounds_work() && game_sound(web_sound::kShot)
+                const bool works = w.calls && w.manager && t - drained_at < 0.5;
+                b.sounded = works && push(web_sound::kShot);
+            }
+        }
+        // the frame's flag, before the game's step (tasm2vr.cpp)
+        const bool live[2] = {web[0].live, web[1].live};
+        const bool sounded[2] = {web[0].sounded, web[1].sounded};
+        const bool held_on = copies_state.frame(live, sounded, t);
+        const bool copies = !w.rules_069 && w.play && w.first_person && w.physics && held_on;
+        if (frame % w.step_every != 0) continue;
+        // the game's step: its step hook takes the queue (spidey_slowmo_hook), then his animation's events
+        if (w.hook) {
+            for (auto& slot : queue) {
+                if (slot.name != nullptr && w.calls && w.manager) r.sounds.push_back({t, slot.name, true, slot.shot});
+                slot = Queued{};
+            }
+            drained_at = t;
+        }
+        for (std::size_t i = 0; i < events.size();) {
+            if (events[i].t > t + 1e-9) {
+                i++;
+                continue;
+            }
+            const ClipEvent e = events[i];
+            events.erase(events.begin() + static_cast<long>(i));
+            if (web_sound::drop(e.name, copies)) {
+                r.left_out++;
+                continue;
+            }
+            if (std::strncmp(e.name, "S_", 2) == 0 && w.manager) {  // the base handler's S_ branch: the sound (name + 2)
+                r.sounds.push_back({t, e.name + 2 + 8, false, e.shot});  // ("audio-p-" off: the event's own name, 0x2e1168 splits it at "-")
+            }
+        }
+    }
+    return r;
+}
+
+int fly_sounds(const Result& r, int shot = -2) {
+    int n = 0;
+    for (const Sound& s : r.sounds) n += s.name == "ev_mc_web_fly" && (shot == -2 || s.shot == shot) ? 1 : 0;
+    return n;
+}
+
+double first_fly(const Result& r, int shot) {
+    for (const Sound& s : r.sounds) {
+        if (s.name == "ev_mc_web_fly" && s.shot == shot) return s.t;
+    }
+    return -1;
+}
+
+const char* kDistName(float d) {
+    static char b[32];
+    if (d <= 0) return "a miss";
+    std::snprintf(b, sizeof(b), "%.0f m", d);
+    return b;
+}
+
+void one_web_one_sound_at_the_shot() {
+    const float dists[] = {3, 8, 15, 30, 45, 70, 100, -1};
+    const double holds[] = {0.25, 1.2, 3.0};
+    const int rates[] = {1, 2};
+    int n = 0, worst_ms = 0;
+    for (int rate : rates) {
+        for (float d : dists) {
+            for (double hold : holds) {
+                for (int off = 0; off < 3; off++) {
+                    World w;
+                    w.step_every = rate;
+                    Shot s;
+                    s.at = 0.6 + off * 0.0047;
+                    s.dist = d;
+                    s.hold = hold;
+                    s.again = 0.8;  // (the game starts its swing on the held web again: still one sound)
+                    const Result r = run(w, {s}, 0.6 + web_flight(kWebReach) + hold + 1.5);
+                    const double at = first_fly(r, 0);
+                    const int ms = static_cast<int>(std::lround((at - s.at) * 1000.0));
+                    worst_ms = std::max(worst_ms, ms);
+                    check(fly_sounds(r) == 1, "one web, one sound (%s, held %.2f s, a step every %d frames): %d sounds",
+                          kDistName(d), hold, rate, fly_sounds(r));
+                    check(at >= s.at && at - s.at <= 0.05, "the sound as it leaves the hand (%s): %d ms after the trigger",
+                          kDistName(d), ms);
+                    check(!r.haptic.empty() && std::fabs(r.haptic[0] - at) <= 0.05,
+                          "the haptic at the same moment (%s): %.0f ms apart", kDistName(d),
+                          r.haptic.empty() ? 999.0 : std::fabs(r.haptic[0] - at) * 1000.0);
+                    int other = 0;
+                    for (const Sound& x : r.sounds) other += x.name == "ev_sfx_whoosh_swing" ? 1 : 0;
+                    const int clips = d > 0 ? 1 + static_cast<int>((hold - 0.05) / 0.8 - 1e-9) : 0;
+                    check(other == clips, "the clip's other sounds stay (%s, held %.2f): %d of %d", kDistName(d), hold,
+                          other, clips);
+                    n++;
+                }
+            }
+        }
+    }
+    std::printf("one web, one sound, at the shot: %d cases, the latest %d ms after the trigger\n", n, worst_ms);
+}
+
+void never_silent_when_the_port_cannot_play() {
+    const char* why[] = {"the game's sound manager not made yet", "the port's calls off after a crash",
+                         "the game's step hook not running", "the queue full in that frame"};
+    for (int k = 0; k < 4; k++) {
+        for (float d : {10.0f, 60.0f}) {
+            World w;
+            if (k == 0) w.manager = false;
+            if (k == 1) w.calls = false;
+            if (k == 2) w.hook = false;
+            if (k == 3) w.queue_full = {0.6};
+            Shot s;
+            s.at = 0.6;
+            s.dist = d;
+            s.hold = 1.0;
+            const Result r = run(w, {s}, 3.0);
+            check(r.left_out == 0, "%s (%s): the game's own copy is not left out (%d were)", why[k], kDistName(d), r.left_out);
+            if (k == 0) continue;  // (no sound manager: the game itself plays nothing either, as in 0.6.9)
+            check(fly_sounds(r) == 1, "%s (%s): never silent: the game's own at its swing start (%d sounds)", why[k],
+                  kDistName(d), fly_sounds(r));
+        }
+    }
+}
+
+void the_games_own_ways_untouched() {
+    // the game's own swing style (Physics off): its own web, its own sound in its clip, one each, none left out
+    {
+        World w;
+        w.physics = false;
+        const Result r = run(w, {Shot{0, 0.5f, 20, 1, 0}, Shot{1, 2.0f, 20, 1, 0}}, 4.0);
+        check(fly_sounds(r) == 2 && r.left_out == 0, "the game's own swing style: its own sound for each swing (%d, %d left out)",
+              fly_sounds(r), r.left_out);
+    }
+    // third person (Physics is first person only): the game's
+    {
+        World w;
+        w.first_person = false;
+        Result r = run(w, {Shot{0, 0.5f, 20, 1, 0}}, 3.0, {{1.0, web_sound::kGameCopy, -1}});
+        check(fly_sounds(r) == 1 && r.left_out == 0, "third person: the game's own (%d, %d left out)", fly_sounds(r), r.left_out);
+    }
+    // a fight: the triggers are its webs (no web of the port's out): a combat clip's own web sounds as it always did
+    {
+        World w;
+        w.fight = true;
+        const std::vector<ClipEvent> combat = {{0.7, "combatshootl", -1}, {0.7, web_sound::kGameCopy, -1},
+                                               {0.75, "S_audio-p-ev_mc_web_shot", -1}};
+        const Result r = run(w, {Shot{0, 0.5f, 20, 1, 0}}, 2.0, combat);
+        int shot_sounds = 0;
+        for (const Sound& s : r.sounds) shot_sounds += s.name == "ev_mc_web_shot" ? 1 : 0;
+        check(fly_sounds(r) == 1 && shot_sounds == 1 && r.left_out == 0,
+              "a fight: the game's own web sounds as now (%d fly, %d shot, %d left out)", fly_sounds(r), shot_sounds, r.left_out);
+    }
+    // a menu (not in play): nothing of his out, the game's own
+    {
+        World w;
+        w.play = false;
+        const Result r = run(w, {}, 1.0, {{0.5, web_sound::kGameCopy, -1}});
+        check(fly_sounds(r) == 1 && r.left_out == 0, "out of play: the game's own (%d)", fly_sounds(r));
+    }
+    // his web let go: a swing of the game's after it keeps its sound
+    {
+        World w;
+        Shot s{0, 0.3, 10, 0.4, 0};
+        const Result r = run(w, {s}, 3.0, {{2.0, web_sound::kGameCopy, -1}});
+        check(fly_sounds(r, 0) == 1 && fly_sounds(r, -1) == 1, "after his web is let go the game's own swing sounds (%d, %d)",
+              fly_sounds(r, 0), fly_sounds(r, -1));
+    }
+}
+
+void two_hands() {
+    // both hands, overlapping: one sound each, each at its shot
+    {
+        World w;
+        const Result r = run(w, {Shot{0, 0.5, 25, 1.5, 0.7}, Shot{1, 1.1, 40, 1.5, 0.7}}, 4.0);
+        check(fly_sounds(r) == 2, "two hands: one sound each (%d)", fly_sounds(r));
+        bool at_shots = false;
+        for (const Sound& s : r.sounds) at_shots = at_shots || (s.name == "ev_mc_web_fly" && std::fabs(s.t - 1.1) <= 0.05);
+        check(at_shots, "two hands: the second at its own shot");
+    }
+    // the second's sound could not be queued while the first (sounded) is still out: the game's copy of the second's swing
+    // start plays (never silent), at most once more
+    {
+        World w;
+        w.queue_full = {1.1};
+        const Result r = run(w, {Shot{0, 0.5, 25, 2.0, 0}, Shot{1, 1.1, 40, 1.5, 0}}, 4.0);
+        check(fly_sounds(r, 1) == 1, "two hands, the second not queued: its own swing start sounds (%d)", fly_sounds(r, 1));
+        check(fly_sounds(r) >= 2 && fly_sounds(r) <= 3, "two hands, the second not queued: %d sounds (2..3)", fly_sounds(r));
+    }
+    // the same hand again before the first is gone (a new web replaces it): one each
+    {
+        World w;
+        const Result r = run(w, {Shot{1, 0.5, 30, 0.5, 0}, Shot{1, 1.5, 30, 0.5, 0}, Shot{1, 2.5, -1, 0.5, 0}}, 4.0);
+        check(fly_sounds(r) == 3, "three shots of one hand (one a miss): three sounds (%d)", fly_sounds(r));
+    }
+}
+
+void the_decision() {
+    check(web_sound::drop(web_sound::kGameCopy, true), "the swing start's web sound is left out while it is a copy");
+    check(!web_sound::drop(web_sound::kGameCopy, false), "... and not while it is not");
+    for (const char* n : kOther) check(!web_sound::drop(n, true), "\"%s\" is never left out", n);
+    check(!web_sound::drop(nullptr, true), "no name: nothing left out");
+    check(!web_sound::drop("S_audio-p-ev_mc_web_fly2", true) && !web_sound::drop("S_audio-p-ev_mc_web_fl", true),
+          "only that very name");
+    check(std::strcmp(web_sound::kGameCopy + 2 + 8, web_sound::kShot) == 0,
+          "the port plays the very sound the clip names (\"S_\" + \"audio-p-\" + the event: %s)", web_sound::kShot);
+    const bool t[2] = {true, true}, f[2] = {false, false}, tf[2] = {true, false}, ft[2] = {false, true};
+    check(!web_sound::copies(f, t), "no web out: no copy");
+    check(web_sound::copies(tf, tf) && web_sound::copies(ft, ft) && web_sound::copies(t, t), "every web out sounded: a copy");
+    check(!web_sound::copies(t, tf) && !web_sound::copies(t, ft) && !web_sound::copies(ft, tf),
+          "a web out that did not sound: the game's own stays");
+}
+
+void what_he_heard_in_069() {
+    int late = 0, n = 0, most = 0;
+    for (float d : {8.0f, 20.0f, 45.0f, 90.0f}) {
+        World w;
+        w.rules_069 = true;
+        Shot s{0, 0.5, d, 1.0, 0};
+        const Result r = run(w, {s}, 3.0);
+        const double at = first_fly(r, 0);
+        const int ms = static_cast<int>(std::lround((at - s.at) * 1000.0));
+        late += at - s.at > 0.1 ? 1 : 0;
+        most = std::max(most, ms);
+        n++;
+    }
+    check(late == n, "the model shows his report: 0.6.9's swing web sound came at the hit (%d of %d)", late, n);
+    std::printf("0.6.9 (as he heard it): the swing's web sound came after the web hit, up to %d ms after the trigger, in %d of %d "
+                "shots\n", most, late, n);
+}
+
+}  // namespace
+
+int main() {
+    the_decision();
+    one_web_one_sound_at_the_shot();
+    never_silent_when_the_port_cannot_play();
+    the_games_own_ways_untouched();
+    two_hands();
+    what_he_heard_in_069();
+    std::printf("web_sound_test: %d checks, %d failed\n", g_checks, g_failed);
+    return g_failed == 0 ? 0 : 1;
+}

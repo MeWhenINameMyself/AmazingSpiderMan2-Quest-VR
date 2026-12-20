@@ -19,7 +19,10 @@ CD_LAYOUT = (2, 2, 2, 2, 2, 2, 4, 4, 4, 2, 2, 2, 2, 2, 4, 4)
 LH_LAYOUT = (2, 2, 2, 2, 2, 4, 4, 4, 2, 2)
 
 def entries(path):
-    f = open(path, 'rb')
+    return entries_of(open(path, 'rb'))
+
+def entries_of(f):
+    """(f, the entries) of an obb open as the seekable binary file f (a file, or a stored entry of the APK)."""
     f.seek(0, 2); size = f.tell()
     f.seek(max(0, size - 65557)); tail = f.read()
     e = tail.rfind(b'PK\x05\x06')
@@ -42,6 +45,19 @@ def data_offset(f, lho):
     f.seek(lho); h = f.read(30)
     nlen, xlen = struct.unpack('<HH', unfields(h[4:30], LH_LAYOUT)[22:26])
     return lho + 30 + nlen + xlen
+
+def read_entry(f, name):
+    """The content of the entry `name` (once) of the obb open as f."""
+    import zlib
+    _, es = entries_of(f)
+    found = [e for e in es if e['name'] == name]
+    if len(found) != 1: raise SystemExit('obb: %s found %d times' % (name, len(found)))
+    e = found[0]
+    f.seek(data_offset(f, e['lho'])); data = f.read(e['csize'])
+    if e['method'] == 8: data = zlib.decompress(data, -15)
+    elif e['method'] != 0: raise SystemExit('obb: method %d: %s' % (e['method'], name))
+    if zlib.crc32(data) & 0xFFFFFFFF != e['crc']: raise SystemExit('obb: %s: CRC differs' % name)
+    return data
 
 if __name__ == '__main__':
     cmd, path = sys.argv[1], sys.argv[2]
@@ -110,6 +126,24 @@ def replace(entry, data):
     entry['data'] = packed
     for f, (ci, si, ui) in ((entry['cf'], (6, 7, 8)), (entry['lf'], (5, 6, 7))):
         f[ci] = crc; f[si] = len(packed); f[ui] = len(data)
+
+
+def add(entries, template, name, data):
+    """A new stored entry `name` (content `data`) in the case-insensitive name order the game's obbs keep, its header
+    fields as `template`'s (an entry of the same container). Returns the new entry."""
+    en = dict(template)
+    en['cf'], en['lf'] = list(template['cf']), list(template['lf'])
+    en['name'] = name
+    en['name_x'] = bytes(ord(c) ^ 0xCD for c in name)
+    en['cextra'], en['ccomment'], en['lextra'] = b'', b'', b''
+    en['cf'][3] = en['lf'][2] = 0  # stored
+    replace(en, data)
+    if any(e['name'].lower() == name.lower() for e in entries): raise SystemExit('obb: %s is there already' % name)
+    keys = [e['name'].lower() for e in entries]
+    if keys != sorted(keys): raise SystemExit('obb: the entries are not in name order')
+    at = sum(1 for k in keys if k < name.lower())
+    entries.insert(at, en)
+    return en
 
 
 def write_all(entries, eocd, tail):

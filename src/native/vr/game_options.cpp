@@ -10,6 +10,7 @@
 #include "core/log.h"
 #include "vr/engine_camera.h"
 #include "vr/player.h"
+#include "vr/render_distance.h"
 #include "vr/settings.h"
 
 namespace tvr {
@@ -177,6 +178,121 @@ bool option_float_hook(Cpu& cpu) {
     std::memcpy(&r[0], &f, 4);
     told(*v, "float");
     return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 0.6.5 the max render distance (render_distance.h: what each value is, who reads it, PROVEN). Live: each step of the
+// game, after it, on its thread inside EngineGuard (tasm2vr.cpp game_step), so nothing of the game runs while a value is
+// read or written; a value is only ever written where the same step just read it.
+
+namespace {
+
+struct GuestMem {
+    bool read(std::uint32_t a, void* out, std::size_t n) const { return a >= 0x10000 && guest_read(a, out, n); }
+    void write(std::uint32_t a, const void* src, std::size_t n) const {
+        auto* p = guest_ptr<std::uint8_t>(a);
+        if (p != nullptr) std::memcpy(p, src, n);
+    }
+};
+
+struct DistanceLog {
+    bool was_on = false, told_values = false;
+    double next_log = 0;
+    // the game's step time in the city with it on and off (this run): its cost on the processor, as the headset measures
+    double on_ms = 0, off_ms = 0;
+    long on_steps = 0, off_steps = 0;
+};
+RenderDistance g_dist;
+DistanceLog g_dist_log;
+
+bool rd32(std::uint32_t a, std::uint32_t& out) { return a >= 0x10000 && guest_read(a, &out, 4); }
+
+// The farthest of a vector of people from (x, y), horizontally, in metres; their number in `count`.
+float farthest_person(std::uint32_t vec, const float at[2], int& count) {
+    std::uint32_t begin = 0, end = 0;
+    count = 0;
+    if (!rd32(vec, begin) || !rd32(vec + 4, end) || end < begin || (end - begin) % 4 != 0 || end - begin > 4 * 512) return 0;
+    count = static_cast<int>((end - begin) / 4);
+    float most = 0;
+    for (std::uint32_t p = begin; p < end && p < begin + 4 * 128; p += 4) {
+        std::uint32_t person = 0;
+        float xy[2] = {};
+        if (!rd32(p, person) || person < 0x10000 || !guest_read(person + rdist::kPersonPos, xy, 8)) continue;
+        const float d = std::hypot(xy[0] - at[0], xy[1] - at[1]) / 100.0f;
+        if (std::isfinite(d)) most = std::max(most, d);
+    }
+    return most;
+}
+
+// The farthest car (the traffic's list), horizontally, in metres.
+float farthest_car(std::uint32_t traffic, const float at[2]) {
+    std::uint32_t node = 0;
+    float most = 0;
+    if (!rd32(traffic + rdist::kTrafficCars, node)) return 0;
+    for (int i = 0; node != 0 && i < 128; i++) {
+        std::uint32_t car = 0, body = 0, next = 0;
+        float xy[2] = {};
+        if (!rd32(node, car) || !rd32(node + 8, next)) break;
+        if (rd32(car + rdist::kCarBody, body) && body >= 0x10000 && guest_read(body + 0x14, xy, 8)) {
+            const float d = std::hypot(xy[0] - at[0], xy[1] - at[1]) / 100.0f;
+            if (std::isfinite(d)) most = std::max(most, d);
+        }
+        node = next;
+    }
+    return most;
+}
+
+}  // namespace
+
+void render_distance_step(double now, bool first_person, double step_ms) {
+    RenderDistance& s = g_dist;
+    DistanceLog& l = g_dist_log;
+    const bool on = g_settings.max_distance;
+    if (on != l.was_on) {
+        LOGI("vr: max render distance %s (in the headset, at once): %s", on ? "ON" : "off",
+             on ? "people and cars kept twice as far, first person keeps small things 4x as far as the game's camera, "
+                  "third person draws everything half as far again"
+                : "every value back to the game's own");
+        l.was_on = on;
+        l.told_values = false;
+    }
+    GuestMem mem;
+    render_distance_apply(mem, s, kGameLoadBias, on, first_person);
+    if (s.mgr != 0 && step_ms > 0 && step_ms < 250) {  // (in the city, not loading)
+        (on ? l.on_ms : l.off_ms) += step_ms;
+        (on ? l.on_steps : l.off_steps)++;
+    }
+    if (on && !l.told_values && (s.kill.wrote || s.car_kill.wrote)) {
+        l.told_values = true;
+        LOGI("vr: max render distance in force: people spawn %d -> %d, kept %d -> %d cm; cars spawn %.0f -> %.0f, kept "
+             "%.0f -> %.0f cm (their squares %.0f -> %.0f, %.0f -> %.0f); Culler_ClipDistance %.0f -> %.0f (%s)",
+             s.spawn.game, RenderDistance::now(s.spawn), s.kill.game, RenderDistance::now(s.kill), s.car_spawn.game,
+             RenderDistance::now(s.car_spawn), s.car_kill.game, RenderDistance::now(s.car_kill), s.car_spawn_sq.game,
+             RenderDistance::now(s.car_spawn_sq), s.car_kill_sq.game, RenderDistance::now(s.car_kill_sq), s.clip.game,
+             RenderDistance::now(s.clip), first_person ? "first person: its own far reach instead" : "third person");
+    }
+    if (now < l.next_log) return;
+    const bool first = l.next_log == 0;
+    l.next_log = now + 10.0;
+    if (first || s.mgr == 0) return;  // (nothing to say outside the city)
+    float me[3] = {};
+    int walkers = 0, standers = 0, cars = 0;
+    float far_walker = 0, far_stander = 0, far_car = 0;
+    if (player_position(me)) {
+        far_walker = farthest_person(s.ped + rdist::kPedWalkers, me, walkers);
+        far_stander = farthest_person(s.ped + rdist::kPedStanders, me, standers);
+        if (s.traffic != 0) far_car = farthest_car(s.traffic, me);
+    }
+    std::uint32_t n = 0;
+    if (s.traffic != 0 && rd32(s.traffic + rdist::kTrafficCarCount, n) && n < 10000) cars = static_cast<int>(n);
+    LOGI("vr: 0.6.5 max render distance over 10 s: %s; people %d walking + %d standing, the farthest %.0f m (kept to %d "
+         "cm, the game's %d); cars %d, the farthest %.0f m (kept to %.0f cm, the game's %.0f); clip %.0f (the game's "
+         "%.0f), %s; %ld written, %ld put back; the game's step %.1f ms on average with it on (%ld steps), %.1f off (%ld)",
+         on ? "ON" : "off", walkers, standers, std::max(far_walker, far_stander), RenderDistance::now(s.kill),
+         s.kill.game, cars, far_car, RenderDistance::now(s.car_kill), s.car_kill.game, RenderDistance::now(s.clip),
+         s.clip.game, first_person ? "first person" : "third person", s.writes, s.puts_back,
+         l.on_steps > 0 ? l.on_ms / static_cast<double>(l.on_steps) : 0.0, l.on_steps,
+         l.off_steps > 0 ? l.off_ms / static_cast<double>(l.off_steps) : 0.0, l.off_steps);
 }
 
 }  // namespace tvr

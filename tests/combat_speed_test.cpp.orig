@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// vr/combat_speed.h against a model of the game's step (0x2f625c): the anim advances first with the speed chosen in the
+// last step and fires its events in order, then SelectTarget (the plan), then the attack state's lunge (0x276870: the
+// distance left over the clip's own time left to moveend, a step at a time), then the mover. moveend ends the lunge and,
+// where the skill lets it (0x27fc60), puts him 100 from the enemy when under 200 remain.
+#include "../src/native/vr/combat_speed.h"
+
+#include <cstdio>
+#include <initializer_list>
+
+using namespace combat_speed;
+
+static int g_bad = 0, g_n = 0;
+static void check(bool ok, const char* what, double a = 0, double b = 0, double c = 0, double d = 0) {
+    g_n++;
+    if (!ok) {
+        g_bad++;
+        std::printf("FAIL %s (%g %g %g %g)\n", what, a, b, c, d);
+    }
+}
+
+struct Run {
+    float hit_ms = -1;    // ms after the attack began that its blow fired
+    float hit_left = -1;  // units still to lunge as it did
+    float free_ms = -1;   // ... and that the game takes the next blow (switch, or the clip's end after a miss)
+    float most = 0;       // the fastest speed asked
+    bool order = true;    // movestart, moveend, attack fired in the clip's own order, each once
+    bool window_own = true;  // in the combo's window (landed, nothing waiting) the speed stayed the game's
+};
+
+static Run run(int mode, const Clip& c, float dist, float dt, bool lands, bool waiting, bool snap, float own = 1.0f) {
+    Run r;
+    Now n;
+    n.dt = dt;
+    n.own = own;
+    n.waiting = waiting;
+    float left = dist > 100 ? dist - 100 : 0;
+    float pos = 0, speed = own, t = 0;  // the enter step: the clip at 0, the game's own speed
+    bool lunging = false;
+    int fired[3] = {0, 0, 0};
+    float last = -1;
+    for (int i = 0; i < 2000; i++) {
+        // the anim advances
+        const float to = pos + speed * dt;
+        t += dt;
+        struct Ev {
+            float at;
+            int kind;  // 0 movestart, 1 moveend, 2 attack
+        };
+        Ev ev[3] = {{c.movestart, 0}, {c.moveend, 1}, {c.attack, 2}};
+        // in the clip's own order (C5's attack before its moveend)
+        for (int a = 0; a < 3; a++)
+            for (int b = a + 1; b < 3; b++)
+                if (ev[b].at < ev[a].at) std::swap(ev[a], ev[b]);
+        for (const Ev& e : ev) {
+            if (!(e.at > pos && e.at <= to)) continue;
+            if (e.at < last) r.order = false;
+            last = e.at;
+            fired[e.kind]++;
+            if (e.kind == 0) lunging = true;
+            if (e.kind == 1) {
+                lunging = false;
+                if (snap && left < 200) left = 0;
+            }
+            if (e.kind == 2) {
+                r.hit_ms = t;
+                r.hit_left = left;
+                n.landed = lands;
+            }
+        }
+        pos = std::min(to, c.length + 40.0f);
+        // SelectTarget: the plan for the next advance
+        n.pos = pos;
+        n.since = t;
+        n.left = left;
+        if (r.hit_ms >= 0 && r.free_ms < 0 && pos >= (lands ? c.sw : c.length)) r.free_ms = t;
+        speed = plan(mode, c, n);
+        r.most = std::max(r.most, speed);
+        if (lands && !waiting && pos >= c.sw && (c.sw_end < 0 || pos < c.sw_end) && speed != own) r.window_own = false;
+        // the state's lunge and the mover
+        if (lunging) {
+            const float rest = c.moveend - pos;
+            left -= rest > 1 ? std::min(left, left * dt / rest) : left;
+        }
+        if (pos >= c.length) break;
+    }
+    for (int k = 0; k < 3; k++) r.order = r.order && fired[k] == 1;
+    return r;
+}
+
+// 0.6.9 (inputs S): a fight's steps as game_events.cpp runs them, with the punches that wait (Waiting). His attack (the
+// punch that began it already taken) or a hit reaction (no clip of the table: never sped) at t 0, in reach. Each step:
+// the frame first (a punch thrown by now is pushed), the anim advances (its events in order), SelectTarget (busy as
+// combat_step works it out; the plan for a known clip only), then the state machine: the clip or the reaction at its end
+// frees him; free, or a landed blow's window with that combo bought, a waiting punch begins the next attack.
+struct Fight {
+    int seen_step = -1;    // the step whose SelectTarget first saw the punch
+    int taken_step = -1;   // the step whose state machine began the attack it asked for
+    double waited_ms = -1;
+    bool combo = false;    // taken as the combo (in the window), not as a new attack
+    bool order = true;     // the first clip's events each once, in the clip's own order
+    int blows = 0;         // blows of the first clip
+    long taken = 0, late = 0;
+    float pos_at_take = -1;
+    float most = 0;
+};
+static Fight fight(const Clip* c, float hit_len, float throw_ms, float dt, bool lands, bool combo_bought, int mode = 2) {
+    Fight f;
+    Waiting q;
+    const double t0 = 100.0;  // s, the clock
+    q.set_busy(t0, true);
+    float pos = 0, speed = 1, hpos = 0, last = -1;
+    bool attack = c != nullptr, hit = c == nullptr, landed = false, pushed = false;
+    int fired[5] = {0, 0, 0, 0, 0};
+    float t = 0;
+    for (int i = 1; i < 2000 && (attack || hit); i++) {
+        t += dt;
+        const double now = t0 + t / 1000.0;
+        if (!pushed && throw_ms <= t) {
+            q.push(t0 + throw_ms / 1000.0);
+            pushed = true;
+        }
+        // the anim advances
+        if (attack) {
+            const float to = pos + speed * dt;
+            struct Ev {
+                float at;
+                int kind;  // 0 movestart, 1 moveend, 2 attack, 3 switch (the window), 4 the end
+            };
+            Ev ev[5] = {{c->movestart, 0}, {c->moveend, 1}, {c->attack, 2}, {c->sw, 3}, {c->length, 4}};
+            for (int a = 0; a < 5; a++)
+                for (int b = a + 1; b < 5; b++)
+                    if (ev[b].at < ev[a].at) std::swap(ev[a], ev[b]);
+            for (const Ev& e : ev) {
+                if (!(e.at > pos && e.at <= to)) continue;
+                if (e.at < last) f.order = false;
+                last = e.at;
+                fired[e.kind]++;
+                if (e.kind == 2) {
+                    f.blows++;
+                    landed = lands;
+                }
+            }
+            pos = std::min(to, c->length + 40.0f);
+        }
+        if (hit) hpos += dt;
+        // SelectTarget
+        bool busy = attack || hit;
+        if (attack && landed && pos >= c->sw && (c->sw_end < 0 || pos < c->sw_end)) busy = false;
+        q.set_busy(now, busy);
+        q.drop_old(now);
+        if (pushed && f.seen_step < 0) f.seen_step = i;
+        if (attack) {
+            Now n;
+            n.pos = pos;
+            n.dt = dt;
+            n.landed = landed;
+            n.since = t;
+            n.waiting = q.n > 0;
+            speed = plan(mode, *c, n);
+            f.most = std::max(f.most, speed);
+        }
+        // the state machine
+        if (attack && landed && combo_bought && !busy && q.n > 0) {
+            f.pos_at_take = pos;
+            f.waited_ms = q.take(now) * 1000.0;
+            f.taken_step = i;
+            f.combo = true;
+            break;
+        }
+        if (attack && pos >= c->length) attack = false;
+        if (hit && hpos >= hit_len) hit = false;
+        if (!attack && !hit) {
+            q.set_busy(now, false);
+            if (q.n > 0) {
+                f.pos_at_take = pos;
+                f.waited_ms = q.take(now) * 1000.0;
+                f.taken_step = i;
+            }
+        }
+    }
+    if (c != nullptr && f.taken_step >= 0 && !f.combo) {
+        for (int k = 0; k < 5; k++) f.order = f.order && fired[k] == 1;
+    }
+    f.taken = q.taken;
+    f.late = q.late;
+    return f;
+}
+
+int main() {
+    // 0.6.9 (inputs S): a punch waiting during his own clip is taken at once
+    for (float dt : {11.0f, 14.0f, 25.0f, 41.0f}) {
+        // a punch 100 ms into a missed C1: the clip runs on to its end, the next attack begins within 2 steps of the step
+        // that first sees the punch (the plan there is for the next step's advance)
+        const Fight m = fight(&kClips[0], 0, 100, dt, false, true);
+        check(m.taken_step >= 0 && m.taken_step - m.seen_step <= 2, "S: a punch 100 ms into a missed C1 lands within 2 steps",
+              dt, m.seen_step, m.taken_step, m.waited_ms);
+        check(m.order && m.blows == 1, "S: the missed C1's events each once, in order (nothing skipped or forged)", dt);
+        check(m.taken == 1 && m.late == 0 && !m.combo, "S: one punch, one attack", dt);
+        check(m.most <= kMost + 0.01f, "S: never past kMost", dt, m.most);
+        // landed, that combo bought: taken as the combo in the window, the window not run past
+        const Fight l = fight(&kClips[0], 0, 100, dt, true, true);
+        check(l.combo && l.taken_step - l.seen_step <= 2 && l.pos_at_take >= kClips[0].sw && l.pos_at_take < kClips[0].sw_end,
+              "S: landed, a waiting punch is the combo at the window's start", dt, l.taken_step - l.seen_step, l.pos_at_take);
+        // landed, the combo not bought (the game never asks in the window): kComboAsk there, then on to the end at once
+        const Fight u = fight(&kClips[0], 0, 100, dt, true, false);
+        check(u.taken_step >= 0 && !u.combo && u.taken == 1 &&
+                  u.taken_step - u.seen_step <= 2 + static_cast<int>(std::ceil((kComboAsk + kOver) / dt)) + 1,
+              "S: landed, no combo bought: the punch is a new attack a few steps after the window opens", dt,
+              u.taken_step - u.seen_step, u.waited_ms);
+        check(u.waited_ms < (kClips[0].sw_end - kClips[0].sw) * 0.5f, "S: ... not the game's whole window (~0.6 s) later",
+              dt, u.waited_ms);
+        // a punch during a hit reaction (0.9 s, never sped): still waits for it to end, and is not dropped
+        const Fight h = fight(nullptr, 900, 100, dt, false, false);
+        check(h.taken_step >= 0 && h.taken_step * dt >= 900 - 0.01f && h.late == 0 && h.taken == 1,
+              "S: a punch during a hit reaction still waits (the reaction is never cut)", dt, h.taken_step * dt, h.late);
+        // every clip, missed or landed without its combo: taken as the clip can get to its end at kMost
+        for (const Clip& c : kClips) {
+            for (bool lands : {false, true}) {
+                const Fight a = fight(&c, 0, 100, dt, lands, false);
+                const float rest = c.length - (lands ? c.sw : c.attack);
+                const int bound = 2 + static_cast<int>(std::ceil(rest / (kMost * dt))) +
+                                  (lands ? static_cast<int>(std::ceil((kComboAsk + kOver) / dt)) : 0) + 1;
+                check(a.taken_step >= 0 && a.taken_step - a.seen_step <= bound && a.order && a.blows == 1 && a.taken == 1,
+                      "S: every clip: the waiting punch taken soon, the events in order, one blow, one attack", c.skill, dt,
+                      a.taken_step - a.seen_step, bound);
+            }
+        }
+        // review62: Fast (mode 1) takes a waiting punch the same way (plan's waiting branch is mode >= 1): whats_new says so
+        const Fight fm = fight(&kClips[0], 0, 100, dt, false, true, 1);
+        check(fm.taken_step >= 0 && fm.taken_step - fm.seen_step <= 2 && fm.order && fm.blows == 1 && fm.taken == 1,
+              "S: Fast too: a punch 100 ms into a missed C1 lands within 2 steps, events in order, one blow", dt,
+              fm.taken_step - fm.seen_step);
+        // the game's own speed (mode 0): untouched, the punch waits for the clip as the game plays it
+        const Fight g = fight(&kClips[0], 0, 100, dt, false, true, 0);
+        check(g.waited_ms >= kClips[0].length - 100 - dt - 0.5f, "S: the game's own speed: the clip as the game plays it", dt,
+              g.waited_ms);
+        if (dt == 14.0f) {
+            std::printf("S (14 ms steps): a punch 100 ms into C1: missed, taken %d step(s) after it is seen (%.0f ms after the "
+                        "throw); landed, as the combo %d step(s) (%.0f ms); landed, no combo bought, %d step(s) (%.0f ms); during a "
+                        "0.9 s hit reaction %.0f ms; the game's own speed %.0f ms\n",
+                        m.taken_step - m.seen_step, m.waited_ms, l.taken_step - l.seen_step, l.waited_ms,
+                        u.taken_step - u.seen_step, u.waited_ms, h.waited_ms, g.waited_ms);
+        }
+    }
+    for (const Clip& c : kClips) {
+        for (float dt : {11.0f, 14.0f, 25.0f, 41.0f, 60.0f, 100.0f}) {
+            for (float d : {0.0f, 120.0f, 150.0f, 160.0f, 280.0f, 500.0f, 1000.0f}) {
+                for (bool snap : {true, false}) {
+                    const Run a = run(2, c, d, dt, true, false, snap), f = run(1, c, d, dt, true, false, snap),
+                              g = run(0, c, d, dt, true, false, snap);
+                    check(a.hit_ms >= 0 && f.hit_ms >= 0 && g.hit_ms >= 0, "the blow comes", c.skill, dt, d);
+                    check(a.order && f.order && g.order, "its events in order, each once", c.skill, dt, d);
+                    check(a.hit_ms <= g.hit_ms + 0.01f, "instant: never later than the game's own", c.skill, dt, d,
+                          a.hit_ms - g.hit_ms);
+                    check(f.hit_ms <= g.hit_ms + 0.01f, "fast: never later than the game's own", c.skill, dt, d,
+                          f.hit_ms - g.hit_ms);
+                    check(a.hit_ms <= f.hit_ms + 0.01f, "instant: never later than fast", c.skill, dt, d);
+                    const float near = c.attack < c.moveend ? kNearEarly : kNear;
+                    check(a.hit_left <= std::max(near, g.hit_left) + 0.5f && f.hit_left <= std::max(near, g.hit_left) + 0.5f,
+                          "within reach as the blow lands (or as near as the game's own)", c.skill, dt, d, a.hit_left);
+                    check(a.most <= kMost + 0.01f && a.most >= 0.05f, "never past its fastest", c.skill, dt, a.most);
+                    check(a.window_own && f.window_own, "the combo's window as long as the game's", c.skill, dt, d);
+                    if (d <= 100 + near) {
+                        // within reach: the step after the attack began plays the start-up through (kMost permitting)
+                        check(a.hit_ms <= 2 * dt + c.attack / kMost + 0.5f, "instant: within reach, at once", c.skill, dt,
+                              d, a.hit_ms);
+                        check(f.hit_ms <= std::max(kFastMs, 2 * dt) + dt + 0.5f, "fast: within reach, about 90 ms",
+                              c.skill, dt, d, f.hit_ms);
+                    }
+                    check(g.hit_ms >= c.attack - 0.01f, "the game's own: untouched", c.skill, dt, g.hit_ms);
+                    // a punch waiting: the game is free to take it two steps after the blow
+                    for (bool lands : {true, false}) {
+                        const Run w = run(2, c, d, dt, lands, true, snap);
+                        const float to = lands ? c.sw : c.length;
+                        check(w.free_ms >= 0 && w.free_ms <= w.hit_ms + 2 * dt + (to - c.attack) / kMost + 0.5f,
+                              lands ? "a waiting punch: the next blow's moment at once" : "a waiting punch after a miss: free at once",
+                              c.skill, dt, d, w.free_ms - w.hit_ms);
+                    }
+                }
+            }
+        }
+        // the game's own speed 1.2 (his suit's): kept off, and never slower than it
+        const Run o = run(2, c, 0, 14, true, false, true, 1.2f);
+        check(o.hit_ms >= 0 && o.most >= 1.2f, "his 1.2: never slower than it", c.skill, o.most);
+        // the clip is told by its length alone: none of the others passes for it
+        for (const Clip& k : kClips) check(&k == &c || !clip_matches(c, k.length), "the clips told apart", c.skill, k.skill);
+        check(clip_matches(c, c.length + 1.0f) && !clip_matches(c, c.length + 20.0f), "its own length matches", c.skill);
+    }
+    // off, bad numbers: the game's own
+    for (const Clip& c : kClips) {
+        for (float pos : {0.0f, 100.0f, 400.0f, 900.0f}) {
+            Now n;
+            n.dt = 14;
+            n.pos = pos;
+            n.own = 1.2f;
+            n.landed = pos > 300;
+            n.waiting = true;
+            check(plan(0, c, n) == 1.2f, "off: untouched", c.skill, pos);
+            Now b = n;
+            b.dt = 0;
+            check(plan(2, c, b) == 1.2f, "no step time: the game's own", c.skill, pos);
+            b = n;
+            b.pos = NAN;
+            check(plan(2, c, b) == 1.2f, "no clip time: the game's own", c.skill, pos);
+            b = n;
+            b.own = 0;
+            check(plan(2, c, b) == 0.0f, "a stopped clip stays stopped", c.skill, pos);
+            b = n;
+            b.left = INFINITY;
+            check(plan(2, c, b) == 1.2f, "no distance: the game's own", c.skill, pos);
+            b = n;
+            b.pos = c.length + 200;
+            check(plan(2, c, b) == 1.2f, "past its end: the game's own", c.skill, pos);
+        }
+    }
+    check(clip_of(61) == &kClips[0] && clip_of(62) == nullptr && clip_of(-1) == nullptr, "the skills");
+    Waiting w;
+    w.push(1);
+    w.push(1.1);
+    w.push(1.15);
+    check(w.n == 2 && w.full == 1 && w.thrown == 3, "two wait, the third is one too many");
+    check(std::fabs(w.take(1.2) - 0.2) < 1e-9, "the first first");
+    check(w.take(2.0) < 0 && w.late == 1, "an old one is dropped");
+    w.push(3);
+    w.clear();
+    check(w.take(3.1) < 0, "cleared");
+    // 0.6.9 (inputs C/H; logs 17: ~45% of clear punches dropped "too old"): a punch's 0.6 s counts only while the game could
+    // take it; the game busy (his clip before its window or after a miss, a hit taken, a dodge) holds it
+    {
+        Waiting q;
+        // a punch 0.2 s into a missed C1 (0.93 s): busy to its end, then the game asks at once
+        q.set_busy(10.0, true);
+        q.push(10.2);
+        double t = 10.2;
+        for (; t < 10.93; t += 1.0 / 72) q.drop_old(t);
+        q.set_busy(10.93, false);
+        const double w1 = q.take(10.95);
+        check(w1 > 0.7 && w1 < 0.8 && q.late == 0, "a punch during a missed C1 is taken at its end (0.75 s, not dropped)", w1);
+        // a punch at the start of a 0.9 s hit reaction: kept, taken as it ends
+        q.set_busy(20.0, true);
+        q.push(20.0);
+        for (t = 20.0; t < 20.9; t += 1.0 / 72) q.drop_old(t);
+        q.set_busy(20.9, false);
+        check(q.take(20.92) > 0.9 && q.late == 0, "a punch during a 0.9 s hit reaction is not dropped");
+        // the game free and not asking 0.6 s: dropped, its reason the game's
+        q.push(30.0);
+        for (t = 30.0; t < 30.7; t += 1.0 / 72) q.drop_old(t);
+        check(q.n == 0 && q.late == 1 && q.late_ready == 1 && q.drops[(q.dropped - 1) % 8].why == Waiting::kWhyReady,
+              "the game free 0.6 s and no attack asked for: dropped (why: the game's)");
+        // busy past 1.5 s: dropped then, never a blow long after the punch
+        q.set_busy(40.0, true);
+        q.push(40.0);
+        for (t = 40.0; t < 41.4; t += 1.0 / 72) q.drop_old(t);
+        check(q.n == 1, "busy 1.4 s: still waiting");
+        for (; t < 41.6; t += 1.0 / 72) q.drop_old(t);
+        check(q.n == 0 && q.late_busy == 1 && q.drops[(q.dropped - 1) % 8].why == Waiting::kWhyMost,
+              "busy 1.5 s: dropped (why: 1.5 s after the throw)");
+        q.set_busy(41.6, false);
+        // one punch, one blow: two thrown in a clip are two attacks, a third is none
+        q.set_busy(50.0, true);
+        q.push(50.0);
+        q.push(50.1);
+        q.push(50.15);
+        check(q.n == 2 && q.drops[(q.dropped - 1) % 8].why == Waiting::kWhyFull, "three punches in one clip: two wait, the third is none");
+        q.set_busy(50.6, false);
+        const double a = q.take(50.61);  // (the next attack begins: it takes one)
+        q.set_busy(50.62, true);
+        for (double u = 50.62; u < 51.0; u += 1.0 / 72) q.drop_old(u);
+        q.set_busy(51.0, false);
+        const double b = q.take(51.01);  // (and the one after it)
+        check(a > 0 && b > 0 && q.take(51.5) < 0 && q.taken == 4 && q.late == 2, "... the two taken by two attacks, nothing more");
+    }
+    for (float d : {100.0f, 280.0f, 500.0f, 1000.0f}) {
+        for (float dt : {14.0f, 41.0f}) {
+            const Run a = run(2, kClips[0], d, dt, true, false, true), f = run(1, kClips[0], d, dt, true, false, true),
+                      g = run(0, kClips[0], d, dt, true, false, true);
+            std::printf("C1 at %4.0f cm, %2.0f ms steps: the blow %3.0f ms after the attack began (fast %3.0f, the game's "
+                        "own %3.0f)\n", d, dt, a.hit_ms, f.hit_ms, g.hit_ms);
+        }
+    }
+    std::printf("combat_speed: %d checks, %d failed\n", g_n, g_bad);
+    return g_bad != 0;
+}

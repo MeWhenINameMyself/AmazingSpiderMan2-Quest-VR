@@ -21,26 +21,48 @@
 #include "core/mat.h"
 #include "core/profile.h"
 #include "gl/gl_layer.h"
+#include "gl/head_cut.h"
 #include "gl/scene_size.h"
+#include "vr/eye_guard.h"
+#include "vr/dark_cover.h"     // 0.6.10 (vis67)
+#include "vr/web_colour.h"     // 0.6.11 (v68)
+#include "vr/hud_follow.h"     // 1.0.0 (hud74)
+#include "vr/hud_ray.h"        // 0.6.11 (v68)
+#include "vr/skip_button.h"    // 1.0.0 (hud74)
+#include "vr/dark_cover_gl.h"  // 0.6.10 (vis67)
+#include "vr/view_edge.h"      // 0.6.10 (vis67)
 #include "gl/skin_ik.h"
 #include "game/guest.h"
 #include "vr/civilians.h"
+#include "vr/climb.h"
+#include "vr/climb_physics.h"
 #include "vr/cutscene.h"
 #include "vr/engine_camera.h"
 #include "vr/eye_frustum.h"
 #include "vr/game_events.h"
+#include "vr/game_options.h"
+#include "vr/menu_guard.h"
+#include "vr/input_guard.h"
 #include "vr/minimap.h"
 #include "vr/motion.h"
+#include "vr/motion_meter.h"
 #include "vr/overlay.h"
 #include "vr/phone.h"
 #include "vr/player.h"
+#include "vr/render_distance.h"
+#include "vr/resolution_start.h"
 #include "vr/settings.h"
 #include "vr/space_warp.h"
 #include "vr/spidey_sense.h"
 #include "vr/swing_drive.h"
 #include "vr/swing_physics.h"
+#include "vr/threat_feel.h"
 #include "vr/vr_menu.h"
+#include "vr/web_lift.h"
+#include "vr/web_sound.h"  // 0.6.10 (the owner's point 6)
 #include "xr.h"
+#include "stage.h"  // 0.6.9 (menus G): the backdrop, the curved screen
+#include "vr/body_calib.h"  // 0.6.9 (menus F)
 
 namespace tvr::vr {
 namespace {
@@ -79,11 +101,14 @@ jfieldID g_fid_game = nullptr;       // Revived.game: the game's activity
 jclass g_opts = nullptr;
 jmethodID g_opts_open = nullptr, g_opts_close = nullptr, g_opts_input = nullptr, g_opts_render = nullptr,
           g_opts_note = nullptr;
+jmethodID g_opts_setup = nullptr, g_opts_calib = nullptr;  // 0.6.9 (menus K+F): openSetup, calibration (none: no setup)
 // 0.6.4 the phone's screen (PhoneUi.java) and the port's own sounds (VrSound.java), ours, in the game's process
 jclass g_phone_cls = nullptr, g_sound_cls = nullptr;
 jmethodID g_ph_open = nullptr, g_ph_wake = nullptr, g_ph_close = nullptr, g_ph_game_closed = nullptr,
           g_ph_status = nullptr, g_ph_options = nullptr, g_ph_summary = nullptr, g_ph_input = nullptr,
           g_ph_render = nullptr, g_sound_play = nullptr, g_sound_hold = nullptr;
+// 0.6.5 the upright phone: the game's menu over it, the Camera's lens and zoom, a photo taken
+jmethodID g_ph_game_opened = nullptr, g_ph_selfie = nullptr, g_ph_zoom = nullptr, g_ph_photo = nullptr;
 
 // ---------------------------------------------------------------------------------------------------------------
 // State
@@ -96,18 +121,36 @@ VrMenu g_menu;
 bool g_anchored = false;
 Vec3 g_anchor_pos;
 float g_anchor_yaw = 0;
-float g_hud_yaw = 0;
-float g_hud_pitch = 0;
+HudFollow g_hud_follow;  // 1.0.0 (hud74): where the HUD's sheet hangs (vr/hud_follow.h)
 // a fight is on until then (a blow given or taken: game_events' hooks): the palm counter counts, the HUD keeps closer
 double g_combat_until = -1;
 bool in_combat(double now) { return now < g_combat_until; }
 
-// The game's own combat states (0x27..0x35: report_controls).
-bool player_fighting() {
-    const int type = player_move_type();
-    return type >= 0x27 && type <= 0x35;
+// The game's own combat states (0x27..0x35: report_controls) begin a fight; 0.6.9 (inputs O, web_taps.h FightLatch): it goes on
+// through the plain states between his blows while the game's own word says so, and ends as that word or he goes (until 0.6.8
+// those moments were no fight: the trigger shot a swing web in them). Stepped once a frame (fight_step).
+web_taps::FightLatch g_fight;
+long g_fight_bridged = 0;  // (its count at the last 10 s line)
+bool player_fighting() { return g_fight.on; }
+bool fight_step(bool play, double now) {
+    web_taps::FightNow n;
+    n.play = play;
+    n.flag = play ? player_in_fight() : -1;
+    n.type = play ? player_move_type() : -1;
+    const bool was = g_fight.on;
+    const bool in = g_fight.step(n, now);
+    if (g_fight.on != was) {
+        static long s_lines = 0;
+        if (s_lines++ < 200) {
+            if (g_fight.on) LOGI("vr: a fight begins (his state type %d, the game's own word %d)", n.type, n.flag);
+            else LOGI("vr: the fight ends after %.1f s: %s (his state type %d, the game's own word %d)", now - g_fight.since,
+                      web_taps::fight_end(g_fight.why), n.type, n.flag);
+        }
+    }
+    return in;
 }
 
+long g_web_balls_felt[2] = {};  // 0.6.9 (inputs O): web balls of a fight by the hand they left, since the 10 s line
 // 0.6.3: where his web comes out: the shooter on the inside of the wrist, just under the heel of the hand.
 Vec3 web_shooter(const Vec3& wrist, const Vec3& fingers, const Vec3& back) {
     return wrist + fingers * 0.015f - back * 0.028f;
@@ -136,10 +179,16 @@ struct PhysWeb {
     bool hand_known = false;
     bool cut = false;          // let go by the port: for the motion's next frame
     double shot_until = -1;    // a shot whose hand was not tracked: it leaves when the hand is back, up to this time
+    bool sounded = false;      // 0.6.10 its sound played as it left the hand (web_sound.h: the game's copy left out)
     bool by_grip = false;      // the hand that shot it has let go: this one holds it, by its grip
     int hold_id = 0;           // this hold on it (RopeHold.id)
     float pull_was = 0;        // (its jerks: the strand quivers)
     bool stood = false;        // for the motion's next frame: he stands, the web still holds
+    // 0.6.5 what is known along the shot (web_swing.h ShotHeard): the world's rays (swing_drive_web_ray: the game's own
+    // collision, the aim's help round the shot) and the depth's answers; a launch off a web that sticks to something
+    ShotHeard heard;
+    int ray_id = 0;            // the world's rays asked for this shot (0: not yet)
+    Launch launch;
 };
 PhysWeb g_phys[2];
 // 0.6.4 (the owner: "you can grab the web to pull yourself up with either hand"): the other hand's web taken hold of by
@@ -154,6 +203,37 @@ float g_grip_now[2] = {0, 0};
 int g_hold_ids = 0;
 Yank g_yank[2];
 float g_yank_way[2] = {0, 0};  // m/s of that hand back along its web, hardly smoothed
+// 0.6.8 (swing_physics.h YankMove): its whole motion, and its own back along the web in the room; the 0.6.7 yank for the
+// log; a zip in the air as it is felt (swing_physics.h zip_feel: when, how big)
+float g_yank_whole[2] = {0, 0}, g_yank_own[2] = {0, 0};
+YankBefore g_yank_before[2];
+double g_zip_felt_at[2] = {-10, -10};
+ZipGrow g_zip_grow[2];       // 0.6.9 (inputs J): a zip in the air growing with the pull still going on
+Vec3 g_zip_grow_way[2];      // ... its way (the world's, unit)
+long g_zip_grown = 0;
+float g_zip_grown_most = 0;
+float g_zip_felt_k[2] = {0, 0};
+// 0.6.11 the web zip where he looks (swing_physics.h look_throw, phys_look_zip): his hands on trigger and grip and their yank,
+// no pull begun before this is one (a pull off his feet), the two lines shot ahead (world, as PhysWeb's), and the last one
+// given, looked at kLookSeen later (how fast he goes, how far off his look)
+LookGrip g_look_grip[2];
+LookYank g_look_yank;
+double g_look_from = -10, g_look_refused_at = -10;
+struct LookLine {
+    WebRope rope;
+    float from_w[3] = {0, 0, 0}, end_w[3] = {0, 0, 0};
+};
+LookLine g_look_line[2];
+constexpr float kLookLineFar = 32.0f;       // metres ahead they reach
+constexpr double kLookLineSeconds = 0.32;   // let go this long after they were shot
+constexpr double kLookSeen = 0.20;
+struct LookGiven {
+    bool on = false;
+    double at = -10;
+    Vec3 way;               // the world's, unit
+    float before = 0, thrown = 0, off_aim = 0;
+};
+LookGiven g_look_given;
 DriveAsk g_drive;              // what the swing is asked for (swing_drive.h), as the last frame left it
 bool g_physics_on = false;     // this frame: Physics in first person
 int g_phys_shots = 0;
@@ -165,6 +245,33 @@ struct PhysStats {             // the 10 s log
     long enters = 0, pivots = 0, lines = 0, refused = 0, strand_frames[2] = {};
     double caught_sum = 0;     // metres
     float rope = 0, haul_most = 0, zip_most = 0;
+    // 0.6.5: what decided each shot (the world's own line, its aim's help, the depth, nothing, the world unable), the
+    // launches off webs stuck to something (and their let-go as he passed it), the fastest one
+    long by_world = 0, by_help = 0, by_depth = 0, by_nothing = 0, world_cannot = 0, launches = 0, launch_let_go = 0;
+    float launch_most = 0;
+    // 0.6.6 the game's Web Lift skill (web_lift.h): yanks in the air, those its level pulled up faster (the fastest up after),
+    // reads of the skill that failed, and the level as last read
+    long air_yanks = 0, lifted = 0, lift_unread = 0;
+    float lift_most = 0;
+    int lift_level = 0;
+    // 0.6.8 zips in the air along his swing, those whose way could not be known; pulls the 0.6.7 yank would have zipped
+    long boosts = 0, zip_unknown = 0, yanks_067 = 0;
+    // 0.6.10 zips 0.6.9 would have cut or given later (in a web's first 0.25 s) or refused (a new web within 0.8 s of that
+    // hand's last zip); air zips' first step (m/s given at once, swing_physics.h kZipKick)
+    long yank_early = 0, yank_chain = 0;
+    // 0.6.11 zips where he looks: yanks with trigger and grip, given, why not (kLookNo), the grip closed before the trigger;
+    // his speed before and after, and how far off his look he flew (degrees; looked at kLookSeen after)
+    long look_asked = 0, look_given = 0, look_no[4] = {0, 0, 0, 0}, look_fist = 0, look_seen = 0;
+    float look_before = 0, look_after = 0, look_off = 0, look_off_most = 0;
+    // 0.6.8 the reach (web_swing.h kWebReach 100): webs held past the 0.6.7 reach (50 m), the farthest held
+    long held_far = 0;
+    float held_farthest = 0;
+    // 0.6.9 (fix15, web_swing.h web_left_behind): webs let go as left far behind (held, not swung on), each hand
+    long left_behind[2] = {0, 0};
+    // 0.6.8 the webs' looks (web_strand.h web_look): shots of each set (twirl, straight, wide, whip), the splats drawn
+    long looks[kWebSets] = {0, 0, 0, 0};
+    // 0.6.10 (web_sound.h): shots whose web sound played as they left the hand; the game's copies at its swing start left out
+    long sounded = 0, sound_left_out = 0;
 };
 PhysStats g_ps;
 
@@ -188,9 +295,10 @@ constexpr double kCineWait = 2.0;  // ... at most this long
 bool g_cine_origin_set = false;
 float g_cine_yaw0 = 0;             // the head's yaw against the anchor as it began
 Vec3 g_cine_pos0;                  // the eyes' centre against the anchor as it began
+double g_cine_last_at = -100;      // the last frame planned around him
 constexpr float kCineReach = 0.5f; // the head moves the view 1:1 this far from there (metres), no further
 // camera cuts (the game camera's place or forward jumping in a frame: a cut for smoother motion too)
-constexpr float kCineCutMetres = 1.0f, kCineCutCos = 0.94f;  // more than 1 m, or 20 degrees, in a frame
+CineDolly g_cine_dolly;
 bool g_cine_last_valid = false;
 float g_cine_last_pos[3] = {}, g_cine_last_fwd[3] = {};
 long g_cine_cuts = 0;              // this cutscene's, and all
@@ -198,6 +306,12 @@ long g_cine_cuts_all = 0;
 long g_cine_3d_count = 0, g_cine_screen_count = 0;  // cutscenes shown each way
 long g_cine_frames = 0, g_cine_owned = 0;           // frames around him, and of those drawn from the hook's camera
 bool g_cine_this_3d = false;       // the one playing was shown around him (its end: no recentre, a fade)
+// 0.6.5: 3D play drawn from the game's own camera, hung there as a cutscene is (the eyes' field of view given to the
+// engine, so nothing beside its own narrow picture is missing): third person, always; first person while the game's
+// camera is a far shot (it flies back to him for two seconds after a cutscene) or his head cannot be read.
+bool g_at_game_cam = false;        // the frame just drawn
+long g_far_last = -1000;           // the last frame first person was hung there
+long g_far_shots = 0, g_far_frames = 0;
 long g_last_cam_frame = -1;
 int g_frames_since_camera = 1000;
 int g_replay_error_frames = 0;
@@ -244,6 +358,39 @@ bool g_back_down = false;
 bool g_touch_down = false;
 int g_touch_x = 0, g_touch_y = 0;
 bool g_trigger_down[2] = {false, false};
+// 0.6.8 (move44, menu_guard.h): the HUD pointer in 3D play: a trigger held as it came (a swing, a web) is no touch until let
+// go; the pointer is on the HUD in 3D play now (no touch begins on the minimap's disc there: the pause)
+bool g_ptr_stale[2] = {false, false};
+bool g_ptr_hud_3d = false, g_ptr_hud_3d_was = false;
+HudRayGate g_hud_ray;  // 0.6.11 (v68): no flash of the HUD pointer's ray at a card's end (vr/hud_ray.h)
+long g_hud_ray_held = 0;
+long g_ptr_stale_kept = 0, g_ptr_minimap_kept = 0;
+// 0.6.8 (move44): what the port last pressed that opens a menu (the one log line as one opens in play)
+MenuCause g_menu_cause;
+// 0.6.9 (inputs A, B; input_guard.h): the cutscene's Skip by the pointer; the scene the inputs are for (a menu, a cutscene) and
+// the game's buttons spent across a change of it; BACK only from a B pressed in a menu; the last presses the port sent (named
+// as the game's pause opens by itself); the pointer in a menu or on a screen last frame (a trigger held as it comes is no
+// touch); each pointer press (its line, no cap) and where it was
+CineSkip g_cine_skip;
+// 1.0.0 (hud74, vr/skip_button.h): the cutscene's Skip button that comes and goes; this frame's input and answer; `rules`: its
+// rules hold (a cutscene whose Skip the game shows: the pointer's ray, touch and Start are the button's alone), `known` the
+// game's word for it is in; the film's picture on the screen was seen lit (a count of its dots)
+SkipButton g_skip_button;
+SkipButtonIn g_skip_in;
+SkipButtonOut g_skip_out;
+bool g_skip_rules = false, g_skip_known = false, g_skip_lit = false;
+double g_skip_dots_next = 0;
+long g_skip_lines = 0;
+SceneKey g_scene_key;
+PadSpent g_pad_spent;
+BackEdge g_back_edge;
+PressLog g_presses;
+bool g_pad_down[22] = {};
+bool g_ptr_menu_was = false;
+bool g_ptr_press_was = false;
+float g_ptr_u = 0, g_ptr_v = 0;
+long g_spent_logged = 0, g_ptr_presses = 0;
+bool g_menu_fight = false;  // the Menu button's press in a fight (menu_guard.h: a hold or two taps)
 int g_pointer_hand = 1;
 bool g_on_screen = false;
 GLuint g_blit_fbo = 0;
@@ -301,11 +448,13 @@ void hid(JNIEnv* env, int code, double value) {
     }
     g_sent[code] = value;
     g_sent_valid[code] = true;
+    EngineGuard lock;  // Revived 1.10's lock: never while the game pauses or resumes (core/host.h)
     g_nat.hid_event(env, g_hid_bridge, code, value);
 }
 
 void touch(JNIEnv* env, int action, int x, int y) {
     if (g_nat.touch != nullptr && game_ready()) {
+        EngineGuard lock;
         g_nat.touch(env, g_gl_lib, action, x, y, 0);
     }
 }
@@ -321,6 +470,7 @@ void touch_release(JNIEnv* env) {
 void key(JNIEnv* env, bool down, int code) {
     auto fn = down ? g_nat.key_down : g_nat.key_up;
     if (fn != nullptr && game_ready()) {
+        EngineGuard lock;
         fn(env, g_gl_lib, code);
     }
 }
@@ -345,7 +495,10 @@ void announce(JNIEnv* env) {
         LOGI("vr: the game listens for a controller (after %ld of its frames): telling it the Touch controllers are one",
              g_game_steps);
         jstring name = env->NewStringUTF("Xbox Wireless Controller");
-        g_nat.hid_connected(env, g_hid_bridge, name);
+        {
+            EngineGuard lock;
+            g_nat.hid_connected(env, g_hid_bridge, name);
+        }
         env->DeleteLocalRef(name);
         g_announced = true;
         std::fill(std::begin(g_sent_valid), std::end(g_sent_valid), false);
@@ -353,6 +506,7 @@ void announce(JNIEnv* env) {
     } else if (g_announced && !listening) {
         release_all(env);
         if (g_nat.hid_disconnected != nullptr) {
+            EngineGuard lock;
             g_nat.hid_disconnected(env, g_hid_bridge);
         }
         g_announced = false;
@@ -392,6 +546,7 @@ bool g_frame_hands_valid = false;
 struct GestureCount {
     long punches = 0, thwips = 0, counters = 0, dodges = 0, swings = 0, frames = 0, fist_frames = 0;
     double peak_sum = 0, peak_least = 0, peak_most = 0;  // 0.6.0: the punches' stroke speeds (m/s): the threshold's data
+    long peaks = 0;  // 0.6.5: strokes whose peak is in them (taken as each fist stops: a punch may go to the game sooner)
 };
 GestureCount g_gest;
 // 0.6.0: what the game did over the 10 s log's window (game_events: its hooks), and how the gestures turned out: a punch
@@ -399,10 +554,36 @@ GestureCount g_gest;
 struct GameCount {
     long given = 0, taken = 0, sense = 0, landings = 0, swing_webs = 0, shots[2] = {}, heavy = 0, counters = 0,
          steps = 0, aimed[2] = {}, strikes = 0, strikes_landed = 0;
+    long sided = 0, behind = 0;  // 0.6.5 (haptic_direction): warnings and blows felt on a side or ahead, behind
     double land_ms_sum = 0, land_ms_most = 0;
 };
 GameCount g_gc;
-double g_gc_strike_at = -1;  // the last punch or thwip not yet followed by a landed blow
+// The punches and thwips not yet followed by a landed blow, oldest first (0.6.5: each its own time; until then a second
+// strike put its time over the first's, and quick punches were undercounted)
+struct StrikeTimes {
+    double at[8] = {};
+    int n = 0;
+    void push(double t) {
+        if (n == 8) {
+            std::copy(at + 1, at + 8, at);
+            n--;
+        }
+        at[n++] = t;
+    }
+    void drop_before(double t) {
+        int k = 0;
+        while (k < n && at[k] < t) k++;
+        std::copy(at + k, at + n, at);
+        n -= k;
+    }
+    double pop() {
+        const double t = at[0];
+        std::copy(at + 1, at + n, at);
+        n--;
+        return t;
+    }
+};
+StrikeTimes g_gc_strikes;
 long g_ik_posed_frames[2] = {0, 0}, g_ik_head_hidden = 0, g_ik_frames = 0;
 // 0.6.0: his whole body over the 10 s log's window (skin_ik Status: body, turned, head_off)
 long g_ik_body_frames = 0;
@@ -410,6 +591,38 @@ long g_ik_body_frames = 0;
 // wrist (cm) and his hand's line (wrist to the middle finger) against the target's fingers (degrees), each hand, over the
 // 10 s log's window, in frames that arm followed
 glx::skin::Targets g_last_targets;
+// 0.6.5 the phone's selfie lens (the Camera app's lens over the glass): now and then a frame is drawn from it instead of
+// the eyes (plan_camera, corr_from_camera; glx::hold_eyes: the eyes keep the last frame's pictures, the left one put back
+// from g_selfie_keep). First person only; the viewfinder only while he stands still (a held frame is a frame shown twice),
+// the shutter at once.
+bool g_selfie_next = false, g_selfie_now = false;
+Pose g_selfie_lens;  // tracking: the lens (phone_front_lens) this frame
+double g_selfie_at = -10;
+GLuint g_selfie_keep_tex = 0, g_selfie_keep_fbo = 0;
+int g_selfie_keep_w = 0, g_selfie_keep_h = 0;
+bool selfie_possible();
+// 0.6.9 (selfie_live; the owner's 0.6.8: the selfie view "starts running at like a low choppy frame rate ... make sure they
+// both run equally"): the selfie lens LIVE. Each frame of the eyes his own draws go once more into the lens's picture (the
+// GL layer's set_lens, after the right eye's replay: no frame of the eyes is taken); the Camera's picture is that over the
+// world behind him (PhoneRenderer::compose_selfie). That world comes from a held frame drawn from the lens WITHOUT him, wide
+// (a seed: glx::hold_without_him), when the lens opens, then while he stands still every 3 s, or 1 s after the lens has
+// turned off the seed's middle or he has moved 1.5 m from it. Off (option selfie_live), its picture missing 30 frames
+// running (0.6.8's way for 3 s, then tried again), or the layer's lens picture or the phone's shader failed: 0.6.8's way.
+bool g_selfie_live = false;                              // this frame: his draws into the lens's picture
+bool g_selfie_seed = false, g_selfie_seed_next = false;  // this (next) held frame: a seed of the backdrop, without him
+bool g_back_fresh = false;   // the backdrop is of this opening of the lens (closed: the next opening seeds at once)
+double g_seed_asked = -100;  // when the last seed was asked for
+double g_seed_k_new[9] = {}, g_back_k[9] = {};  // a seed's camera: world directions to its clip x, y, w (row-major)
+float g_seed_at_new[3] = {}, g_back_at[3] = {};  // and its place (world)
+bool g_seed_k_new_ok = false, g_back_k_ok = false;
+float g_selfie_h[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};  // this frame: the lens's clip x, y, 1 to the backdrop's (column-major)
+bool g_selfie_stale = true;  // the lens looks off the backdrop's middle, or he is 1.5 m from where it was taken
+int g_selfie_misses = 0, g_selfie_misses_streak = 0;  // (the streak: fallbacks with no live picture between)
+double g_selfie_old_until = 0;  // 0.6.8's way until then
+bool g_selfie_live_told = false, g_selfie_fail_told = false;
+long g_selfie_live_frames = 0, g_selfie_seeds = 0, g_selfie_fallbacks = 0;
+bool selfie_live_way(double now);
+bool g_gl_frame_open = false;  // between glx::begin_frame and end_frame (the camera seen in it is the frame's own)
 double g_hand_err_sum[2] = {}, g_hand_err_most[2] = {}, g_hand_turn_sum[2] = {}, g_hand_turn_most[2] = {};
 long g_hand_err_n[2] = {};
 float g_ik_turned_most = 0, g_ik_head_off_most = 0;
@@ -445,6 +658,7 @@ jfieldID g_fid_hooks_frame = nullptr;
 // CPU time of the frame's parts (ms, summed since the last 10 s line): the game's step (its update and draw calls,
 // recorded), the replay (the right eye) and the port's work after it, the frame to the headset
 double g_t_step = 0, g_t_end = 0, g_t_finish = 0;
+std::vector<float> g_t_ms;  // 0.6.9 (multiview R2): each 3D or flat frame's step and the port's work (ms), for p50 / p90 / p99
 // 0.6.0: the game's step alone (its update and draw calls), for the log: the longest in 10 s, how many over 20 and 50 ms,
 // the steps before the first 3D frame (the loading: the recompiled engine's sign), every step over 250 ms (at most 60)
 double g_step_most = 0, g_steps_ms_total = 0, g_first_3d_at = -1;
@@ -461,6 +675,7 @@ float g_snap_fov[2][4];
 // the views the eyes' targets were last drawn from
 Pose g_drawn_pose[2];
 float g_drawn_fov[2][4];
+int g_drawn_dots[2][2] = {};  // 0.6.5: the columns of the eyes' targets that view is of (first, one past the last)
 bool g_drawn_valid = false;
 // 0.6.4: how the frame's camera draws were made for the eyes (corr_from_camera's last call of the frame; vr/eye_frustum.h):
 // the views the headset is given follow it
@@ -478,13 +693,77 @@ struct EyesFrame {
     Quat to_cam[2];          // each eye's turn against the camera (g_frame_rel_c): the camera's = the eye's * conj
     float offset_cm = 0;     // half the eyes' distance the pictures were drawn apart
     bool flip_x = false, flip_y = false;  // the scene's framebuffer against the picture (the projection's sx, sy < 0)
+    // 0.6.5: the columns of the one frustum's picture each eye sees (gl/scene_size.h eye_dots): what the headset is given
+    // (0.6.6: the game draws all of it all the same). `part` false: the whole picture.
+    bool part = false;
+    int dots[2][2] = {};
+    // 0.6.9 (multiview R3, option eye_frustum): each eye drawn with its own off-axis frustum, its columns alone (`dots`, of
+    // the one frustum's picture `crop` dots wide, as it would have been drawn): the scene's pictures are as wide as an
+    // eye's columns, the eye's matrix maps them onto the whole of it (crop_map). 0: not this frame.
+    int crop = 0;
 };
 EyesFrame g_eyes_frame;
+// 0.6.5 the eyes' pictures' sizes (the Resolution option): the scene's, and the columns of it an eye is handed, made as the
+// game starts from the eyes' pictures' size and the headset's fields of view (the last run's, kept in a file: they are not
+// known before its first frame; a Quest 3's the first time).
+glx::SceneSize g_scene_px;
+int g_res_want = 0;    // 0.6.7: the Resolution chosen in the headset's VR menu, waiting to be made (0: none; apply_resolution)
+double g_res_due = 0;  // when (a few clicks in a row make it once)
+// 0.6.7 (res42): the last live change, for the first count of the eyes' drawn dots after it (eyes_dots): the frame it was
+// made before, the Resolution and each eye's picture before and after (-1: none waiting)
+long g_res_changed_frame = -1;
+int g_res_changed[2][3] = {};  // {percent, eye width, eye height}: before, after
+int g_hand_w = 0;
+// 0.6.9 (multiview R3, option eye_frustum): the scene's pictures are made only as wide as the columns an eye is handed
+// (g_hand_w of g_scene_px.w, the one frustum's picture as 0.6.8 drew it): each eye drawn with its own off-axis frustum
+// (corr_from_camera: crop_map). Made again between two frames when it changes (apply_eye_frustum): the option, the eye
+// guard KEEPING an older way (its level 1 or 2: 0.6.8's way exactly), the Resolution.
+bool g_crop_sized = false;
+long g_crop_frames = 0, g_crop_whole = 0;  // 3D frames of the 10 s: each eye's own frustum; the whole picture instead
+bool g_crop_told = false;
+float g_sized_fov[2][4] = {{-0.9425f, 0.6981f, 0.7679f, -0.9599f}, {-0.6981f, 0.9425f, 0.7679f, -0.9599f}};
+bool g_fov_kept = false;
+glx::EyeCorners g_eye_corners;  // plan_eyes' of this frame
+glx::EyesFrustum g_eyes_frustum;
+// 0.6.6: what the pictures have to spare this frame, by the head's turn (gl/scene_size.h SpareView), and the watch over
+// them (vr/eye_guard.h; what it has proven is kept for this version: files/vr_eye_guard.txt)
+glx::SpareView g_spare;
+quest::Quat g_spare_head;
+std::int64_t g_spare_at = 0;
+EyeGuard g_eye_guard;
+// 0.6.10 (vis67, vr/dark_cover.h, option dark_stage): the menus' calm place under a black picture of the game's (its first
+// cutscene opens with ~5 s of black; a fade), and under the first frames of 3D after the calm place alone
+DarkCover g_dark;
+WebColourHold g_web_colour;  // 0.6.11 (v68): the suit's web colour from the first web (vr/web_colour.h)
+DarkCoverGl g_dark_gl;
+float g_dark_yaw = 0;             // the calm place's turn while it covers: the head's as it began (it stays still)
+// (0.6.10 rev67b: the turn the menus' calm place was shown at last (non-3D frames); a cover assumed as 3D begins after the
+// calm place alone keeps it, so the calm place does not jump round at that change)
+float g_stage_yaw = 0;
+bool g_prev_stage_only = false;   // the last frame drawn showed the calm place alone (no eyes' pictures): loading, a wait
+bool g_prev_3d = false;
+long g_dark_from = 0;             // counts of frames before this one say nothing to the cover (3D begun after the calm place)
+long g_dark_lines = 0;
+// 0.6.10 (vis67, vr/view_edge.h; the owner's 0.6.9 point 7, a black box at the bottom): how far each lens's view at the
+// frame reached past the picture given to it (out of it is black), counted for the 10 s line
+EdgeCount g_edge;
+long g_eye_guard_since = 0;  // the frame its level changed
+double g_dots_next = 0, g_dots_told = -100;
+bool g_dots_scene = false;
 // the eyes over 10 s (the line "vr: the eyes over 10 s")
 long g_eyes_frames[4] = {};
 long g_eyes_mono = 0;
+// 0.6.10 (vis67): of the game's-frustum frames, those whose eyes drew their own columns of it (option eye_frustum: each eye
+// its own off-axis frustum, crop_eyes), and those handed columns of the one picture (0.6.6's way)
+long g_eyes_cropped = 0, g_eyes_columns = 0;
 long g_eyes_corrected = 0, g_eyes_plain = 0, g_eyes_plain_depth = 0, g_eyes_drawn = 0;
+long g_eyes_own_rewrites = 0;  // 0.6.5: the game's writes over the layer's own uniforms (gl_layer on_uniform)
+long g_eyes_early = 0;         // 0.6.6: camera draws before the frame's camera was seen (gl_layer.h early_draws)
+int g_eyes_cameras = 0;        // ... the most cameras a frame's matrices were made from
 float g_eyes_fov_h = 0, g_eyes_fov_v = 0;
+// 0.6.6 (eyes_dots): the frame, size and columns of the count of the eyes' drawn dots that was begun
+long g_dots_frame = 0;
+int g_dots_size[2] = {}, g_dots_cols[2][2] = {};
 
 enum Feel { kFeelCombat, kFeelSwing, kFeelTouch, kFeelMenu, kFeelSound };
 
@@ -532,7 +811,7 @@ struct Floor {
     float amp = 0;
     Feel kind = kFeelTouch;
 };
-Floor g_floor[2][4];  // ([2] 0.6.3: the wind of a dive; [3] 0.6.4: the Spider-Sense)
+Floor g_floor[2][5];  // ([2] 0.6.3: the wind of a dive; [3] 0.6.4: the Spider-Sense; [4] 0.6.5: a hold on a wall)
 // 0.6.3 the 10 s log: the webs (each hand's lines seen flying, holding, frames a strand was drawn), what was felt
 long g_web_shot_n[2] = {}, g_web_held_n[2] = {}, g_strand_frames[2] = {}, g_tugs = 0, g_sound_blows = 0, g_wind_frames = 0;
 float g_weights_most = 0;
@@ -542,6 +821,9 @@ double g_touch_sum[2] = {};
 float g_touch_most[2] = {};
 long g_tension_frames = 0;
 float g_tension_most = 0;
+// 0.6.5 the game's own events felt (event_feel.h, option haptic_events), in time; and the 10 s log's numbers of them
+EventFeelPlayer g_ev_player;
+long g_ev_seen[kEvKinds] = {}, g_ev_placed = 0, g_ev_felt = 0, g_ev_runs = 0;
 
 void clip(int hand, double now, float amp, float hold, float fade, Feel kind = kFeelCombat) {
     if (hand < 0 || hand > 1) return;
@@ -602,7 +884,12 @@ void update_foveation(const quest::FrameInfo& fi, double now) {
         const Vec3 d = quest::rotate(ef.to_cam[e], Vec3{0, 0, -1});
         const float l = std::tan(ef.fov[0]), r = std::tan(ef.fov[1]), u = std::tan(ef.fov[2]), dn = std::tan(ef.fov[3]);
         if (!(d.z < -1e-3f)) continue;
-        const float fx = (2.0f * (d.x / -d.z) - (r + l)) / (r - l), fy = (2.0f * (d.y / -d.z) - (u + dn)) / (u - dn);
+        float fx = (2.0f * (d.x / -d.z) - (r + l)) / (r - l);
+        const float fy = (2.0f * (d.y / -d.z) - (u + dn)) / (u - dn);
+        // 0.6.9 (R3, each eye its own frustum): the point where the eye's own picture has it (its columns of the one
+        // frustum's picture over the whole of the scene's: never mirrored then)
+        float a = 1, b = 0;
+        if (ef.crop > 0 && glx::crop_map(ef.dots[e][0], ef.dots[e][1], ef.crop, a, b)) fx = a * fx + b;
         focal[e][0] = std::clamp(ef.flip_x ? -fx : fx, -1.0f, 1.0f);
         focal[e][1] = std::clamp(ef.flip_y ? -fy : fy, -1.0f, 1.0f);
     }
@@ -612,7 +899,7 @@ void update_foveation(const quest::FrameInfo& fi, double now) {
         focal[e][0] = r - l > 0.0f ? -(r + l) / (r - l) : 0.0f;
         focal[e][1] = u - d > 0.0f ? -(u + d) / (u - d) : 0.0f;
     }
-    glx::set_foveation(g_fov_level, focal);
+    glx::set_foveation(g_eye_guard.level >= 2 ? 0 : g_fov_level, focal);
 }
 
 void clips_frame(double now, double frame_seconds) {
@@ -646,9 +933,13 @@ void configure_motion() {
     m.gestures = g_settings.gestures;
     m.head_dodge = g_settings.head_dodge;
     m.palm_counter = g_settings.palm_counter;
+    m.reach_prompts = g_settings.reach_prompts;
+    m.slingshot = g_settings.slingshot;
     m.swing_steer = g_settings.swing_steer;
     m.swing_style = g_physics_on ? 0 : 1;  // (set again each frame: first person only)
     m.punch_speed = g_settings.punch_speed;
+    m.punch_early = g_settings.combat_speed > 0;  // 0.6.5: a punch goes to the game as it counts (combat_speed.h)
+    m.web_taps = g_settings.web_taps;  // 0.6.9 (inputs O)
     m.air_flip = g_settings.air_flip;
     m.turn = g_settings.turn;
     m.snap_degrees = g_settings.snap_degrees;
@@ -662,14 +953,36 @@ void configure_motion() {
 MotionEvents gamepad(JNIEnv* env, const quest::FrameInfo& fi, const MotionInput& in) {
     PadOut out;
     const MotionEvents ev = g_motion.update(in, out);
+    // 0.6.9 (inputs B, input_guard.h PadSpent): every button held down across a change of the scene (a menu opened or closed, a
+    // cutscene began or ended, the VR options closed, focus back) is sent up and kept up until the port lets it go
+    const int spent = g_pad_spent.filter(out.value, in.scene_changed);
+    if (spent > 0 && ++g_spent_logged <= 80) {
+        char names[96] = {};
+        int used = 0;
+        for (int code = 1; code <= 21; code++) {
+            if (!pad_button(code) || !g_pad_spent.spent(code) || !g_pad_down[code]) continue;
+            const int w = std::snprintf(names + used, sizeof(names) - used, "%s%s", used > 0 ? ", " : "", pad_name(code));
+            if (w < 0 || used + w >= static_cast<int>(sizeof(names))) break;
+            used += w;
+        }
+        LOGI("vr: the scene changed (%s) with %d of the game's buttons held (%s): each spent until let go", in.menus ? "a menu up"
+             : in.play ? "play" : "a cutscene or a screen", spent, used > 0 ? names : "pressed this frame");
+    }
     for (int code = 1; code <= 21; code++) {
+        const bool down = pad_button(code) && out.value[code] > 0.5;
+        if (down && !g_pad_down[code]) g_presses.add(in.now, pad_name(code));
+        g_pad_down[code] = down;
         hid(env, code, out.value[code]);
     }
+    // in a menu B is Android's BACK, but only a B pressed while the menu is up (0.6.9: logs 17 250.483, a B held from play
+    // became BACK on the pause menu's first frame, its "go back to the Main Menu?")
     const bool b = (g_settings.left_handed ? fi.controls.y : fi.controls.b) && game_ready();
-    if (in.menus && b && !g_back_down) {
+    const bool back = g_back_edge.update(b, in.menus, in.scene_changed);
+    if (back && !g_back_down) {
         key(env, true, 4);
         g_back_down = true;
-    } else if ((!in.menus || !b) && g_back_down) {
+        g_presses.add(in.now, "BACK");
+    } else if (!back && g_back_down) {
         key(env, false, 4);
         g_back_down = false;
     }
@@ -847,11 +1160,47 @@ struct Flip {
 struct ControlCount {      // 0.6.1, the 10 s log
     long a_jumps = 0, finisher_punches = 0, a_prompt_frames = 0, finisher_frames = 0, air_frames = 0;
     bool a_was = false;
+    bool tap_a_was = false;  // 0.6.6 (qte.h): A down for the game's shoot bar last frame (the log line)
     long pull_gestures = 0, fight_frames = 0;
+    // 0.6.5 (reach_prompts.h): A pressed by a reach of one hand, of both, by the slingshot, the slingshot taken hold of and
+    // drawn; frames a button they answer was there (one hand's, both hands', the launch's); hand-frames out ahead that did
+    // not count, by ReachWhy
+    long reach_one = 0, reach_two = 0, slung = 0, sling_aimed = 0, sling_drawn = 0, reach_frames[3] = {}, reach_why[6] = {};
+    // 0.6.9 (fix15, motion.cpp MotionEvents.a_kept_off): presses of A kept from the game in play (nothing took A: the pause)
+    long a_kept_off = 0;
 } g_ctl;
+long g_a_kept_off_total = 0;  // 0.6.9 (fix15): ... since the start
+// 0.6.9 (fix15, gl_layer set_lens_ball): his mask's lenses' black frames left out round the game's head joint (the owner's
+// black shards while swinging, logs_16): frames given the ball and how far the game's head joint stood from the eyes
+// (game units), over 10 s; the outline's draws so given at the last line (glx::lens_ball_draws counts since the start)
+long g_lens_frames = 0, g_lens_draws_seen = 0;
+double g_lens_off_sum = 0, g_lens_off_most = 0;
+bool g_lens_told = false;
+// 0.6.9 (fix15, item 6; gl/head_cut.h low_fade_matrices): frames his legs' fade was on, off for want of his legs (not
+// drawn through skin_ik this frame or the last 3), over 10 s
+long g_low_frames = 0, g_low_none = 0;
+bool g_low_told = false;
+// 0.6.10 (body64, option near_fade): frames the near-eye dither fade was on, with each eye's own place (not the middle), the
+// legs' part fade (eased 0..1, the time of its last step and of the last ask, frames it was on), its `gone` (cm)
+long g_near_frames = 0, g_near_eyes = 0, g_legs_faded = 0;
+// 1.0.0 (r73): first-person frames with his collar closed (neck_closed: the lid posed, the head's ball off) and those it was
+// asked for but not posed yet (his head not drawn closed yet), over 10 s
+long g_lid_frames = 0, g_lid_waits = 0, g_lid_frame = -1;
+bool g_near_told = false;
+float g_near_gone_cm = 0, g_legs_fade = 0;
+double g_legs_fade_at = -1, g_legs_asked = -1;
+long g_legs_fade_frame = -1, g_near_frame = -1;
+float g_low_legs[6][3] = {};
+long g_low_legs_frame = -1000;
 
 void flip_begin(int kind, double now);
 void flip_frame(double now, bool in_air);
+
+// 0.6.5: what he has met by now and is still to be told of (the hints come in play, never in a fight)
+struct Teach {
+    int swings = 0;      // webs he swung on
+    bool sided = false;  // a warning or a blow was felt on its side
+} g_teach;
 
 WorldMap world_map(float own_yaw) {
     WorldMap m;
@@ -934,6 +1283,79 @@ void map_dir(const WorldMap& m, Vec3 v, float out[3]) {
     for (int i = 0; i < 3; i++) out[i] = v.x * m.r[i] + v.y * m.u[i] - v.z * m.f[i];
 }
 
+// ---- 0.6.5 climbing by hand and wall runs (climb.h drives the game, climb_physics.h has the rules). Each hand's hold is
+// kept in the game's world: where the controller held as it took hold (the anchor, which his body is moved by) and his
+// own hand as it rests on the surface there (arm_targets draws it from here each time it makes his targets).
+struct ClimbHand {
+    LatchState latch;
+    int id = 0;                        // this hold (ClimbAskHold.id)
+    double since = -10;                // taken
+    double lost_since = -1;            // the controller not tracked since (a moment is kept)
+    float anchor[3] = {};              // world (game units): the controller's grip as it took hold
+    float hand[3] = {};                // ... the controller's grip now, from his place (game units)
+    float n[3] = {0, 0, 1};            // the surface (world, unit)
+    float palm[3] = {};                // where his palm rests on it (world, game units)
+    float f_to[3] = {};                // his fingers' way on it (world, unit)
+    float f_was[3] = {};               // the controller's fingers' way as it took hold (world): how far the hand turned
+    float from[3] = {}, f_from[3] = {}, b_from[3] = {};  // his hand as it was drawn as it took hold (world)
+    float curl[5] = {};
+    float on = 0;                      // 0..1 from where it was drawn to the hold, over a tenth of a second
+    float off = 0;                     // let go: 1..0 of what it was drawn off the controller, let go over as long
+    float off_at[3] = {}, f_shown[3] = {}, b_shown[3] = {};  // (world: the drawn wrist less the controller's, the ways)
+    Vec3 anchor_pos;                   // the recentre it was taken under (another one lets it go)
+    float anchor_yaw = 0;
+    ThrowMeter meter;                  // the hand against his head (the room): the throw as the last hold lets go
+    Vec3 rel_was;                      // the hand against his head last frame, and how fast it moved (m/s)
+    bool rel_known = false;
+    float speed = 0;
+    // the surface it was last right on (the room, tracking): a press a moment after it said so still takes it
+    Vec3 seen_at, seen_n, seen_palm;
+    bool seen_convex_edge = false;
+    double seen_at_t = -10;
+    // 0.6.8 (move46, move47) the palm on or near a wall (climb_near) then; its thrust (PushHand: offered once it ended with
+    // the hand still open), and the arm's speed of it as it would move him (the world) for a push off the wall (climb.cpp
+    // PushOff)
+    double wall_at_t = -10;
+    NearGrip near_grip;                // (move47: its grip closed as it was thrown, a punch: no hold near a wall)
+    float raw_speed = 0;               // (move47: m/s this frame, unsmoothed: a fist closing as the hand flies)
+    PushHand push;
+    bool push_ok = false;
+    float push_v[3] = {0, 0, 0};
+};
+ClimbHand g_climb[2];
+int g_climb_ids = 0;
+bool g_climb_on = false;           // this frame: holds may be taken (option, Physics, his own view, in play, the touch on)
+bool g_climb_has = false;          // ... a hand or a wall run has him (climb.h's state as the last step left it, or a hold)
+bool g_climb_holding = false;      // ... a hand holds (the view's head filter off: the eyes exactly at his joint)
+double g_climb_ease_until = -10;   // the view's jumps are eased until then (CamPlan.ease_jumps) ...
+bool g_climb_ease = false;         // ... this frame
+float g_climb_dt = 1.0f / 72.0f;   // this frame's seconds (CamPlan.frame_dt)
+double g_climb_touch_at[2] = {-10, -10};  // the hand touch last said that hand is at a surface (Overlay::prepare)
+// 0.6.10 (collide67; the owner's 0.6.9: "I can't climb walls anymore"): 3D play frames with the touch On, and of them those
+// the scene's depth was handed to it (the 10 s touch line); in a row without (a line of its own at 2 s, once a minute)
+long g_touch_depth_frames[2] = {0, 0};
+int g_touch_dry = 0;
+double g_touch_dry_told = -1e9;
+const char* g_touch_dry_why = "";  // (the last frame's without it: why)
+WebOff g_climb_web;                // a web pulled while the wall had him: it lets him go (ClimbAsk.web)
+int g_climb_throw_id = 0, g_climb_jump_id = 0;
+float g_climb_throw_v[3] = {0, 0, 0};
+ClimbDriveState g_climb_st;        // climb.h's state after the last step, and its counts as last looked at
+ClimbDriveState g_climb_seen;
+bool g_climb_seen_known = false;
+struct ClimbLog {                  // the 10 s log
+    long ready[2] = {}, taken[2] = {}, late[2] = {}, let_go[2] = {}, throws = 0, lost[2] = {}, slips[2] = {}, nothing[2] = {};
+    long taken_near[2] = {};  // 0.6.8 holds taken with the hand near the wall (not right on it)
+    long no_fight = 0, no_web = 0, no_phone = 0, no_floor = 0, no_touch = 0, no_off = 0;
+    long a_off = 0, webs_off = 0, held_frames = 0, onwall_in = 0, onwall_in_ours = 0, run_steps = 0, wall_hits = 0;
+    long dropped_place = 0, dropped_state = 0, dropped_recentre = 0, dropped_play = 0;
+    float arm_most = 0, held_most = 0;
+} g_cl;
+// A hand held by the world: no fist, the hand touch leaves it alone, its place is the hold's.
+bool climb_held(int h) { return h >= 0 && h < 2 && g_climb[h].latch.latched; }
+// ... or still drawn coming off its hold
+bool climb_shown(int h) { return climb_held(h) || (h >= 0 && h < 2 && g_climb[h].off > 0); }
+
 // Before the game's step: what the camera hook gives the engine this frame (engine_camera.h). In first person:
 //  - B (0.6.0, the view locked to his body): the eyes' centre at his head joint as the step leaves it (the hook reads
 //    it, only its vertical bob steadied: CamPlan.head_filter 1), plus the view's rotation times (0.07 up, 0.10
@@ -959,6 +1381,9 @@ bool g_chest_valid = false;
 // eyes were moved by it (0.4 m across at most, -1.2..+0.4 m up and down); the IK bends and lowers him by it
 float g_frame_lean[3] = {};
 bool g_frame_lean_valid = false;
+// 0.6.9 (menus F, vr/body_calib.h): the floor under the room's origin (head over the floor less the head's y, while the
+// headset knows the floor), and this frame's shift of the crouch for the calibrated standing eye height (standing only)
+float g_eye_shift = 0;
 
 // A4 for any view the hook gives the engine (first person, 0.6.2 a cutscene around him): the engine's camera at the
 // eyes' centre, pitched to the middle of their vertical field (g_frame_centre: cam_q), each eye against it
@@ -969,27 +1394,41 @@ struct EyesPlan {
     Quat cam_q;   // the engine's camera's (head_q pitched)
     Vec3 centre;  // the eyes' centre against the anchor
 };
+// 0.6.6: the frustum and near plane the hook is given for this step (the last plan's): the projection this frame's camera
+// will have is known before its draws show it (corr_before_draws). Not ok: the hook is given none (or the phone's selfie
+// lens's, which is no eye's). g_lens_seen: the plan of the frame glx::camera() is from (what proves the plan, EarlyLens).
+LensPlan g_planned_lens, g_lens_seen;
+EarlyLens g_early_lens;
+long g_early_ways[3] = {};  // 0.6.6 the log: steps whose first draws had last frame's camera, the plan unchanged, a new plan
+void plan_lens(const CamPlan& plan) {
+    g_planned_lens.ok = plan.own && g_eyes_frustum.ok && !g_selfie_now;
+    g_planned_lens.tan_h = g_eyes_frustum.tan_h;
+    g_planned_lens.tan_v = g_eyes_frustum.tan_v;
+    g_planned_lens.near_plane = plan.near_m * plan.scale;
+}
+
 EyesPlan plan_eyes(CamPlan& plan) {
     EyesPlan ep;
     const Pose& e0 = g_frame_rel[0];
     const Pose& e1 = g_frame_rel[1];
     const Vec3 centre = (e0.position + e1.position) * 0.5f;
     const Quat head_q = e0.orientation;
-    // the eyes' frustum corners in the head's frame: their elevations, the pitch between the highest and lowest
+    // the eyes' frustum corners in the head's frame, the pitch between the highest and lowest of them, and the frustum
+    // both eyes are drawn with (gl/scene_size.h: what it has to spare; 0.6.2 to 0.6.4 had 10 degrees every side, which
+    // cost half the picture's sharpness)
     const Quat head_inv = quest::conjugate(head_q);
-    Vec3 corner[8];
-    float top = -10.0f, bottom = 10.0f;
+    glx::EyeCorners corners = glx::eye_corners(g_frame_fov);
     for (int e = 0; e < 2; e++) {
         const Quat q = head_inv * g_frame_rel[e].orientation;
         for (int k = 0; k < 4; k++) {
-            const Vec3 c{std::tan(g_frame_fov[e][k & 1]), std::tan(g_frame_fov[e][2 + (k >> 1)]), -1.0f};
-            corner[4 * e + k] = quest::rotate(q, c);
-            const float el = std::atan2(corner[4 * e + k].y, -corner[4 * e + k].z);
-            top = std::max(top, el);
-            bottom = std::min(bottom, el);
+            float* a = corners.at[e][k];
+            const Vec3 c = quest::rotate(q, Vec3{a[0], a[1], a[2]});
+            a[0] = c.x, a[1] = c.y, a[2] = c.z;
         }
     }
-    const float pitch = 0.5f * (top + bottom);
+    g_eye_corners = corners;
+    g_eyes_frustum = glx::eyes_frustum(corners, g_spare.across, g_spare.down);  // (0.6.6: by the head's turn)
+    const float pitch = g_eyes_frustum.pitch;
     const Quat pitch_q{std::sin(0.5f * pitch), 0.0f, 0.0f, std::cos(0.5f * pitch)};  // about the head's x
     const Quat cam_q = head_q * pitch_q;
     g_frame_centre = Pose{centre, cam_q};
@@ -998,25 +1437,61 @@ EyesPlan plan_eyes(CamPlan& plan) {
         g_frame_rel_c[e] = Pose{quest::rotate(inv, g_frame_rel[e].position - g_frame_centre.position),
                                 inv * g_frame_rel[e].orientation};
     }
-    // the frustum
-    const Quat to_cam = quest::conjugate(pitch_q);
-    float across_tan = 0;
-    for (const Vec3& c : corner) {
-        const Vec3 cc = quest::rotate(to_cam, c);
-        if (cc.z < -1e-3f) across_tan = std::max(across_tan, std::fabs(cc.x) / -cc.z);
-    }
-    // 0.6.2: 10 degrees to spare (was 3): a quick head turn moves the eyes more than 3 degrees between the step's
-    // culling and the picture the compositor shows (the owner's 0.6.1 test: the world's edges coming in late)
-    const float margin = 10.0f * quest::kPi / 180.0f, cap = 80.0f * quest::kPi / 180.0f;
-    const float h = std::min(std::atan(across_tan) + margin, cap);
-    const float v = std::min(0.5f * (top - bottom) + margin, cap);
-    plan.fovy = 2.0f * v;
-    plan.aspect = std::tan(h) / std::tan(v);
-    plan.own = h > margin && v > margin && std::isfinite(pitch);
+    plan.fovy = 2.0f * std::atan(g_eyes_frustum.tan_v);
+    plan.aspect = g_eyes_frustum.ok ? g_eyes_frustum.tan_h / g_eyes_frustum.tan_v : 1.0f;
+    plan.own = g_eyes_frustum.ok;
     ep.head_q = head_q;
     ep.cam_q = cam_q;
     ep.centre = centre;
     return ep;
+}
+
+// 0.6.6: what this frame's pictures have to spare: the head's turn since the last 3D frame (its own axes), each 3D frame
+// before its plan.
+void step_spare(const quest::FrameInfo& fi) {
+    const double dt = static_cast<double>(fi.display_time - g_spare_at) * 1e-9;
+    if (g_spare_at != 0 && dt > 0.001 && dt < 0.2) {
+        Quat d = quest::conjugate(g_spare_head) * fi.head.orientation;
+        if (d.w < 0) d = Quat{-d.x, -d.y, -d.z, -d.w};
+        const float s = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+        const float rate = s > 1e-6f ? 2.0f * std::atan2(s, d.w) / s * 57.29578f / static_cast<float>(dt) : 0.0f;
+        g_spare.step(d.y * rate, d.x * rate, d.z * rate, static_cast<float>(dt));
+    } else if (dt != 0) {
+        g_spare = glx::SpareView{};
+    }
+    g_spare_head = fi.head.orientation;
+    g_spare_at = fi.display_time;
+}
+
+// 0.6.5: the view hung at the game's own camera, in the room's axes (CamPlan.at_game_camera, room_*): the head's turn and
+// place from `yaw0` and `pos0` (against the anchor), `reach` metres at most; the HUD panel likewise.
+void plan_room(CamPlan& plan, const EyesPlan& ep, float yaw0, const Vec3& pos0, float most) {
+    const Quat to_start = quest::conjugate(quest::yaw_quat(yaw0));
+    const auto put = [](Vec3 v, float out[3]) {
+        out[0] = v.x;
+        out[1] = v.y;
+        out[2] = v.z;
+    };
+    put(quest::rotate(to_start, quest::rotate(ep.cam_q, Vec3{0, 0, -1})), plan.room_forward);
+    put(quest::rotate(to_start, quest::rotate(ep.cam_q, Vec3{0, 1, 0})), plan.room_up);
+    Vec3 off = quest::rotate(to_start, ep.centre - pos0);
+    const float reach = quest::length(off);
+    if (reach > most) off = off * (most / reach);
+    put(off, plan.room_offset);
+    plan.level = g_settings.level_horizon;
+    plan.mirror = g_up_sign * (g_yaw_sign_known ? g_yaw_sign : g_up_sign);  // (as the world map: 1, the engine's own)
+    plan.world_up[0] = plan.world_up[1] = plan.world_up[2] = 0;
+    plan.world_up[g_up_axis] = g_up_sign;
+    plan.room_valid = g_up_known;
+    // the HUD panel from the eyes in the same room axes (the game's world markers, if it shows any)
+    if (g_hud_last_valid && g_hud_last_w > 0 && g_hud_last_h > 0) {
+        const Pose hp = relative_to_anchor(g_hud_last);
+        const float sc = plan.scale;
+        put(quest::rotate(to_start, hp.position - ep.centre) * sc, plan.hud_room_centre);
+        put(quest::rotate(to_start, quest::rotate(hp.orientation, Vec3{1, 0, 0})), plan.hud_room_right);
+        put(quest::rotate(to_start, quest::rotate(hp.orientation, Vec3{0, -1, 0})), plan.hud_room_down);
+        put(quest::rotate(to_start, quest::rotate(hp.orientation, Vec3{0, 0, -1})), plan.hud_room_normal);
+    }
 }
 
 void plan_camera(bool own) {
@@ -1027,10 +1502,15 @@ void plan_camera(bool own) {
     // cuts his own hands: the headset keeps them farther off)
     // 0.6.2 (render): 12 cm in the air and in a swing, where far fronts fill the view and a hand is at the web or out
     // (the depth's step at 300 m: 6.7 cm at 8 cm, 4.5 cm at 12; at 1 km 75 and 50 cm: render report.md task 3)
-    plan.near_m = g_body_state == kMoveWall ? 0.04f
+    // (0.6.5: and while his hands hold a wall or he runs on one, in the air before the game's wall state too)
+    plan.near_m = g_body_state == kMoveWall || g_climb_has ? 0.04f
                   : (g_body_state == kMoveAir || g_body_state == kMoveSwinging) ? 0.12f : 0.08f;
+    plan.ease_jumps = own && g_climb_ease;  // 0.6.5 (climb_physics.h ViewEase)
+    plan.frame_dt = g_climb_dt;
     // 0.6.2 (render): Detail distance far keeps small things past the clip distance twice as far as the game's camera
-    plan.far_reach = g_settings.detail_distance >= 2 ? 2.0f : 1.0f;
+    // 0.6.5 the max render distance (option, live): four times as far (render_distance.h)
+    plan.far_reach = far_reach_for(g_settings.detail_distance, g_settings.max_distance);
+    plan.hide_web_lines = own && g_settings.eye_test != 4;  // 0.6.10: one web, the port's, from the step a web is shot in
     g_frame_owned = false;
     if (own) {
         const EyesPlan ep = plan_eyes(plan);
@@ -1041,13 +1521,16 @@ void plan_camera(bool own) {
         map_dir(m, quest::rotate(cam_q, Vec3{0, 0, -1}), plan.forward);
         map_dir(m, quest::rotate(cam_q, Vec3{0, 1, 0}), plan.up);
         std::copy(m.u, m.u + 3, plan.world_up);
-        plan.head_filter = 1;
+        // (0.6.5: none while a hand holds the world: the held hand is where the view puts it, and his body is moved by
+        // the controller as the view has it; a lag of the eyes would be a climb of its own)
+        plan.head_filter = g_climb_holding ? 0 : 1;
         // B: the eyes from his head joint
         const Vec3 o{0.0f, 0.07f, -0.10f};
         Vec3 eyes = o;
         if (g_settings.fp_body) {
             eyes = quest::rotate(head_q, o);
             Vec3 neck = centre - eyes + o;
+            neck.y += g_eye_shift;  // 0.6.9 (menus F): standing, the crouch from the measured eye height, not the recentre's
             const float across = std::sqrt(neck.x * neck.x + neck.z * neck.z);
             if (across > 0.4f) {
                 neck.x *= 0.4f / across;
@@ -1097,6 +1580,48 @@ void plan_camera(bool own) {
             plan.hud.screen_h = glx::game_height();
             plan.hud.valid = plan.hud.screen_w > 0 && plan.hud.screen_h > 0;
         }
+        // 0.6.5: should the game's camera be far off this step (or his head unread): its own shot, drawn around him. The
+        // head counts from where it did in the cutscene just over, or from where he faces as the shot begins.
+        if (!g_cine_origin_set || (g_frames - g_far_last > 36 && now_seconds() - g_cine_last_at > 1.0)) {
+            g_cine_yaw0 = quest::tracking_yaw(head_q);
+            g_cine_pos0 = centre;
+            g_cine_origin_set = true;
+        }
+        plan_room(plan, ep, g_cine_yaw0, g_cine_pos0, kCineReach);
+        std::copy(m.u, m.u + 3, plan.world_up);
+        if (g_selfie_now) {
+            // 0.6.5 this frame from the phone's selfie lens: the camera there (from his head joint as the eyes are, plus
+            // the lens's place from the eyes), looking out of the glass, its field of view the lens's over the whole
+            // left picture's shape (its middle 9:16 is the photo); no web from the hand this frame (the HUD's markers
+            // stay placed from the eyes' plane: from the lens they move by its few decimetres only)
+            const Pose lens = relative_to_anchor(g_selfie_lens);
+            float lw[3];
+            map_dir(m, eyes + (lens.position - centre), lw);
+            for (int i = 0; i < 3; i++) plan.offset[i] = lw[i] * sc;
+            map_dir(m, quest::rotate(lens.orientation, Vec3{0, 0, -1}), plan.forward);
+            map_dir(m, quest::rotate(lens.orientation, Vec3{0, 1, 0}), plan.up);
+            const int tw = glx::target_width(glx::kLeft), th = glx::target_height(glx::kLeft);
+            plan.fovy = g_selfie_seed ? kPhoneSelfieBackFovY : kPhoneSelfieFovY;  // (0.6.9 selfie_live: a seed, wide)
+            plan.aspect = tw > 0 && th > 0 ? static_cast<float>(tw) / static_cast<float>(th) : 1.0f;
+            plan.near_m = 0.05f;
+            plan.web[0] = plan.web[1] = false;
+        }
+        plan_lens(plan);
+    } else if (g_up_known && g_projy_known && g_settings.eye_test != 4 && g_settings.eye_test != 5) {
+        // 0.6.5 third person: the engine's camera at its own place, its field of view the eyes' (before, the eyes were
+        // drawn wider than the game had culled for). The head counts from the anchor, as it did.
+        const EyesPlan ep = plan_eyes(plan);
+        plan.near_m = 0.10f;
+        plan_room(plan, ep, 0.0f, Vec3{0, 0, 0}, 1.5f);
+        plan.at_game_camera = true;
+        plan_lens(plan);
+        if (g_hud_last_valid && g_hud_last_w > 0 && g_hud_last_h > 0) {
+            plan.hud.half_w = 0.5f * g_hud_last_w * plan.scale;
+            plan.hud.half_h = 0.5f * g_hud_last_h * plan.scale;
+            plan.hud.screen_w = glx::game_width();
+            plan.hud.screen_h = glx::game_height();
+            plan.hud.valid = plan.hud.screen_w > 0 && plan.hud.screen_h > 0;
+        }
     }
     engine_camera_plan(plan, g_frames);
 }
@@ -1120,31 +1645,12 @@ void plan_cutscene() {
         LOGI("vr: the cutscene around him: its camera ahead of where he faces now (%.0f deg from the recentred forward)",
              g_cine_yaw0 * 57.29578f);
     }
-    const Quat to_start = quest::conjugate(quest::yaw_quat(g_cine_yaw0));
-    const auto put = [](Vec3 v, float out[3]) {
-        out[0] = v.x;
-        out[1] = v.y;
-        out[2] = v.z;
-    };
-    put(quest::rotate(to_start, quest::rotate(ep.cam_q, Vec3{0, 0, -1})), plan.room_forward);
-    put(quest::rotate(to_start, quest::rotate(ep.cam_q, Vec3{0, 1, 0})), plan.room_up);
-    Vec3 off = quest::rotate(to_start, ep.centre - g_cine_pos0);
-    const float reach = quest::length(off);
-    if (reach > kCineReach) off = off * (kCineReach / reach);
-    put(off, plan.room_offset);
+    g_cine_last_at = now_seconds();
+    plan_room(plan, ep, g_cine_yaw0, g_cine_pos0, kCineReach);
     plan.at_game_camera = true;
-    plan.level = g_settings.level_horizon;
-    plan.mirror = g_up_sign * (g_yaw_sign_known ? g_yaw_sign : g_up_sign);  // (as the world map: 1, the engine's own)
-    plan.world_up[0] = plan.world_up[1] = plan.world_up[2] = 0;
-    plan.world_up[g_up_axis] = g_up_sign;
-    // the HUD panel from the eyes in the same room axes (the game's world markers, if a cutscene shows any)
+    plan_lens(plan);
     if (g_hud_last_valid && g_hud_last_w > 0 && g_hud_last_h > 0) {
-        const Pose hp = relative_to_anchor(g_hud_last);
         const float sc = plan.scale;
-        put(quest::rotate(to_start, hp.position - ep.centre) * sc, plan.hud_room_centre);
-        put(quest::rotate(to_start, quest::rotate(hp.orientation, Vec3{1, 0, 0})), plan.hud_room_right);
-        put(quest::rotate(to_start, quest::rotate(hp.orientation, Vec3{0, -1, 0})), plan.hud_room_down);
-        put(quest::rotate(to_start, quest::rotate(hp.orientation, Vec3{0, 0, -1})), plan.hud_room_normal);
         plan.hud.half_w = 0.5f * g_hud_last_w * sc;
         plan.hud.half_h = 0.5f * g_hud_last_h * sc;
         plan.hud.screen_w = glx::game_width();
@@ -1263,15 +1769,6 @@ Mat4 eye_correction(const glx::Camera& cam, const Pose& rel, const float fov[4],
     return eye_from_base(cam, rel, fov) * leveling(cam, false) * p_inv;
 }
 
-// The window depth the game's projection gives a point `metres` straight ahead.
-float window_depth(const glx::Camera& cam, float metres) {
-    const Mat4& p = cam.projection;
-    const float vz = cam.forward * metres * g_settings.world_scale;
-    const float w = p.at(3, 2) * vz + p.at(3, 3);
-    if (std::fabs(w) < 1e-9f) return 1.0f;
-    return 0.5f * (p.at(2, 2) * vz + p.at(2, 3)) / w + 0.5f;
-}
-
 // The camera's place in the world (its view's inverse).
 void camera_position(const glx::Camera& cam, float out[3]) {
     for (int i = 0; i < 3; i++) {
@@ -1349,11 +1846,85 @@ struct ArmSpace {
     Vec3 anchor_pos;
     float anchor_yaw = 0;
     long frame = -1;  // the frame it was taken in (g_frames)
+    float player[3] = {};  // 0.6.5: his place (player+0x20) as that view's step left it (climbing: the hand from it)
+    bool player_ok = false;
 };
 ArmSpace g_arm_space;
+long g_arm_ov_frame = -1;  // 0.6.5: the frame whose own step gave the view the targets were last made from
+BodyMeter g_meter;         // 0.6.5: how smoothly he is drawn (motion_meter.h; the 10 s log)
 
+// 0.6.5 climbing: a point and a way of the room (tracking, as the controllers and the hand touch have them) in the world
+// as arm space `a` put the room there (before the game's step: as the last step left it, his place with it).
+bool arm_world(const ArmSpace& a, const Vec3& p, float out[3]) {
+    if (!a.valid || !(a.scale > 1e-3f)) return false;
+    float d[3];
+    map_dir(a.m, quest::rotate(quest::conjugate(quest::yaw_quat(a.anchor_yaw)), p - a.anchor_pos) - a.centre, d);
+    for (int i = 0; i < 3; i++) out[i] = a.eye[i] + d[i] * a.scale;
+    return std::isfinite(out[0] + out[1] + out[2]);
+}
+bool arm_world_way(const ArmSpace& a, const Vec3& v, float out[3], bool unit = true) {
+    if (!a.valid) return false;
+    map_dir(a.m, quest::rotate(quest::conjugate(quest::yaw_quat(a.anchor_yaw)), v), out);
+    const float l = std::sqrt(out[0] * out[0] + out[1] * out[1] + out[2] * out[2]);
+    if (!std::isfinite(l) || (unit && l < 1e-6f)) return false;
+    if (unit) for (int i = 0; i < 3; i++) out[i] /= l;
+    return true;
+}
+
+// His palm on a hold (the touch's hand, overlay.cpp palm_middle: 5.6 cm from the wrist toward the fingers, 1.7 cm toward
+// the palm's face, at his hand's size) and the gap the touch keeps it off a surface.
+constexpr float kClimbPalmAlong = 0.05596f, kClimbPalmFace = 0.01715f, kClimbPalmGap = 0.004f;
+float climb_hand_size() {
+    const float s = g_settings.world_scale;
+    return s > 1e-3f && std::isfinite(s) ? std::clamp(100.0f / s, 0.5f, 2.0f) : 1.0f;
+}
+
+// His hand `h` as it is drawn: `wrist` (game units), `fingers`, `back` (unit), in the world, come as the controller has them
+// and go as the hold has them: eased onto it as it takes hold, turned on it as the player's hand turns (about the
+// surface's normal, climb_physics.h hold_turn), eased off it as it lets go.
+void climb_draw(int h, float wrist[3], float fingers[3], float back[3]) {
+    ClimbHand& c = g_climb[h];
+    const auto v3 = [](const float a[3]) { return Vec3{a[0], a[1], a[2]}; };
+    const auto put = [](const Vec3& v, float to[3]) { to[0] = v.x, to[1] = v.y, to[2] = v.z; };
+    const auto ease = [](float t) {
+        t = std::clamp(t, 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    };
+    const auto mix = [](const Vec3& a, const Vec3& b, float k) { return a + (b - a) * k; };
+    if (climb_held(h)) {
+        const Vec3 n = v3(c.n);
+        const float turn = hold_turn(v3(c.f_was), v3(fingers), n);
+        const Vec3 f0 = v3(c.f_to);
+        const Vec3 f = climb_detail::unit(f0 * std::cos(turn) + climb_detail::cross(n, f0) * std::sin(turn) +
+                                          n * (climb_detail::dot(n, f0) * (1.0f - std::cos(turn))));
+        const float units = climb_hand_size() * g_settings.world_scale;
+        const Vec3 rest = v3(c.palm) - f * (kClimbPalmAlong * units) + n * (kClimbPalmFace * units);
+        const float k = ease(c.on);
+        const Vec3 w = mix(v3(c.from), rest, k);
+        const Vec3 ff = climb_detail::unit(mix(v3(c.f_from), f, k)), bb = climb_detail::unit(mix(v3(c.b_from), n, k));
+        if (!climb_detail::finite(w) || quest::length(ff) < 0.5f || quest::length(bb) < 0.5f) return;
+        put(w - v3(wrist), c.off_at);
+        put(ff, c.f_shown);
+        put(bb, c.b_shown);
+        put(w, wrist);
+        put(ff, fingers);
+        put(bb, back);
+    } else if (c.off > 0) {
+        const float k = ease(c.off);
+        for (int i = 0; i < 3; i++) wrist[i] += c.off_at[i] * k;
+        const Vec3 f = climb_detail::unit(mix(v3(fingers), v3(c.f_shown), k));
+        const Vec3 b = climb_detail::unit(mix(v3(back), v3(c.b_shown), k));
+        if (quest::length(f) > 0.5f) put(f, fingers);
+        if (quest::length(b) > 0.5f) put(b, back);
+    }
+}
+
+Pose g_phone_cast_pose{};
+PhoneSpec g_phone_cast_spec{};
+bool g_phone_cast_on=false;
 void arm_targets(const OwnedView* ov) {
     glx::skin::Targets t;
+    glx::phone_corners(nullptr);
     g_arm_space.valid = false;
     if (ov == nullptr) {
         glx::skin::set_targets(t);
@@ -1371,6 +1942,9 @@ void arm_targets(const OwnedView* ov) {
     g_arm_space.anchor_pos = g_anchor_pos;
     g_arm_space.anchor_yaw = g_anchor_yaw;
     g_arm_space.frame = g_frames;
+    std::copy(ov->player, ov->player + 3, g_arm_space.player);
+    g_arm_space.player_ok = std::isfinite(ov->player[0] + ov->player[1] + ov->player[2]);
+    g_arm_ov_frame = ov->frame;
     const auto point = [&](Vec3 p, float out[3]) {
         float d[3];
         map_dir(m, p - c, d);
@@ -1381,9 +1955,20 @@ void arm_targets(const OwnedView* ov) {
         const float len = std::sqrt(out[0] * out[0] + out[1] * out[1] + out[2] * out[2]);
         for (int i = 0; i < 3; i++) out[i] = len > 1e-9f ? out[i] / len : 0.0f;
     };
+    if (g_phone_cast_on && ov->frame == g_frames && !ov->at_game_camera && g_settings.fp_body) {
+        float corners[8][3];
+        const auto& a=g_phone_cast_pose;
+        const auto& s=g_phone_cast_spec;
+        for (int i=0;i<8;i++) {
+            const Vec3 q{(i&1 ? .5f : -.5f)*s.width,(i&2 ? .5f : -.5f)*s.length,(i&4 ? .5f : -.5f)*s.thickness};
+            point(a.position+quest::rotate(a.orientation,q),corners[i]);
+        }
+        glx::phone_corners(corners);
+    }
     t.on = true;
     t.scale = scale;
-    std::copy(ov->head, ov->head + 3, t.head);
+    std::copy(ov->raw_head, ov->raw_head + 3, t.head);  // 0.6.5: the joint itself (his palette's), the eyes' ease beside it
+    for (int i = 0; i < 3; i++) t.bob[i] = ov->head[i] - ov->raw_head[i];
     std::copy(m.u, m.u + 3, t.up);
     std::copy(m.r, m.r + 3, t.right);
     // 0.6.1: his body turns toward the player's chest (step_chest), not toward the room's forward
@@ -1398,6 +1983,11 @@ void arm_targets(const OwnedView* ov) {
     // the player's neck: 7 cm under the eyes and 8 cm behind them
     point(Vec3{c.x, c.y - 0.07f, c.z + 0.08f}, t.neck);
     t.neck_valid = true;
+    // 0.6.8 the player's look (the head's turn against the anchor, as the left eye's: both turn as one): his head follows
+    // it wherever it is drawn (the selfie lens's frame; skin_ik turn_head), never in the eyes' own draws
+    direction(quest::rotate(g_frame_rel[0].orientation, Vec3{0.0f, 0.0f, -1.0f}), t.look);
+    direction(quest::rotate(g_frame_rel[0].orientation, Vec3{0.0f, 1.0f, 0.0f}), t.look_up);
+    t.look_valid = true;
     // 0.5.3: his own skeleton's arms (they name the mesh's elbows and shoulders) and his head hidden
     for (int s = 0; s < 2; s++) {
         ArmJoints j;
@@ -1408,27 +1998,69 @@ void arm_targets(const OwnedView* ov) {
         std::copy(j.wrist, j.wrist + 3, t.wrist[s]);
     }
     t.hide_head = true;
+    t.neck_lid = g_settings.neck_closed && g_settings.near_fade && g_settings.body_fade;
+    t.parts = g_settings.body_parts;
+    t.trunk_behind = !player_fighting();
     // the whole body: what he is doing (0.6.1: the game's own state, body_state.h Move; the turn toward the chest, the
     // legs) and the player's lean and crouch
     t.body_state = g_body_state;
     t.body_follow = g_settings.fp_body != 0;  // the neck camera: his body the game's, only his head hidden
     t.lean_valid = g_frame_lean_valid && g_settings.fp_body != 0;
     std::copy(g_frame_lean, g_frame_lean + 3, t.lean);
+    t.span_m = g_settings.body_span;  // 0.6.9 (menus F): his arms as long as the player's measured ones
+    t.arms_always = g_settings.arms_always;  // 0.6.10 (body64): his arms the player's in every frame (skin_ik.h)
     for (int h = 0; h < 2; h++) {
         const HandInput& hi = g_frame_hand[h];
         glx::skin::Hand& out = t.hand[h];
         // the neck camera (option fp_body 0): his arms stay the game's
         out.valid = g_frame_hands_valid && hi.valid && g_settings.fp_body != 0;
-        if (!hi.valid) continue;
+        if (!hi.valid) {
+            // 0.6.5: a hold kept through a moment the controller is not tracked: the hand stays on it as it lay
+            if (climb_held(h) && g_frame_hands_valid && g_settings.fp_body != 0) {
+                out.valid = true;
+                std::copy(g_climb[h].from, g_climb[h].from + 3, out.wrist);
+                std::copy(g_climb[h].f_was, g_climb[h].f_was + 3, out.fingers);
+                std::copy(g_climb[h].n, g_climb[h].n + 3, out.back);
+                climb_draw(h, out.wrist, out.fingers, out.back);
+                out.fixed = true;
+                std::copy(hi.curl, hi.curl + 5, out.curl);
+            }
+            continue;
+        }
         Vec3 wrist, fingers, back;
         glove_frame(relative_to_anchor(hi.grip), h == 0, wrist, fingers, back);
+        // (a hand held by the world, a hold on a wall: its world place goes into out.wrist, fingers and back HERE, where
+        // this step's eye is known; through the room it would shake by a step of his own way. Its touch_adjust: `held`)
         point(wrist, out.wrist);
         direction(fingers, out.fingers);
         direction(back, out.back);
+        if (climb_shown(h)) climb_draw(h, out.wrist, out.fingers, out.back);  // 0.6.5: on its hold, or coming off it
+        out.fixed = climb_held(h);  // (skin_ik moves no held hand along with his head)
         std::copy(hi.curl, hi.curl + 5, out.curl);
     }
     glx::skin::set_targets(t);
     g_last_targets = t;
+}
+
+// 0.6.5 his first draw of a frame is in the sun's shadow map, before any camera's: his pose was made there for the eye of
+// the step BEFORE (arm_targets ahead of the game's step), his hands a step of his way behind the controllers: 11 cm on
+// average and 49 at most in the owner's fights, nothing standing still. skin_ik asks here at that draw: the view this step
+// gave the engine is known by then.
+glx::skin::Fresh targets_for_pose() {
+    if (!g_frame_3d || !g_first_person || g_selfie_now) return glx::skin::Fresh::kStale;
+    if (g_arm_space.valid && g_arm_ov_frame == g_frames) return glx::skin::Fresh::kSeen;
+    const OwnedView ov = engine_camera_owned();
+    if (!ov.valid || ov.frame != g_frames || ov.at_game_camera) return glx::skin::Fresh::kStale;
+    float by = 0;
+    for (int i = 0; i < 3; i++) by += (ov.eye[i] - g_arm_space.eye[i]) * (ov.eye[i] - g_arm_space.eye[i]);
+    by = g_arm_space.valid && g_settings.world_scale > 1e-3f ? std::sqrt(by) / g_settings.world_scale : 0.0f;
+    g_meter.made++;
+    if (std::isfinite(by)) {
+        g_meter.made_sum += by;
+        g_meter.made_most = std::max(g_meter.made_most, by);
+    }
+    arm_targets(&ov);
+    return glx::skin::Fresh::kMade;
 }
 
 // 0.6.0 the city's people (civilians.h): the view and the player's hands in the game's world, as arm_targets puts his
@@ -1479,7 +2111,8 @@ bool camera_owned(const glx::Camera& cam, OwnedView& matched) {
     const OwnedView ov = engine_camera_owned();
     matched = ov;
     // (0.6.2: a cutscene around him too: the view hung at the cutscene's camera)
-    if (!((g_first_person || g_cine_3d) && ov.valid && ov.frame >= g_frames - 1)) return false;
+    // (0.6.5: third person too, its view hung at the game's camera)
+    if (!(ov.valid && ov.frame >= g_frames - 1 && (g_first_person || g_cine_3d || ov.at_game_camera))) return false;
     float at[3];
     camera_position(cam, at);
     const auto near = [&](const float e[3]) {
@@ -1535,6 +2168,51 @@ int overlay_body(BodyCapsule* out, int max) {
     return k;
 }
 
+// 0.6.5 after the frame's draws: his drawn wrists in the room against the controllers, his elbows and knees against his
+// head (motion_meter.h; told in the 10 s log, nothing is changed by it).
+void meter_body(const quest::FrameInfo& fi, const glx::skin::Status& ik, float dt) {
+    const ArmSpace& a = g_arm_space;
+    if (!g_last_targets.on || !a.valid || !(a.scale > 1e-3f)) {
+        g_meter.gap();
+        return;
+    }
+    g_meter.frames++;
+    if (!ik.body && !ik.posed[0] && !ik.posed[1]) {
+        g_meter.missed++;
+        g_meter.gap();
+        return;
+    }
+    if (ik.moved > 0) {
+        g_meter.moved++;
+        g_meter.moved_most = std::max(g_meter.moved_most, ik.moved / a.scale);
+    }
+    const Quat yaw = quest::yaw_quat(a.anchor_yaw);
+    for (int h = 0; h < 2; h++) {
+        // (0.6.5: a hand on a hold, or eased off one, is the world's, not the controller's: not measured against it)
+        if (!ik.settled[h] || !fi.hand_valid[h] || climb_shown(h)) {
+            g_meter.hand[h].gap();
+            continue;
+        }
+        float d[3];
+        for (int i = 0; i < 3; i++) d[i] = (ik.wrist[h][i] - a.eye[i]) / a.scale;
+        const Vec3 v{d[0] * a.m.r[0] + d[1] * a.m.r[1] + d[2] * a.m.r[2], d[0] * a.m.u[0] + d[1] * a.m.u[1] + d[2] * a.m.u[2],
+                     -(d[0] * a.m.f[0] + d[1] * a.m.f[1] + d[2] * a.m.f[2])};
+        Vec3 wrist, fingers, back;
+        glove_frame(fi.hand_grip[h], h == 0, wrist, fingers, back);
+        g_meter.hand[h].add(wrist, a.anchor_pos + quest::rotate(yaw, a.centre + v), dt,
+                            quest::length(g_overlay.push_of(h)) > 0.001f);
+    }
+    float pa[kWarpLimbs][3], pb[kWarpLimbs][3], r[kWarpLimbs];
+    const int n = glx::skin::body_limbs(pa, pb, r, kWarpLimbs);
+    const auto add = [&](PopCounter& c, int part) {  // (skin_ik.h: upper arms, forearms, hands, thighs, shins, torso)
+        if (part >= n || !(dt < 0.1f)) return c.gap();
+        const float* p = pa[part];
+        c.add(Vec3{(p[0] - g_last_targets.head[0]) / a.scale, (p[1] - g_last_targets.head[1]) / a.scale,
+                   (p[2] - g_last_targets.head[2]) / a.scale});
+    };
+    for (int s = 0; s < 2; s++) add(g_meter.elbow[s], 2 + s), add(g_meter.knee[s], 8 + s);
+}
+
 // 0.6.0: the room in the game's world this frame, for the hand touch (overlay.h WorldFromRoom): arm_targets' own map,
 // world = eye + scale * M * (R_yaw^T (p - anchor) - centre), M's columns the world's right, up and back (map_dir). Only
 // in first person and for this frame's arm space (overlay_body undoes the same map).
@@ -1578,7 +2256,7 @@ WorldFromRoom overlay_world() {
 WarpBody warp_body() {
     WarpBody b;
     float a[kWarpLimbs][3], e[kWarpLimbs][3], r[kWarpLimbs];
-    const int n = glx::skin::body_limbs(a, e, r, kWarpLimbs);
+    const int n = glx::skin::warp_limbs(a, e, r, kWarpLimbs);  // (0.6.5: sized to his mesh, his feet and shoulders too)
     if (n <= 0 || n > kWarpLimbs) return b;
     for (int i = 0; i < n; i++) {
         WarpLimb& l = b.limb[i];
@@ -1587,7 +2265,7 @@ WarpBody warp_body() {
             l.b[k] = e[i][k];
         }
         l.radius = r[i];
-        if (!(std::isfinite(l.a[0] + l.a[1] + l.a[2] + l.b[0] + l.b[1] + l.b[2] + l.radius) && l.radius > 0)) return WarpBody{};
+        if (!(std::isfinite(l.a[0] + l.a[1] + l.a[2] + l.b[0] + l.b[1] + l.b[2] + l.radius) && l.radius >= 0)) return WarpBody{};
     }
     b.count = n;
     b.valid = true;
@@ -1623,6 +2301,21 @@ WarpView warp_view(const glx::Camera& cam) {
         v.base_to_clip[e] = owned ? eye_from_base(cam, g_frame_rel_c[e], g_frame_fov[e])
                                   : eye_from_base(cam, g_frame_rel[e], g_frame_fov[e]);
     }
+    if (game_way) {
+        v.lens_valid = true;
+        v.lens[0] = v.lens[1] = p;
+    }
+    if (g_eyes_frame.part && game_way) {
+        // 0.6.5: the headset is given the eye's columns of the picture, and the depth's copy is of them: the same in NDC
+        // (space_warp_math.cpp warp_columns, tests/space_warp_test.cpp)
+        // (0.6.9 R3: each eye its own frustum: the columns of the one frustum's picture as wide as it would have been; the
+        // scene's pictures and the depth's copies are those columns alone, the same NDC)
+        const int sw = g_eyes_frame.crop > 0 ? g_eyes_frame.crop : glx::target_width(glx::kLeft);
+        for (int e = 0; e < 2; e++) {
+            v.base_to_clip[e] = warp_columns(v.base_to_clip[e], g_eyes_frame.dots[e][0], g_eyes_frame.dots[e][1], sw);
+            v.lens[e] = warp_columns(p, g_eyes_frame.dots[e][0], g_eyes_frame.dots[e][1], sw);
+        }
+    }
     const float sy = g_proj_y, sx = -f * g_proj_y;
     v.axis[0] = sx;
     v.axis[1] = sy;
@@ -1638,6 +2331,81 @@ WarpView warp_view(const glx::Camera& cam) {
     return v;
 }
 
+// 0.6.9 (selfie_live) the eyes' frame's camera seen: the lens's matrix (set_lens: the camera's clip space to the lens's, as an
+// eye's: its place and turn against the eyes' centre the camera is at, its field of view the glass's 9:16), and the
+// backdrop's seed turned into the lens (g_selfie_h; g_selfie_stale: a seed is due). None: the lens not live this frame.
+void selfie_lens_matrix(const glx::Camera& cam, const OwnedView& matched, bool his_eyes) {
+    const float nowhere[3] = {0, 0, 0};
+    if (!g_selfie_live || !his_eyes || !g_projy_known || !matched.valid) {
+        glx::set_lens(false, Mat4::identity(), 0, 0, nowhere, 0);
+        return;
+    }
+    const Pose lens = relative_to_anchor(g_selfie_lens);
+    const Quat inv = quest::conjugate(g_frame_centre.orientation);
+    const Pose rel{quest::rotate(inv, lens.position - g_frame_centre.position), inv * lens.orientation};
+    const float tv = std::tan(0.5f * kPhoneSelfieFovY);
+    const float th = tv * static_cast<float>(kPhoneCamTexW) / static_cast<float>(kPhoneCamTexH);
+    const float fov[4] = {-std::atan(th), std::atan(th), std::atan(tv), -std::atan(tv)};
+    const Mat4 c = eye_correction(cam, rel, fov, true);
+    glx::set_lens(true, c, kPhoneSelfieLiveW, kPhoneSelfieLiveH, matched.raw_head, 0.32f * g_settings.world_scale);
+    g_selfie_stale = true;
+    if (!g_back_k_ok) return;
+    double kl[9];
+    phone_direction_rows(c * cam.projection, cam.view, kl);
+    float mid[2] = {0, 0};
+    bool in_front = false;
+    if (!phone_backdrop_turn(kl, g_back_k, g_selfie_h, mid, in_front)) return;
+    // the lens's middle in the seed's picture (its middle 55% each way: the lens's edges still in it), and how far he is
+    // from where it was taken
+    const bool middle = in_front && std::fabs(mid[0]) < 0.55f && std::fabs(mid[1]) < 0.55f;
+    float at[3];
+    camera_position(cam, at);
+    const float dx = at[0] - g_back_at[0], dy = at[1] - g_back_at[1], dz = at[2] - g_back_at[2];
+    g_selfie_stale = !middle || std::sqrt(dx * dx + dy * dy + dz * dz) > 1.5f * g_settings.world_scale;
+}
+
+// 0.6.9 (multiview R3): the width of the one frustum's picture as 0.6.8 drew it (the eyes' columns are counted in it): the
+// scene's pictures' own, or with each eye's own frustum (g_crop_sized) the width they would have had.
+int union_width() { return g_crop_sized && g_scene_px.w > 0 ? g_scene_px.w : glx::target_width(glx::kLeft); }
+// The scene's pictures' real width (whatever the frame's mode: the layer's target_width is the game's in a flat one).
+int scene_real_w() { return g_crop_sized ? g_hand_w : g_scene_px.w; }
+
+// 0.6.6: the columns of the one frustum's picture (`union_w` wide) each eye is handed, for a camera whose frustum's
+// tangents are `fov` (left, right, ...): what each eye sees with the spare the head's turn asks (gl/scene_size.h). False:
+// the whole picture for both (the eye guard's level, mirrored, no frustum of the port's, nothing to leave out).
+bool eye_parts(const float fov[4], bool flip_x, int union_w, int dots[2][2]) {
+    if (g_eye_guard.level != 0 || flip_x || !g_eyes_frustum.ok || g_hand_w <= 0 || g_hand_w >= union_w) return false;
+    for (int e = 0; e < 2; e++) {
+        const int as = g_settings.eye_test == 1 || g_settings.eye_test == 2 ? 0 : g_settings.eye_test == 3 ? 1 : e;
+        float x0 = -1, x1 = 1;
+        glx::eye_columns(g_eye_corners, g_eyes_frustum.pitch, as, g_spare.across, std::tan(fov[0]), std::tan(fov[1]), x0, x1);
+        glx::eye_dots(x0, x1, union_w, g_hand_w, dots[e]);
+    }
+    return true;
+}
+
+// 0.6.9 (multiview R3): each eye's matrix made to draw its own columns `dots` (of the one frustum's picture, `union_w` wide)
+// over the whole of the scene's pictures: its own off-axis frustum (gl/scene_size.h crop_map, in front of the eye's
+// matrix: x' = a x + b w), and the GL layer told the same map for the screen places the game works out itself (the god
+// rays' centre). False: no map (`corr` unchanged).
+bool crop_eyes(const int dots[2][2], int union_w, Mat4 corr[2]) {
+    float a[2], b[2];
+    for (int e = 0; e < 2; e++) {
+        if (!glx::crop_map(dots[e][0], dots[e][1], union_w, a[e], b[e])) return false;
+    }
+    for (int e = 0; e < 2; e++) {
+        for (int j = 0; j < 4; j++) corr[e].at(0, j) = a[e] * corr[e].at(0, j) + b[e] * corr[e].at(3, j);
+    }
+    glx::set_eye_crop(true, a, b);
+    if (!g_crop_told) {
+        g_crop_told = true;
+        LOGI("vr: each eye its own frustum (option eye_frustum): the left eye columns %d-%d, the right %d-%d of the one "
+             "frustum's %d, each drawn over the whole of the scene's pictures (%d wide): nothing drawn that no eye sees",
+             dots[0][0], dots[0][1], dots[1][0], dots[1][1], union_w, scene_real_w());
+    }
+    return true;
+}
+
 // The matrices again from the frame's own camera, the moment the GL layer sees it (gl_layer.h set_corr_source).
 // First person when it is the view the hook gave the engine (this frame's or, before the step, the last one's);
 // a camera the hook left as the game had it (a cutscene's) is shown as third person.
@@ -1645,11 +2413,56 @@ bool corr_from_camera(const glx::Camera& cam, Mat4 corr[2]) {
     if (!g_frame_3d) {
         glx::skin::set_targets(glx::skin::Targets{});
         g_last_targets = glx::skin::Targets{};
+        glx::set_eye_crop(false, nullptr, nullptr);  // 0.6.9 (R3)
         return false;
+    }
+    if (g_selfie_now) {
+        // 0.6.5 a frame from the phone's selfie lens: the game's own picture from the camera the hook put there (no eye's
+        // matrix, no eye's columns, no fade at the eyes; his head and his mask's lenses shown), his arms as the last
+        // frame posed them. The eyes' frame (g_eyes_frame, g_last_targets) stays the last frame's.
+        OwnedView matched;
+        const bool owned = camera_owned(cam, matched);
+        g_frame_owned = owned;
+        g_at_game_cam = owned && matched.at_game_camera;
+        glx::skin::Targets t = g_last_targets;
+        t.hide_head = false;
+        glx::skin::set_targets(t);
+        corr[0] = corr[1] = Mat4::identity();
+        const int none[2] = {0, 0};
+        glx::set_eye_area(false, none, none);
+        glx::set_eye_crop(false, nullptr, nullptr);  // 0.6.9 (R3: the lens's picture is the whole of the scene's)
+        glx::set_fade(false, nullptr);
+        glx::set_lens_ball(false, nullptr);  // 0.6.9 (fix15)
+        glx::set_low_fade(false, nullptr, nullptr);
+        const float nowhere[3] = {0, 0, 0};
+        glx::set_hide_sphere(false, nowhere, 0);
+        // 0.6.8 his mask's lenses (the game puts them at its own head) drawn where his head is drawn: turned to the
+        // player's look (skin_ik), leaned, turned with his body
+        glx::set_head_follow(true, 0.32f * g_settings.world_scale);
+        glx::set_lens(false, Mat4::identity(), 0, 0, nowhere, 0);
+        if (g_selfie_seed && matched.valid) {
+            // 0.6.9 (selfie_live) a seed of the backdrop: the layer leaves out his own draws (hold_without_him), his mask's
+            // lenses and their outline go as in the eyes' frames (the hide sphere, the lens ball round his head joint);
+            // this camera kept for the backdrop (its picture's, if it is taken: selfie_frame_end)
+            const float r = 0.32f * g_settings.world_scale;
+            glx::set_head_follow(false, 0);
+            glx::set_hide_sphere(true, matched.raw_head, r);
+            Mat4 ball{};
+            const bool ball_on = glx::head_cut_matrix(cam.projection, cam.view, matched.raw_head, r, ball);
+            glx::set_lens_ball(ball_on, ball.m);
+            // (the frame's own camera only: the call before the frame has the last frame's, no lens's)
+            if (g_gl_frame_open) {
+                phone_direction_rows(cam.projection, cam.view, g_seed_k_new);
+                camera_position(cam, g_seed_at_new);
+                g_seed_k_new_ok = true;
+            }
+        }
+        return true;
     }
     OwnedView matched;
     const bool owned = camera_owned(cam, matched);
     g_frame_owned = owned;
+    g_at_game_cam = owned && matched.at_game_camera;
     // his own arms and his head hidden in first person only; 0.6.2 a cutscene around him has his body as the game
     // animates it (no IK, his head seen: the eyes are not in his head), no fade at the eyes
     const bool his_eyes = owned && g_first_person && !matched.at_game_camera;
@@ -1682,12 +2495,245 @@ bool corr_from_camera(const glx::Camera& cam, Mat4 corr[2]) {
                            : 50.0f * quest::length((owned ? g_frame_rel_c[1].position - g_frame_rel_c[0].position
                                                           : g_frame_rel[1].position - g_frame_rel[0].position));
     if (!fov_ok) ef.fov[0] = ef.fov[1] = ef.fov[2] = ef.fov[3] = 0;
+    // 0.6.6: the columns of the picture each eye is handed, by the frustum the game really drew with this frame (not
+    // mirrored; not where the watch over the pictures has proven it bad: the whole picture then, as in 0.6.4). The game
+    // draws the whole picture for each eye: nothing of its drawing is cut (0.6.5 did: gl_layer.h kEyeColumns).
+    // 0.6.9 (multiview R3, option eye_frustum): with the scene's pictures made as wide as the columns (g_crop_sized), each
+    // eye's matrix takes its columns onto the whole of them (crop_map: its own off-axis frustum); a frame that cannot
+    // (not the game's frustum, an eye test, the eye guard's level, mirrored) is given the whole picture, never black.
+    const int scene_w = union_width();
+    if (ef.way == kWayGameFrustum && eye_parts(ef.fov, ef.flip_x, scene_w, ef.dots) &&
+        (!g_crop_sized || g_settings.eye_test == 0)) {
+        ef.part = true;
+        if (g_crop_sized) ef.crop = crop_eyes(ef.dots, scene_w, corr) ? scene_w : 0;
+        if (g_crop_sized && ef.crop == 0) ef.part = false;  // (no map: the whole picture)
+    }
+    if (g_crop_sized) (ef.crop > 0 ? g_crop_frames : g_crop_whole)++;
+    if (ef.crop == 0) glx::set_eye_crop(false, nullptr, nullptr);
+    glx::set_hand_columns(ef.part && ef.crop == 0, ef.dots[0], ef.dots[1]);
     g_eyes_frame = ef;
     // 0.6.3 the eyes' test (Support): one view for both eyes, or the game's own picture with nothing done to it
     if (g_settings.eye_test == 1 || g_settings.eye_test == 2) corr[1] = corr[0];
     if (g_settings.eye_test == 3) corr[0] = corr[1];
     if (g_settings.eye_test == 4) corr[0] = corr[1] = Mat4::identity();
-    glx::set_fade(his_eyes && g_settings.body_fade, window_depth(cam, 0.17f), window_depth(cam, 0.33f));
+    // 0.6.8 (the owner's "film grain" on his hands): his own head and neck at the eyes left out whole, no dither: a ball
+    // round the joint his collapsed head is drawn at (gl/head_cut.h). His hands, arms and chest are never in it.
+    {
+        Mat4 cut{};
+        float off[3] = {0, 0, 0};
+        const bool collapsed = glx::skin::head_drawn(off);
+        float core[3];
+        const bool lid = collapsed && g_settings.neck_closed && g_settings.body_fade && g_settings.near_fade &&
+                         glx::skin::body_core(core);
+        // 1.0.0 (r73): counted once a frame for the 10 s line (the one line at the eyes' first frame comes before his head was
+        // ever drawn closed, so it says 0 there)
+        if (his_eyes && g_settings.neck_closed && g_settings.body_fade && g_settings.near_fade && g_lid_frame != g_frames) {
+            g_lid_frame = g_frames;
+            (lid ? g_lid_frames : g_lid_waits)++;
+        }
+        const float at[3] = {matched.raw_head[0] + off[0], matched.raw_head[1] + off[1], matched.raw_head[2] + off[2]};
+        const float r = (collapsed ? glx::kHeadCutM : glx::kHeadCutWholeM) * g_settings.world_scale;
+        // 0.6.10 (body64, option near_fade; gl/head_cut.h near_fade_*): all of him (and any character) fades out near each
+        // eye by one ordered dither, the Jak and Daxter port's, his head cut's edge soft; no hard cut 12 cm from the eyes
+        // (0.6.9's eye_clearance: the torn rings of his limbs). Made with body_fade off too (then no head cut in it).
+        const bool near = his_eyes && g_settings.near_fade;
+        const bool on = his_eyes && (g_settings.body_fade || near) && glx::head_cut_matrix(cam.projection, cam.view, at, r, cut);
+        bool near_on = false, legs_on = false;
+        float near_h = 0, gone = 0, full = 0;
+        if (on && near) {
+            float t[2][3] = {};
+            glx::near_fade_reach(cam.projection, g_settings.world_scale, gone, full);
+            if (game_way && g_projy_known) {
+                for (int e = 0; e < 2; e++) {
+                    const Vec3 o = g_frame_rel_c[e].position;
+                    const float off_m[3] = {o.x, o.y, o.z};
+                    eye_offset_view(cam.forward, g_proj_y, off_m, g_settings.world_scale, t[e]);
+                }
+                near_h = glx::near_fade_half(corr, t);
+            }
+            near_on = glx::near_fade_params(cut, gone, full, near_h, g_settings.body_fade && !lid);
+            if (near_on && g_near_frame != g_frames) {  // (once a frame: corr_from_camera can run more than once in it)
+                g_near_frame = g_frames;
+                g_near_frames++;
+                g_near_gone_cm = 100.0f * gone / g_settings.world_scale;
+                if (near_h != 0) g_near_eyes++;
+            }
+        }
+        // 1.0.0 (gl/skin_ik.h TVR_ARM_RINGS): the two eyes' places in the world for his arms' fade by rings (the camera's, which
+        // is the eyes' middle, and half their distance along the view's x)
+        if (his_eyes) {
+            float eyes[2][3];
+            for (int e = 0; e < 2; e++) {
+                for (int i = 0; i < 3; i++) {
+                    float mid = 0;
+                    for (int k = 0; k < 3; k++) mid -= cam.view.at(k, i) * cam.view.at(k, 3);
+                    eyes[e][i] = mid + (e == 0 ? near_h : -near_h) * cam.view.at(0, i);
+                }
+            }
+            glx::skin::set_fade_eyes(near_on ? eyes : nullptr, gone, full);
+        }
+        if (on && !near_on) glx::eye_clearance(cut, cam.projection, g_settings.world_scale);
+        glx::set_fade(on && (g_settings.body_fade || near_on), cut.m);
+        // 0.6.9 (fix15, item 6): his hips and legs fade out softly near the eyes (the owner: "weird lower body clipping into
+        // the face ... more smoother for the lower torso", his legs still seen): round the same centre, by his legs' bones
+        // as drawn (skin_ik body_limbs 6-9: thighs hip to knee, shins knee to ankle; this frame's or one of the last 3
+        // frames'). Off: 0.6.8's way.
+        bool low_on = false;
+        if (on && (g_settings.low_fade || near_on)) {
+            float a[16][3], b[16][3], rad[16];
+            if (glx::skin::body_limbs(a, b, rad, 16) > 9) {
+                for (int s = 0; s < 2; s++) {
+                    std::copy(a[6 + s], a[6 + s] + 3, g_low_legs[3 * s]);      // hip
+                    std::copy(b[6 + s], b[6 + s] + 3, g_low_legs[3 * s + 1]);  // knee
+                    std::copy(b[8 + s], b[8 + s] + 3, g_low_legs[3 * s + 2]);  // ankle
+                }
+                g_low_legs_frame = g_frames;
+            }
+            Mat4 low{}, low2{};
+            const bool have_legs = (g_settings.low_fade || lid) && g_frames - g_low_legs_frame <= 3 &&
+                     glx::low_fade_matrices(cam.view, at, g_low_legs, g_settings.world_scale, low, low2);
+            low_on = have_legs && g_settings.low_fade;
+            if (g_settings.low_fade) (low_on ? g_low_frames : g_low_none)++;
+            legs_on = low_on;
+            if (near_on) {
+                // 0.6.10: vr_low2's column 3 the eyes' middle (the camera) against the head cut's centre (view space), the
+                // legs' part fade (a leg's bone at his head joint: a flip, a kick), eased, and the near plane's depth
+                // (gl/head_cut.h near_fade_camera); the legs not known: no legs' fade in vr_low (all zero), vr_low2 sent
+                if (!have_legs) low = Mat4{}, low2 = Mat4{};
+                bool ask = false;
+                if (low_on) {
+                    for (int s2 = 0; s2 < 2 && !ask; s2++) {
+                        for (int k = 0; k < 2 && !ask; k++) {
+                            ask = glx::low_fade_seg(at, g_low_legs[3 * s2 + k], g_low_legs[3 * s2 + k + 1]) <
+                                  glx::kLegsAskM * g_settings.world_scale;
+                        }
+                    }
+                }
+                const double now = now_seconds();
+                if (g_legs_fade_frame != g_frames) {  // (once a frame: corr_from_camera can run more than once in it)
+                    g_legs_fade_frame = g_frames;
+                    const float dt = g_legs_fade_at < 0 ? 0.0f : static_cast<float>(std::clamp(now - g_legs_fade_at, 0.0, 0.1));
+                    g_legs_fade_at = now;
+                    glx::legs_part_fade(g_legs_fade, ask, g_legs_asked, now, dt);
+                    if (g_legs_fade > 0) g_legs_faded++;
+                }
+                low_on = glx::near_fade_camera(cam.view, cam.projection, at, g_legs_fade, low2);
+                if (low_on && lid && have_legs) {
+                    // (the core only where his trunk is drawn: body_parts 0, 1, 5, 6)
+                    glx::body_view_params(cam.view, at, core, g_settings.world_scale,
+                                          glx::skin::parts_show_trunk(g_settings.body_parts), low, low2);
+                    if (!legs_on) low.at(3, 3) = 0;  // keep the hips for the core, disable the leg fade
+                }
+                if (!low_on) low = Mat4{}, low2 = Mat4{};
+            }
+            glx::set_low_fade(low_on, low.m, low2.m);
+        } else {
+            glx::set_low_fade(false, nullptr, nullptr);
+        }
+        if (his_eyes && !g_near_told) {
+            g_near_told = true;
+            LOGI("vr: 1.0.0 body_parts %d (%s), neck_closed %d, collar posed this frame %d (0 in this first frame: it closes "
+                 "once his head is drawn; the 10 s line \"his body shown\" counts it)", g_settings.body_parts,
+                 glx::skin::parts_name(g_settings.body_parts), g_settings.neck_closed, lid);
+            LOGI("vr: 0.6.10 his body near the eyes: %s (gone nearer than %.1f cm to %s, whole from %.1f cm)",
+                 !g_settings.near_fade
+                 ? "0.6.9's hard cuts (option near_fade off: his head's ball and 12 cm from the eyes)"
+                 : near_on ? "a dither fade (the Jak and Daxter port's: one 4x4 ordered dither; the near plane's edge never "
+                             "seen; his head cut's edge soft; his legs' fade on the same dither; 1.0.0: his arms by "
+                             "straight rings; option near_fade on)"
+                           : "0.6.9's this frame (no matrix for this camera: tried each frame)",
+                 static_cast<double>(100.0f * gone / g_settings.world_scale),
+                 near_h != 0 ? "each eye (its own place)" : "the eyes' middle (the eyes' places not told apart yet)",
+                 static_cast<double>(100.0f * full / g_settings.world_scale));
+        }
+        if (on && !g_low_told) {
+            g_low_told = true;
+            LOGI("vr: 0.6.9 his lower body near the eyes: %s", !g_settings.low_fade
+                 ? "drawn as in 0.6.8 (option low_fade off)"
+                 : legs_on ? (near_on ? "his hips and legs fade out on the near fade's dither from 40 cm to 17 cm round his "
+                                        "head joint (option low_fade on)"
+                                      : "his hips and legs fade out by a fine noise from 40 cm to 17 cm round his head joint "
+                                        "(his hands, arms, chest never; option low_fade on)")
+                          : "as in 0.6.8 this frame (his legs not known yet: tried each frame)");
+        }
+    }
+    // 0.6.5: his mask's lenses are not for his own eyes (they hang at his head joint, wherever the player leans)
+    glx::set_hide_sphere(his_eyes, matched.raw_head, 0.32f * g_settings.world_scale);
+    // 0.6.9 (fix15): and their black frames (the lenses' outline pass), in the same ball, instead of the head cut round where
+    // HIS head is drawn: the game's head stands off that (room scale, his lean, a swing) and the frames hung before the eyes,
+    // seen from behind a band of solid black (the owner's 0.6.8 video 25.5-32.2 s). Off (lens_outline 0) or no ball made:
+    // 0.6.8's way.
+    {
+        Mat4 ball{};
+        const float r = 0.32f * g_settings.world_scale;
+        const bool lens_on = his_eyes && g_settings.lens_outline &&
+                             glx::head_cut_matrix(cam.projection, cam.view, matched.raw_head, r, ball);
+        glx::set_lens_ball(lens_on, ball.m);
+        if (lens_on) {
+            double off = 0;  // the game's head joint from the eye (the view's own place: -R^T t)
+            for (int i = 0; i < 3; i++) {
+                double eye = 0;
+                for (int j = 0; j < 3; j++) eye -= static_cast<double>(cam.view.at(j, i)) * cam.view.at(j, 3);
+                off += (matched.raw_head[i] - eye) * (matched.raw_head[i] - eye);
+            }
+            off = std::sqrt(off);
+            g_lens_frames++;
+            g_lens_off_sum += off;
+            g_lens_off_most = std::max(g_lens_off_most, off);
+        }
+        if (his_eyes && !g_lens_told) {
+            g_lens_told = true;
+            LOGI("vr: 0.6.9 his mask's lens frames (their outline pass) at the eyes: %s", !g_settings.lens_outline
+                 ? "drawn as in 0.6.8 (option lens_outline off: only the head cut round his drawn head)"
+                 : lens_on ? "left out within 32 cm of the game's head joint, as the lenses are (option lens_outline on)"
+                           : "as in 0.6.8 this frame (no ball for this camera: tried again each frame)");
+        }
+    }
+    glx::set_head_follow(false, 0);  // (0.6.8: the selfie lens's frame alone)
+    selfie_lens_matrix(cam, matched, his_eyes);  // 0.6.9 (selfie_live)
+    return true;
+}
+
+// 0.6.6: the eyes' matrices for the draws that come before any that shows the frame's camera (many of the game's materials
+// have a world-view-projection alone: the layer cannot split a camera off those). Made from last frame's camera
+// (corr_from_camera before the step) they put such a draw's things at near_now / near_then of their right distance between
+// the eyes in the frame the near plane changes (a jump off the ground: 1.5 times), off by the frusta's shares as the spare
+// changes, and wholly elsewhere after a frame from the phone's lens or a menu (that camera is no eye's). The projection the
+// hook will give the camera is known: theirs is made from it (vr/eye_frustum.h EarlyLens), while the engine is proven to
+// make its camera as planned (else last frame's camera's, as until 0.6.5). True: `corr` are this frame's.
+bool corr_before_draws(const glx::Camera& cam, Mat4 corr[2]) {
+    const int test = g_settings.eye_test;
+    Mat4 p;
+    const bool planned = cam.valid && g_early_lens.step(cam.projection, cam.forward, g_lens_seen, g_planned_lens, p);
+    if (!planned || g_selfie_now || !g_projy_known || test == 4 || test == 5) {
+        g_early_ways[0]++;
+        return false;
+    }
+    Mat4 made[2];
+    for (int e = 0; e < 2; e++) {
+        const int as = test == 1 || test == 2 ? 0 : test == 3 ? 1 : e;
+        const Vec3 o = g_frame_rel_c[as].position;
+        const float off[3] = {o.x, o.y, o.z};
+        if (!game_frustum_correction(p, cam.forward, g_proj_y, off, g_settings.world_scale, made[e])) {
+            g_early_ways[0]++;
+            return false;
+        }
+    }
+    // 0.6.9 (multiview R3): each eye its own frustum for these too, as corr_from_camera will make it from the same plan
+    if (g_crop_sized && test == 0) {
+        float fov[4];
+        int dots[2][2] = {};
+        const bool flip_x = -cam.forward * g_proj_y < 0;
+        const int union_w = union_width();
+        if (!game_frustum_fov(p, cam.forward, g_proj_y, fov) || !eye_parts(fov, flip_x, union_w, dots) ||
+            !crop_eyes(dots, union_w, made)) {
+            g_early_ways[0]++;  // (last frame's way for them: the frame may be given the whole picture)
+            return false;
+        }
+    }
+    corr[0] = made[0];
+    corr[1] = made[1];
+    g_early_ways[same_plan(g_lens_seen, g_planned_lens) ? 1 : 2]++;
     return true;
 }
 
@@ -1698,8 +2744,7 @@ void recentre(const Pose& head) {
     g_anchor_serial++;
     g_anchor_pos = head.position;
     g_anchor_yaw = quest::tracking_yaw(head.orientation);
-    g_hud_yaw = g_anchor_yaw;
-    g_hud_pitch = 0;
+    g_hud_follow.centre(g_anchor_yaw);
     g_anchored = true;
     g_cutscene_placed = false;
     g_cine_origin_set = false;  // 0.6.2: a cutscene around him counts again from here
@@ -1725,24 +2770,15 @@ Pose hud_pose(const Pose& head, double dt, bool fight) {
     // The HUD follows the head lazily: still for small looks, along when the head turns away, left and right and (0.4.0)
     // up and down too (looking up a building or down from a roof no longer leaves it behind; never more than 35 degrees
     // up or 45 down, where a neck stays). In a fight it keeps closer and quicker (the counter's flash and the QTE
-    // prompts follow the turn to face an enemy).
-    const float yaw_dead = fight ? 0.20f : 0.35f, pitch_dead = fight ? 0.18f : 0.30f;
-    const float speed = static_cast<float>(dt) * (fight ? 5.0f : 3.0f);
-    const float target = quest::tracking_yaw(head.orientation);
-    const float diff = quest::wrap_angle(target - g_hud_yaw);
-    if (std::fabs(diff) > yaw_dead) {
-        g_hud_yaw = quest::wrap_angle(g_hud_yaw + std::copysign(std::min(std::fabs(diff) - yaw_dead, speed), diff));
-    }
+    // prompts follow the turn to face an enemy). 1.0.0 (hud74, vr/hud_follow.h): till it is centred before him again, not
+    // dragged along at the dead zone's edge; a cutscene's at one calm place.
     const Vec3 fwd = quest::rotate(head.orientation, Vec3{0, 0, -1});
     const float look_pitch = std::asin(std::clamp(fwd.y, -1.0f, 1.0f));
-    const float pd = look_pitch - g_hud_pitch;
-    if (std::fabs(pd) > pitch_dead) {
-        g_hud_pitch += std::copysign(std::min(std::fabs(pd) - pitch_dead, speed), pd);
-    }
-    g_hud_pitch = std::clamp(g_hud_pitch, -0.78f, 0.61f);
+    g_hud_follow.update(quest::tracking_yaw(head.orientation), look_pitch, static_cast<float>(dt),
+                        g_cine_3d ? HudFollow::kCutscene : fight ? HudFollow::kFight : HudFollow::kPlay);
     // yaw, then the pitch about the sheet's own x axis: it stays square to the eyes
-    const Quat q = quest::yaw_quat(g_hud_yaw) *
-                   Quat{std::sin(g_hud_pitch * 0.5f), 0, 0, std::cos(g_hud_pitch * 0.5f)};
+    const float hp = g_hud_follow.pitch * 0.5f;
+    const Quat q = quest::yaw_quat(g_hud_follow.yaw) * Quat{std::sin(hp), 0, 0, std::cos(hp)};
     return Pose{head.position + quest::rotate(q, Vec3{0, -0.10f, -g_settings.hud_distance}), q};
 }
 
@@ -1770,10 +2806,39 @@ Pose phone_pose(const quest::FrameInfo& fi, int hand) {
 
 struct PointerHit {
     bool hit = false;
+    bool plane = false;  // 0.6.9: the ray meets the panel's plane (u, v are where; else they are nothing)
     Vec3 origin, dir, point;
     float distance = 0;
     float u = 0, v = 0;
+    bool curved = false;  // 0.6.9 (menus G): met on the curved screen (`inward` its way toward the eyes there)
+    Vec3 inward;
 };
+
+// 0.6.9 (menus G, xr/stage.h): the screen the game's 2D is on this frame, curved about the eyes (not on: flat), as the
+// headset is given it (the panel's curve): the pointer meets the picture where it is drawn
+quest::CurvedScreen g_curve_now;
+MenuCard g_menu_card;  // 0.6.10 (menu_guard.h): no picture without a menu on the menu's card
+long g_card_hidden = 0, g_card_kept = 0, g_card_lines = 0;
+long g_stage_frames = 0, g_stage_curved = 0, g_stage_snap = 0;  // the 10 s line: frames with the backdrop, curved, the
+                                                                // pause snapshot faded into it
+
+PointerHit point_at_curved(const quest::FrameInfo& fi, int hand, const quest::CurvedScreen& c) {
+    PointerHit out;
+    if (!fi.hand_valid[hand]) return out;
+    const Pose& aim = fi.hand_aim[hand];
+    out.origin = aim.position;
+    out.dir = normalize(quest::rotate(aim.orientation, Vec3{0, 0, -1}));
+    const quest::CurvedHit h = quest::curved_hit(c, out.origin, out.dir);
+    out.plane = h.plane;
+    out.hit = h.hit;
+    out.point = h.point;
+    out.distance = h.distance;
+    out.u = h.u;
+    out.v = h.v;
+    out.curved = true;
+    out.inward = h.inward;
+    return out;
+}
 
 PointerHit point_at(const quest::FrameInfo& fi, int hand, const Pose& screen, float width, float height) {
     PointerHit out;
@@ -1793,6 +2858,7 @@ PointerHit point_at(const quest::FrameInfo& fi, int hand, const Pose& screen, fl
         return out;
     }
     out.point = out.origin + out.dir * t;
+    out.plane = true;
     const Vec3 local = quest::rotate(quest::conjugate(screen.orientation), out.point - screen.position);
     out.u = local.x / width + 0.5f;
     out.v = 0.5f - local.y / height;
@@ -1806,7 +2872,28 @@ void touch_at(JNIEnv* env, bool down, float u, float v, int hand) {
     const int gw = glx::game_width(), gh = glx::game_height();
     const int x = static_cast<int>(std::clamp(u, 0.0f, 1.0f) * static_cast<float>(gw - 1));
     const int y = static_cast<int>(std::clamp(v, 0.0f, 1.0f) * static_cast<float>(gh - 1));
+    if (down && !g_touch_down && g_ptr_hud_3d && hud_on_minimap(u, v)) {
+        // 0.6.8 (move44): the HUD's minimap is the game's pause: in 3D play the pointer never begins a touch there (the
+        // press is spent: let go first)
+        g_ptr_stale[hand] = true;
+        if (++g_ptr_minimap_kept <= 30) {
+            LOGI("vr: a touch on the HUD's minimap (the game's pause) not made: in play the pause is the Menu button's "
+                 "(the %s hand at %.2f, %.2f)", hand == 0 ? "left" : "right", u, v);
+        }
+        return;
+    }
     if (down && !g_touch_down) {
+        if (g_ptr_hud_3d) {
+            static char s_what[96];
+            std::snprintf(s_what, sizeof(s_what), "the pointer's touch on the HUD (the %s trigger at %.2f, %.2f)",
+                          hand == 0 ? "left" : "right", u, v);
+            g_menu_cause.set(s_what, now_seconds());
+        }
+        {
+            char what[40];
+            std::snprintf(what, sizeof(what), "a touch at %.2f, %.2f", u, v);
+            g_presses.add(now_seconds(), what);  // 0.6.9 (inputs B)
+        }
         touch(env, 1, x, y);
         g_touch_down = true;
         g_touch_x = x;
@@ -1829,18 +2916,33 @@ bool pointer(JNIEnv* env, const quest::FrameInfo& fi, const Pose& screen, float 
     for (int h = 0; h < 2; h++) {
         const bool was = g_trigger_down[h];
         g_trigger_down[h] = was ? trig[h] > 0.35f : trig[h] > 0.55f;
+        if (!(trig[h] > 0.35f)) g_ptr_stale[h] = false;  // 0.6.8: let go: its next pull is a touch
         if (g_pointer_lock < 0 && g_trigger_down[h] && !was && h != g_pointer_hand && !g_touch_down) {
             g_pointer_hand = h;  // the hand that pulls its trigger points
         }
     }
     const int hand = g_pointer_lock >= 0 ? g_pointer_lock : g_pointer_hand;
-    const PointerHit hit = point_at(fi, hand, screen, width, height);
+    // (0.6.9, menus G: on the curved screen where it is curved; the HUD in 3D is never)
+    const PointerHit hit = g_curve_now.on && !g_ptr_hud_3d ? point_at_curved(fi, hand, g_curve_now)
+                                                           : point_at(fi, hand, screen, width, height);
     if (hit.hit != g_on_screen) {
         g_on_screen = hit.hit;
-        if (hit.hit) haptic(hand, 0.12f, 0.012f, kFeelMenu);
+        if (hit.hit && !g_skip_rules) haptic(hand, 0.12f, 0.012f, kFeelMenu);  // (1.0.0: in a cutscene the button's ticks)
     }
-    const bool down = g_trigger_down[hand];
-    touch_at(env, down && (hit.hit || g_touch_down), hit.u, hit.v, hand);
+    // (1.0.0, hud74: in a cutscene with a Skip only a pull at the button is a press: skip_button.h)
+    const bool down = g_trigger_down[hand] && !g_ptr_stale[hand] && (!g_skip_rules || g_skip_button.takes(hand, g_skip_in));
+    // 0.6.9 (inputs A, B): each press logged where it was (no cap: a press is a human's); the pointing controller lost or its
+    // ray off the panel's plane lets the touch go where it was (until 0.6.8 it was dragged to the corner, 0, 0, held there)
+    if (down && !g_ptr_press_was) {
+        g_ptr_presses++;
+        LOGI("vr: the pointer's press (the %s trigger) at %.2f, %.2f %s (%s)", hand == 0 ? "left" : "right", hit.u, hit.v,
+             hit.hit ? "on the panel" : "off the panel", g_ptr_hud_3d ? "the HUD in 3D" : "a menu or a screen");
+    }
+    g_ptr_press_was = down;
+    g_ptr_u = hit.u;
+    g_ptr_v = hit.v;
+    const bool lost = !fi.hand_valid[hand] || !hit.plane;
+    touch_at(env, down && !lost && (hit.hit || g_touch_down), hit.u, hit.v, hand);
     if (fi.hand_valid[hand]) {
         const float len = hit.hit ? hit.distance : 1.5f;
         const Vec3 center = hit.origin + hit.dir * (len * 0.5f);
@@ -1854,13 +2956,74 @@ bool pointer(JNIEnv* env, const quest::FrameInfo& fi, const Pose& screen, float 
         layers.beam_length = len;
         if (hit.hit) {
             layers.dot = true;
-            const Vec3 n = quest::rotate(screen.orientation, Vec3{0, 0, 1});
-            layers.dot_pose = Pose{hit.point + n * 0.004f, screen.orientation};
+            const Vec3 n = hit.curved ? hit.inward : quest::rotate(screen.orientation, Vec3{0, 0, 1});
+            layers.dot_pose = Pose{hit.point + n * 0.004f, hit.curved ? quest::looking_along(n * -1.0f) : screen.orientation};
             layers.dot_scale = down ? 0.8f : 1.0f;
         }
         layers.look = 1;
     }
     return down;
+}
+
+// 1.0.0 (hud74, vr/skip_button.h): the cutscene's Skip button this frame: where it is (on the HUD's sheet around him, or on the
+// screen), how far each hand points from it, and what it does: its alpha to the game's clip, its ticks, a log line each change.
+void skip_button_frame(const quest::FrameInfo& fi, bool around, bool on_screen, const Pose& panel, float w, float h, double now,
+                       float dt) {
+    static bool s_cut = false;
+    static double s_began = 0;
+    const bool cut = around || on_screen;
+    if (cut && !s_cut) s_began = now, g_skip_lit = false, g_skip_dots_next = 0;
+    s_cut = cut;
+    SkipButtonIn& in = g_skip_in;
+    in.now = now;
+    in.dt = dt;
+    in.cutscene = cut;
+    in.offered = hud_skip_offered(g_skip_known);
+    // the film's picture: around him by the counts of the eyes' pictures (dark_cover.h); on the screen by one of its own
+    // (the first cutscene opens with 5 s of black). No count in 8 s: taken as there.
+    const bool counted = around ? g_settings.dark_stage && g_headset->backdrop_ready() : true;
+    in.picture = around ? !g_dark.covering && g_dark.black_run == 0 && (g_dark.seen || (!counted && now - s_began > 0.8))
+                        : g_skip_lit;
+    if (now - s_began > 8.0 && !(around && (g_dark.covering || g_dark.black_run > 0))) in.picture = true;
+    Vec3 at{};
+    if (cut) {
+        at = on_screen && g_curve_now.on
+                 ? quest::curved_point(g_curve_now, kSkipU, kSkipV)
+                 : panel.position + quest::rotate(panel.orientation, Vec3{(kSkipU - 0.5f) * w, (0.5f - kSkipV) * h, 0});
+    }
+    for (int hand = 0; hand < 2; hand++) {
+        in.off[hand] = 9;
+        if (!cut || !fi.hand_valid[hand] || w <= 0) continue;
+        const Vec3 way = normalize(at - fi.hand_aim[hand].position);
+        const Vec3 dir = normalize(quest::rotate(fi.hand_aim[hand].orientation, Vec3{0, 0, -1}));
+        in.off[hand] = std::acos(std::clamp(dot(way, dir), -1.0f, 1.0f));
+    }
+    g_skip_rules = cut && g_skip_known && in.offered;
+    g_skip_out = g_skip_button.update(in);
+    // (no word from the game's HUD: the button stays as the game draws it, 0.6.10's way)
+    set_hud_clips(g_settings.subtitles, g_skip_known ? g_skip_out.alpha : 1.0f);
+    if (g_skip_out.tick >= 0) haptic(g_skip_out.tick, 0.16f, 0.015f, kFeelMenu);
+    if (g_skip_out.event != SkipButtonOut::kNone && ++g_skip_lines <= 120) {
+        const char* by = g_skip_out.near_hand == 0 ? "the left pointer" : "the right pointer";
+        LOGI("1.0.0 the cutscene's Skip button %s%s (%.1f s into it, %s)",
+             g_skip_out.event == SkipButtonOut::kShown ? "shown for a moment" : g_skip_out.event == SkipButtonOut::kHidden
+             ? "hidden" : "brought back by ", g_skip_out.event == SkipButtonOut::kBack ? by : "", cut ? now - s_began : 0.0,
+             !cut ? "the cutscene is over" : around ? "around him" : "on the screen");
+    }
+}
+
+// On the screen: is the film's picture lit yet (counted without waiting, four times a second, until it is).
+void skip_button_lit(double now) {
+    static bool s_ours = false;  // (a count begun in 3D, ready only now, is not this picture's)
+    glx::DotCount c[2];
+    if (glx::dots_ready(c)) {
+        if (s_ours && c[0].lit * 100 >= c[0].total * 3) g_skip_lit = true;
+        s_ours = false;
+    }
+    if (g_skip_lit || now < g_skip_dots_next) return;
+    const unsigned t = glx::target_texture(glx::kLeft);
+    const unsigned tex[2] = {t, t};
+    if (glx::dots_begin(tex, glx::game_width(), glx::game_height())) s_ours = true, g_skip_dots_next = now + 0.25;
 }
 
 // The phone's screen poked with the other hand's first finger: a touch while the fingertip is on the glass. True while
@@ -1875,20 +3038,14 @@ bool poke(JNIEnv* env, const quest::FrameInfo& fi, int hand, const Pose& phone, 
     const float u = local.x / width + 0.5f, v = 0.5f - local.y / height;
     const bool over = u > -0.05f && u < 1.05f && v > -0.05f && v < 1.05f;
     const bool near = over && local.z < 0.05f && local.z > -0.06f;
-    const bool on = over && (g_poke_down ? local.z < kPhoneTouchOff : local.z < kPhoneTouchOn);
+    // 0.6.9 (inputs I): a touch begins only with the finger pointing (a curled finger is the pointer's trigger)
+    const bool on = over && (g_poke_down ? local.z < kPhoneTouchOff : local.z < kPhoneTouchOn && curl <= kPhoneFingerCurl);
     if (on != g_poke_down) {
         g_poke_down = on;
-        if (on) haptic(hand, 0.35f, 0.02f, kFeelMenu);
+        if (on) haptic(hand, 0.2f, 0.018f, kFeelMenu);
     }
     if (near || g_poke_down) touch_at(env, on, u, v, hand);
-    if (near) {
-        const Vec3 n = quest::rotate(phone.orientation, Vec3{0, 0, 1});
-        const Vec3 on_glass = tip - n * local.z;
-        layers.dot = true;
-        layers.dot_pose = Pose{on_glass + n * 0.003f, phone.orientation};
-        layers.dot_scale = on ? 0.35f : 0.5f;
-        layers.look = 1;
-    }
+    (void)layers;  // 0.6.9 (inputs I): no dot under the finger (the owner: "just remove that")
     return near || g_poke_down;
 }
 
@@ -1900,6 +3057,7 @@ bool poke(JNIEnv* env, const quest::FrameInfo& fi, int hand, const Pose& phone, 
 constexpr int kNavUp = 1, kNavDown = 2, kNavLeft = 4, kNavRight = 8, kNavActivate = 16, kNavBack = 32,
               kNavPagePrev = 64, kNavPageNext = 128;
 constexpr int kOptRedraw = 1, kOptChanged = 2, kOptClose = 4, kOptClick = 8;
+constexpr int kOptMeasure = 16;  // 0.6.9 (menus F): the VR setup's Body step measures this frame
 constexpr float kOptionsWidth = 1.15f;  // metres
 
 bool g_opts_broken = false;
@@ -1915,11 +3073,15 @@ int g_opts_nav_held = 0;
 double g_opts_nav_next = 0;
 bool g_opts_prev_a = false, g_opts_prev_b = false, g_opts_prev_grip[2] = {false, false};
 bool g_opts_on_panel = false;
-// the Menu button: down since, held long enough for the options, the game's Start until
+// the Menu button: down (0.6.8: its press judged by menu_guard.h), the game's Start until
 bool g_menu_button = false;
-double g_menu_button_since = 0;
-bool g_menu_button_long = false;
 double g_start_until = 0;
+// 0.6.8 (move44, menu_guard.h): the Menu button's guard, each controller's speed in the room, what he is doing (the
+// refusal's line), the refusals (g_menu_cause is above, with the pointer's)
+MenuGuard g_menu_guard;
+HandSpeed g_hand_speed[2];
+const char* g_busy_what = "plays";
+long g_menu_refused = 0;
 std::vector<std::uint8_t> g_note_java, g_note_gl;
 jobject g_note_buffer = nullptr;
 bool g_note_broken = false;
@@ -1993,17 +3155,76 @@ const std::uint8_t* note_card(void* ctx, const char* text) {
 }
 
 // After a change in the headset: the options read again. What the game's start set up (its screen, the headset's rate,
-// CPU and GPU levels and sharpening, the game's own profile values) stays as it is until the next start; foveation,
-// the shared shadows and (0.6.2, the owner) the view itself apply at once: first or third person, 3D or the big screen.
+// CPU and GPU levels, the game's own profile values) stays as it is until the next start; foveation, the shared shadows,
+// (0.6.2, the owner) the view itself (first or third person, 3D or the big screen) and (0.6.7, the owner) the Resolution
+// and the sharpening apply at once.
 void reload_settings() {
     const Settings keep = g_settings;
     settings_load();
-    g_settings.render_height = keep.render_height;
+    // 0.6.7: the Resolution at once (made between frames once the clicks stop: apply_resolution), the sharpening at once
+    if (g_settings.resolution != keep.resolution || g_res_want > 0) {  // (back to the one in force: nothing to make)
+        if (g_settings.resolution != g_res_want && g_settings.resolution != keep.resolution) {
+            LOGI("vr: the Resolution %d%% chosen in the headset: made in a moment", g_settings.resolution);
+        }
+        g_res_want = g_settings.resolution;
+        g_res_due = now_seconds() + 0.6;
+    }
+    g_settings.resolution = keep.resolution;
+    if (g_settings.sharpen != keep.sharpen && g_headset != nullptr) {
+        const bool has = g_headset->set_sharpen(g_settings.sharpen);
+        LOGI("vr: sharpening %s, at once%s", g_settings.sharpen >= 2 ? "quality" : g_settings.sharpen == 1 ? "normal" : "off",
+             has ? "" : " (the headset has none)");
+    }
+    // 0.6.8 (perf44): the headset picks the filter, and the Texture sharpness, at once
+    if (g_settings.layer_filter != keep.layer_filter && g_headset != nullptr) {
+        const bool has = g_headset->set_layer_filter(g_settings.layer_filter);
+        LOGI("vr: the headset picks the filter: %s, at once%s", g_settings.layer_filter ? "on" : "off",
+             has ? "" : " (the runtime has no automatic filter)");
+    }
+    if (g_settings.anisotropy != keep.anisotropy) {
+        glx::set_anisotropy(g_settings.anisotropy);
+        LOGI("vr: texture sharpness %dx, from the next frame", g_settings.anisotropy);
+    }
+    // 0.6.9 (msaa): the scene's anti-aliasing on the chip, at once (from the next frame's start; the gl: line says what ran)
+    if (g_settings.left_handed != keep.left_handed) {  // 0.6.9 (item L): the Quest Touch prompts swap with the controls
+        glx::set_left_handed_prompts(g_settings.left_handed);
+        LOGI("vr: the Quest Touch prompts %s, from the next frame", g_settings.left_handed ? "left-handed" : "right-handed");
+    }
+    if (g_settings.scene_msaa != keep.scene_msaa) {
+        glx::set_scene_msaa(g_settings.scene_msaa);
+        LOGI("vr: anti-aliasing on the chip %s, from the next frame", g_settings.scene_msaa ? "on" : "off (0.6.8's way)");
+    }
+    if (g_settings.selfie_live != keep.selfie_live) {  // 0.6.9 (selfie_live)
+        LOGI("vr: the phone's selfie lens %s, at once", g_settings.selfie_live ? "live" : "as in 0.6.8 (selfie_live off)");
+    }
+    if (g_settings.scene_fov != keep.scene_fov) {
+        glx::set_scene_fov(g_settings.scene_fov);
+        LOGI("vr: foveation on the 3D scene %s, from the next frame", g_settings.scene_fov ? "on" : "off (0.6.8's way)");
+    }
+    // 0.6.9 (warpobj): cars and people in the smoother motion, at once (the frame's start hands it to the GL layer)
+    if (g_settings.warp_objects != keep.warp_objects) {
+        LOGI("vr: smoother motion: cars and people %s, from the next frame",
+             g_settings.warp_objects ? "move as themselves" : "move as the world (0.6.8's way)");
+    }
+    // 0.6.10 (opt65): Faster game code, from the next game step (the frame hands it to the hook before each step)
+    if (g_settings.game_code_fast != keep.game_code_fast) {
+        LOGI("vr: Faster game code %s, from the next step", g_settings.game_code_fast ? "on (the UI's search by the port)"
+                                                                                     : "off (the game's own code, 0.6.9's way)");
+    }
+    // 0.6.9 (multiview R3): each eye its own frustum, between the next two frames (apply_eye_frustum says what ran)
+    if (g_settings.eye_frustum != keep.eye_frustum) {
+        LOGI("vr: each eye its own frustum %s, between the next two frames", g_settings.eye_frustum ? "on" : "off (0.6.8's way)");
+    }
+    // 0.6.9 (multiview R2): both eyes at once, from the next frame's start (the gl: multiview lines say what ran)
+    if (g_settings.multiview != keep.multiview || g_settings.multiview_depth != keep.multiview_depth) {
+        glx::set_multiview(g_settings.multiview, g_settings.multiview_depth);
+        LOGI("vr: both eyes at once %s (its anti-aliasing: %s), from the next frame", g_settings.multiview ? "on" : "off (0.6.8's "
+             "way: the right eye after the left)", g_settings.multiview_depth == 1 ? "exact" : "on the chip");
+    }
     g_settings.refresh = keep.refresh;
     g_settings.boost = keep.boost;
     g_settings.cpu_level = keep.cpu_level;
     g_settings.gpu_level = keep.gpu_level;
-    g_settings.sharpen = keep.sharpen;
     g_settings.shadows = keep.shadows;
     g_settings.people_shadows = keep.people_shadows;
     g_settings.detail_distance = keep.detail_distance;
@@ -2046,7 +3267,7 @@ void options_close(JNIEnv* env) {
     LOGI("vr: the VR options closed");
 }
 
-bool options_open(JNIEnv* env, const quest::FrameInfo& fi) {
+bool options_open(JNIEnv* env, const quest::FrameInfo& fi, const char* by) {
     if (g_opts_broken || g_opts == nullptr || g_opts_open == nullptr || g_opts_input == nullptr ||
         g_opts_render == nullptr || g_opts_close == nullptr) {
         return false;
@@ -2075,8 +3296,84 @@ bool options_open(JNIEnv* env, const quest::FrameInfo& fi) {
     g_opts_prev_grip[1] = c.right_grip > 0.7f;
     release_all(env);
     g_poke_down = false;
-    LOGI("vr: the VR options opened");
+    LOGI("vr: the VR options opened: by %s", by);  // 0.6.8 (move46): what opened them, the one line
     return true;
+}
+
+// 0.6.9 (menus F, vr/body_calib.h): a frame of the VR setup's Body step: the player standing tall, arms out (a T), measured
+// (the eyes over the floor, the wrists' span: their medians over a second held still), told to InGameOptions.calibration.
+tvr::calib::Calibrator g_calib;
+bool g_calib_on = false, g_calib_broken = false;
+double g_calib_last = 0;
+const char* g_calib_why_sent = nullptr;
+void calibration_frame(JNIEnv* env, const quest::FrameInfo& fi, double now) {
+    if (g_calib_broken) return;
+    if (!g_calib_on) {
+        g_calib.reset();
+        g_calib_on = true;
+        g_calib_last = now;
+        g_calib_why_sent = nullptr;
+        LOGI("vr: the VR setup measures the body (stand tall, arms straight out, a second)");
+    }
+    const double dt = now - g_calib_last;
+    g_calib_last = now;
+    Vec3 wrist[2];
+    for (int h = 0; h < 2; h++) {
+        Vec3 fingers, back;
+        glove_frame(fi.hand_grip[h], h == 0, wrist[h], fingers, back);
+    }
+    const Vec3 right = quest::rotate(quest::yaw_quat(quest::tracking_yaw(fi.head.orientation)), Vec3{1, 0, 0});
+    const auto v3 = [](const Vec3& v) { return tvr::calib::V3{v.x, v.y, v.z}; };
+    const bool tracked = fi.views_valid && fi.hand_valid[0] && fi.hand_valid[1];
+    const tvr::calib::State was = g_calib.state();
+    const tvr::calib::State st = g_calib.feed(dt, tracked, v3(fi.head.position), v3(right), fi.head_above_floor,
+                                              v3(wrist[0]), v3(wrist[1]));
+    jstring why = nullptr;
+    if (g_calib.why() != g_calib_why_sent) {
+        g_calib_why_sent = g_calib.why();
+        why = env->NewStringUTF(g_calib.why());
+        if (why == nullptr) env->ExceptionClear();
+    }
+    env->CallStaticVoidMethod(g_opts, g_opts_calib, static_cast<jint>(st), static_cast<jfloat>(g_calib.progress()),
+                              static_cast<jfloat>(g_calib.eye()), static_cast<jfloat>(g_calib.span()), why);
+    if (why != nullptr) env->DeleteLocalRef(why);
+    if (!java_ok(env, "the VR setup's measuring", g_calib_broken)) return;
+    if (st == tvr::calib::kMeasuring && was == tvr::calib::kWaiting) {
+        haptic(0, 0.15f, 0.015f, kFeelMenu);
+        haptic(1, 0.15f, 0.015f, kFeelMenu);
+    }
+    if (st == tvr::calib::kDone && was != tvr::calib::kDone) {
+        haptic(0, 0.45f, 0.06f, kFeelMenu);
+        haptic(1, 0.45f, 0.06f, kFeelMenu);
+        LOGI("vr: the body measured: the eyes %.2f m over the floor%s, the wrists %.2f m apart (%d readings left out as jumps)",
+             g_calib.eye(), g_calib.eye() > 0 ? "" : " (no floor known: not measured)", g_calib.span(), g_calib.rejected());
+    }
+}
+
+// 0.6.9 (menus K): the VR setup opens by itself the first time (setup_done 0), at the game's own menus (its intro, title,
+// main menu; never in play), 3 s after they first come, never over the phone or the VR options; tried again every 2 s
+// (until the Java side can open: its context), 20 times at most. Once a run: closed, it is done (InGameOptions).
+extern bool g_phone_held;  // (the phone, further down)
+double g_setup_first_menu = -1, g_setup_next_try = 0;
+int g_setup_tries = 0;
+bool g_setup_opened = false;
+bool options_open(JNIEnv* env, const quest::FrameInfo& fi, const char* by);
+void options_close(JNIEnv* env);
+void setup_auto_open(JNIEnv* env, const quest::FrameInfo& fi, double now, bool at_menus) {
+    if (g_settings.setup_done || g_setup_opened || g_opts_setup == nullptr || g_opts_broken || g_setup_tries >= 20) return;
+    if (!at_menus || g_opts_shown || g_phone_held || !fi.focused || !fi.views_valid) return;
+    if (g_setup_first_menu < 0) g_setup_first_menu = now;
+    if (now - g_setup_first_menu < 3.0 || now < g_setup_next_try) return;
+    g_setup_tries++;
+    g_setup_next_try = now + 2.0;
+    if (!options_open(env, fi, "the VR setup (the first run: setup_done 0)")) return;
+    const jboolean ok = env->CallStaticBooleanMethod(g_opts, g_opts_setup);
+    if (!java_ok(env, "opening the VR setup", g_opts_broken) || !ok) {
+        options_close(env);
+        return;
+    }
+    g_setup_opened = true;
+    LOGI("vr: the VR setup opened by itself (the first run); VR options > Comfort > Run the VR setup opens it again");
 }
 
 // A frame with the options open: the pointer and the sticks to them, their picture to the headset.
@@ -2093,7 +3390,7 @@ void options_frame(JNIEnv* env, const quest::FrameInfo& fi, double now, quest::P
         if (g_opts_trigger[hd] && !was) g_opts_hand = hd;
     }
     PointerHit hit = point_at(fi, g_opts_hand, g_opts_pose, w, h);
-    if (!hit.hit && !g_opts_trigger[g_opts_hand]) {
+    if (options_can_transfer(hit.hit, g_opts_trigger[g_opts_hand], g_opts_trigger[1 - g_opts_hand])) {
         const PointerHit other = point_at(fi, 1 - g_opts_hand, g_opts_pose, w, h);
         if (other.hit) {
             g_opts_hand = 1 - g_opts_hand;
@@ -2169,6 +3466,11 @@ void options_frame(JNIEnv* env, const quest::FrameInfo& fi, double now, quest::P
         return;
     }
     if ((r & kOptClick) != 0) haptic(nav != 0 ? 1 : g_opts_hand, 0.18f, 0.012f, kFeelMenu);
+    if ((r & kOptMeasure) != 0 && g_opts_calib != nullptr) {
+        calibration_frame(env, fi, now);
+    } else {
+        g_calib_on = false;
+    }
     if ((r & kOptChanged) != 0) {
         reload_settings();
         phone_options(env);
@@ -2262,16 +3564,18 @@ jobject g_phone_buffer = nullptr;
 bool g_phone_broken = false;
 long g_phone_woke_look = 0, g_phone_woke_tap = 0, g_phone_woke_menu = 0, g_phone_games = 0, g_phone_touches = 0;
 long g_phone_away_grip = 0, g_phone_away_hip = 0, g_phone_away_b = 0, g_phone_away_fight = 0, g_phone_away_other = 0;
+long g_phone_no_depth = 0;  // 0.6.10: an eye's picture of it drawn with no depth of that frame: over his fingers
 long g_phone_live_frames = 0, g_phone_menu_frames = 0, g_phone_flat_frames = 0;
-constexpr int kPhonePicW = 1280, kPhonePicH = 720;  // PhoneUi.WIDTH, HEIGHT
+constexpr int kPhonePicW = kPhoneScreenW, kPhonePicH = kPhoneScreenH;  // PhoneUi.WIDTH, HEIGHT (0.6.5: upright)
 constexpr int kPhRedraw = 1, kPhClick = 2, kPhClose = 4, kPhGame = 8, kPhVrMenu = 16, kPhSettings = 32, kPhCamera = 64,
-              kPhShutter = 128;
+              kPhShutter = 128, kPhFlip = 256, kPhGameClose = 512;
 
-// The phone as the option makes it, its picture the game's shape.
-PhoneSpec phone_spec_now() {
+// The phone as the option makes it (its length), upright: its picture PhoneUi's (0.6.5).
+PhoneSpec phone_spec_now() { return phone_spec(g_settings.phone_width); }
+// The game's own menu (its picture's shape, the game's screen) stands over the phone.
+float phone_game_aspect() {
     const int gw = glx::game_width(), gh = glx::game_height();
-    return phone_spec(g_settings.phone_width, gw > 0 && gh > 0 ? static_cast<float>(gw) / static_cast<float>(gh)
-                                                                : 16.0f / 9.0f);
+    return gw > 0 && gh > 0 ? static_cast<float>(gw) / static_cast<float>(gh) : 16.0f / 9.0f;
 }
 // The phone's own screen works (its Java found and not failed, its drawing not failed): else the 0.6.3 way, the game's
 // menu flat in the hand.
@@ -2301,6 +3605,16 @@ long g_phone_grabs = 0, g_phone_grips_elsewhere = 0;
 bool g_phone_drag = false;
 int g_phone_drag_axis = 1;
 float g_phone_drag_dir = 1, g_phone_drag_u = 0.5f, g_phone_drag_v = 0.5f, g_phone_drag_moved = 0;
+// 0.6.5 (the owner: "the phone can be pulled out while swinging"): putting it away needs the hand behind the hip a moment
+// (an arm hanging past it in a swing does not); the free hand's trigger is the game's (his web) unless it was pulled on
+// the glass; the Camera's lens, its zoom, a photo asked for, and what its app was last told of the lens
+double g_phone_at_hip_since = -1;
+bool g_phone_card_ready = false;  // the finger off the glass once since the card came (the tap that opened it is no Close)
+bool g_phone_free_trig_game = false;
+bool g_phone_selfie = false, g_phone_shot = false;
+int g_phone_zoom = 1;
+std::string g_phone_cam_said;
+long g_phone_refused = 0, g_phone_photos = 0, g_phone_photo_fails = 0, g_selfie_frames = 0, g_selfie_photos = 0;
 
 // The controller behind his hip: behind the back's plane, below the waist, within reach of either hip.
 bool behind_hip(const quest::FrameInfo& fi, int h) {
@@ -2318,6 +3632,7 @@ void phone_away(JNIEnv* env, double now, const char* why, long& count, bool figh
     g_phone_held = false;
     g_phone_state = kPhoneAway;
     g_phone_camera = false;
+    g_phone_shot = false;
     g_phone_linger = true;
     g_phone_linger_fists = !fight;  // (a fist closed as a fight starts is a fist at once)
     count++;
@@ -2331,27 +3646,100 @@ void phone_away(JNIEnv* env, double now, const char* why, long& count, bool figh
     LOGI("vr: the phone put away (%s, %.1f s out)%s", why, now - g_phone_since, game ? ": the game's menu closes" : "");
 }
 
-// The other hand's first fingertip, and what it does on the phone's glass.
+// 0.6.9 (inputs I): the fingertip of the last frame on the glass's own axes (the phone moves with its hand: what counts is
+// the finger's move against the glass), for the swept touch; the touches only the sweep caught (a quick poke) and the
+// touches refused to a curled finger, for the log
+Vec3 g_phone_tip_local{0, 0, 1}, g_phone_tip_prev_local{0, 0, 1};
+long g_phone_tip_frame = -10;
+bool g_phone_tip_prev_ok = false;
+PhoneSlop g_phone_slop;
+PhoneFingerStop g_phone_finger_stop;
+long g_phone_swept = 0, g_phone_curled = 0, g_phone_stopped_frames = 0;
+bool g_phone_curled_was = false;
+
+// The other hand's first fingertip, and what it does on the phone's glass. 0.6.9 (inputs I): swept (a quick poke that went
+// through the glass between two frames is a tap where it crossed) and only by a pointing finger (no curled finger, fist or
+// palm); the phone's own hand never taps.
 PhoneTouch phone_finger(const quest::FrameInfo& fi, const PhoneSpec& spec, const Pose& glass, bool was, Vec3& tip) {
     const int o = 1 - g_phone_hand;
-    if (!fi.hand_valid[o] || !fi.hand_valid[g_phone_hand]) return PhoneTouch{};
+    if (!fi.hand_valid[o] || !fi.hand_valid[g_phone_hand]) {
+        g_phone_tip_frame = -10;
+        return PhoneTouch{};
+    }
     const float curl = o == 0 ? fi.controls.left_trigger : fi.controls.right_trigger;
     const float size = std::clamp(100.0f / std::max(1e-3f, g_settings.world_scale), 0.5f, 2.0f);
     tip = index_tip(fi.hand_grip[o], o == 0, curl, size);
-    return phone_touch(glass, spec, tip, was);
+    if (g_frames != g_phone_tip_frame) {
+        g_phone_tip_prev_ok = g_phone_tip_frame == g_frames - 1;
+        g_phone_tip_prev_local = g_phone_tip_local;
+        g_phone_tip_frame = g_frames;
+    }
+    g_phone_tip_local = quest::rotate(quest::conjugate(glass.orientation), tip - glass.position);
+    const Vec3 prev = glass.position + quest::rotate(glass.orientation, g_phone_tip_prev_local);
+    const PhoneTouch t = phone_touch(glass, spec, tip, was, g_phone_tip_prev_ok ? &prev : nullptr, curl);
+    if (!was) {
+        const PhoneTouch plain = phone_touch(glass, spec, tip, false);
+        if (t.down && !plain.down) g_phone_swept++;
+        const bool curled = plain.down && !t.down;
+        if (curled && !g_phone_curled_was) g_phone_curled++;
+        g_phone_curled_was = curled;
+    }
+    return t;
 }
 
 void phone_game_open(double now) {
     g_phone_state = kPhoneGame;
+    g_phone_card_ready = false;
     g_phone_seen_menus = false;
     g_phone_game_at = now;
     g_phone_games++;
     g_phone_camera = false;
     g_start_until = now + 0.1;  // the game's own menu, as a tap of Menu opens it
+    g_menu_cause.set("the phone (its game app)", now);  // 0.6.8 (move44): the one log line as it opens
+}
+
+// 0.6.5 the card's Close (under the game's menu, on the glass): the game's menu closed as putting the phone away closes it
+// (Start, then B while it stays); the phone's Home when it has gone (phone_frame). Not up yet: Home at once.
+void phone_game_close(JNIEnv* env, double now) {
+    if (g_phone_state != kPhoneGame) return;
+    if (g_phone_seen_menus) {
+        if (g_phone_close_tries < 0) {
+            g_phone_close_tries = 0;
+            g_phone_close_at = now;
+        }
+        LOGI("vr: the phone's Close: the game's menu closes (the phone's Home after it)");
+        return;
+    }
+    g_phone_state = kPhoneUi;
+    g_phone_redraw = true;
+    g_phone_nav.reset();
+    g_phone_prev_a = g_phone_prev_b = g_phone_prev_trig = g_phone_ptr_was = true;
+    phone_game_closed(env, true);
+}
+
+// The game's menu closed again after the phone asked for it to go (put away, or its card's Close): Start first, then B
+// while it stays (at most twice). Not under the VR menu: the Start would be swallowed there and the B that follows close
+// the VR menu itself.
+void phone_closing(bool menus, double now) {
+    if (g_phone_close_tries < 0 || g_opts_shown || now < g_phone_close_at) return;
+    if (!menus || g_phone_close_tries > 2) {
+        if (menus) LOGW("vr: the phone asked the game's menu to close, but it stayed open (B goes back)");
+        g_phone_close_tries = -1;
+        return;
+    }
+    if (g_phone_close_tries == 0) {
+        g_start_until = now + 0.1;
+        g_menu_cause.set("the phone closing the game's menu (its Start)", now);  // 0.6.8 (move44)
+    } else {
+        g_b_until = now + 0.1;
+    }
+    g_phone_close_tries++;
+    g_phone_close_at = now + 0.6;
 }
 
 void phone_frame(JNIEnv* env, const quest::FrameInfo& fi, bool three_d, bool menus, double now) {
     const quest::Controls& c = fi.controls;
+    phone_closing(menus, now);
     for (int h = 0; h < 2; h++) {
         const float grip = h == 0 ? c.left_grip : c.right_grip;
         const bool down = g_phone_grip[h] ? grip > 0.35f : grip > 0.7f;
@@ -2360,6 +3748,25 @@ void phone_frame(JNIEnv* env, const quest::FrameInfo& fi, bool three_d, bool men
         if (!edge || g_phone_held || !g_settings.phone_menus || !three_d || menus || g_opts_shown || !g_played) continue;
         if (in_combat(now) || player_fighting() || !behind_hip(fi, h)) {  // (0.6.3: a fist in a fight is a fist)
             g_phone_grips_elsewhere++;
+            continue;
+        }
+        // 0.6.8 (move44, menu_guard.h): in the air, swinging or on a wall, an arm swung back past the hip with a fist is no
+        // reach for the phone: the hand must have slowed there as it grips
+        const bool busy_phone = g_body_state == kMoveAir || g_body_state == kMoveSwinging || g_body_state == kMoveWall;
+        if (busy_phone && g_hand_speed[h].speed() > kPhoneReachMax) {
+            g_phone_refused++;
+            static int s_swung = 0;
+            if (++s_swung <= 30) {
+                LOGI("vr: the phone not taken: the %s hand passed the hip at %.1f m/s while he %s (a reach for it slows "
+                     "there)", h == 0 ? "left" : "right", g_hand_speed[h].speed(),
+                     g_body_state == kMoveWall ? "is on a wall" : g_body_state == kMoveSwinging ? "swings" : "is in the air");
+            }
+            continue;
+        }
+        // 0.6.5: never by the hand that holds a web (his own, or the other hand's taken) or pulls its trigger: that grip
+        // is the web's. The other hand takes it, in a swing too, and the web stays.
+        if (g_phys[h].rope.live() || g_take[h].on || (h == 0 ? c.left_trigger : c.right_trigger) > 0.35f) {
+            g_phone_refused++;
             continue;
         }
         g_phone_held = true;
@@ -2378,6 +3785,15 @@ void phone_frame(JNIEnv* env, const quest::FrameInfo& fi, bool three_d, bool men
         g_phone_nav.reset();
         g_phone_linger = false;
         g_phone_grabs++;
+        g_phone_at_hip_since = -1;
+        g_phone_shot = false;
+        // (a trigger the free hand holds as it comes out is the game's: a web it swings on, kept)
+        g_phone_free_trig_game = (h == 0 ? c.right_trigger : c.left_trigger) > 0.35f;
+        g_phone_gl.forget_camera();
+        if (g_phys[1 - h].rope.live()) {
+            g_menu.hint("hint_phone_swing_065", "Your phone works while you swing: the web you hold stays, and its trigger "
+                        "is still the web's. Use the stick and A of the hand that holds the phone.", now);
+        }
         haptic(h, 0.5f, 0.05f, kFeelMenu);
         bool screen = phone_screen_works();
         if (screen && g_phone_buffer == nullptr) {
@@ -2413,10 +3829,17 @@ void phone_frame(JNIEnv* env, const quest::FrameInfo& fi, bool three_d, bool men
         } else {
             g_phone_off_hip_since = -1;
         }
+        // (0.6.5: held there a quarter second: an arm swinging past his hip in a swing does not put it away)
+        if (!at_hip) g_phone_at_hip_since = -1;
+        else if (g_phone_at_hip_since < 0) g_phone_at_hip_since = now;
         if (grip < 0.35f) return phone_away(env, now, "the grip let go", g_phone_away_grip);
-        if (g_phone_off_hip && at_hip) return phone_away(env, now, "put back behind the hip", g_phone_away_hip);
+        if (g_phone_off_hip && at_hip && now - g_phone_at_hip_since >= 0.25) {
+            return phone_away(env, now, "put back behind the hip", g_phone_away_hip);
+        }
         if (g_opts_shown) return phone_away(env, now, "the VR menu opened", g_phone_away_other);
         if (g_phone_state == kPhoneGame) {
+            // (0.6.5: the glass is the card under the game's menu, its Close)
+            if (menus && !g_phone_seen_menus) phone_call(env, g_ph_game_opened, "the game's menu over the phone");
             if (menus) g_phone_seen_menus = true;
             if (g_phone_seen_menus && !menus) {  // the game closed its menu: Home again (the flat fallback: away)
                 g_phone_state = kPhoneUi;  // (nothing of the game's left to close)
@@ -2446,6 +3869,9 @@ void phone_frame(JNIEnv* env, const quest::FrameInfo& fi, bool three_d, bool men
             g_phone_seen_menus = true;
             g_phone_game_at = now;
             g_phone_woke_menu++;
+            g_phone_camera = false;
+            g_phone_card_ready = false;
+            phone_call(env, g_ph_game_opened, "the game's menu over the phone");
             LOGI("vr: the game's menu came up with the phone in his hand: on its glass");
             return;
         }
@@ -2477,22 +3903,6 @@ void phone_frame(JNIEnv* env, const quest::FrameInfo& fi, bool three_d, bool men
             }
         }
         return;
-    }
-    // putting it away: the game's menu closed again: Start first, then B while it stays (at most twice)
-    // (not under the VR menu: the Start would be swallowed there and the B that follows close the VR menu itself)
-    if (g_phone_close_tries >= 0 && !g_opts_shown && now >= g_phone_close_at) {
-        if (!menus || g_phone_close_tries > 2) {
-            if (menus) LOGW("vr: the phone put away, but the game's menu stayed open (B goes back)");
-            g_phone_close_tries = -1;
-        } else {
-            if (g_phone_close_tries == 0) {
-                g_start_until = now + 0.1;
-            } else {
-                g_b_until = now + 0.1;
-            }
-            g_phone_close_tries++;
-            g_phone_close_at = now + 0.6;
-        }
     }
 }
 
@@ -2545,12 +3955,13 @@ void phone_screen_frame(JNIEnv* env, const quest::FrameInfo& fi, const PhoneSpec
     float u = 0.5f, v = 0.5f;
     bool hover = false, press = false;
     Vec3 tip;
-    const PhoneTouch t = phone_finger(fi, spec, glass, g_phone_finger, tip);
+    PhoneTouch t = phone_finger(fi, spec, glass, g_phone_finger, tip);
     if (t.down && !g_phone_finger && on) {
-        haptic(o, 0.35f, 0.02f, kFeelMenu);
+        haptic(o, 0.2f, 0.018f, kFeelMenu);  // 0.6.9 (inputs I): a short light tick, the glass met
         g_phone_touches++;
     }
     g_phone_finger = t.down;
+    g_phone_slop.apply(t.down, t.u, t.v, spec.screen_w, spec.screen_h);  // 0.6.9: one touch is one tap, a slide a drag
     const Vec3 n = quest::rotate(glass.orientation, Vec3{0, 0, 1});
     const float trig = o == 0 ? c.left_trigger : c.right_trigger;
     const bool trig_down = g_phone_ptr_was ? trig > 0.35f : trig > 0.55f;
@@ -2559,15 +3970,11 @@ void phone_screen_frame(JNIEnv* env, const quest::FrameInfo& fi, const PhoneSpec
         hover = true;
         press = t.down;
         g_phone_ptr = false;
-        if (on) {
-            layers.dot = true;
-            layers.dot_pose = Pose{tip - n * t.depth + n * 0.003f, glass.orientation};
-            layers.dot_scale = t.down ? 0.35f : 0.5f;
-            layers.look = 1;
-        }
+        // 0.6.9 (inputs I; the owner: "theres currently a little circle that changes size as you move the finger/tap ... just
+        // remove that"): no dot under the finger: his own fingertip, stopped on the glass (PhoneFingerStop), is the touch
     } else if (on) {
         const PointerHit hit = point_at(fi, o, glass, spec.screen_w, spec.screen_h);
-        if (trig_down && !g_phone_ptr_was && hit.hit) {
+        if (trig_down && !g_phone_ptr_was && hit.hit && !g_phone_free_trig_game) {
             g_phone_ptr = true;
             haptic(o, 0.25f, 0.015f, kFeelMenu);
         }
@@ -2589,6 +3996,10 @@ void phone_screen_frame(JNIEnv* env, const quest::FrameInfo& fi, const PhoneSpec
             layers.look = 1;
         }
     }
+    // 0.6.5: a press of the free hand's trigger that is no press on the glass (its finger and its pointer off it) is the
+    // game's (his web, in a swing too) until let go
+    if (trig_down && !g_phone_ptr_was && !g_phone_ptr && !t.over && !t.down) g_phone_free_trig_game = true;
+    if (!trig_down) g_phone_free_trig_game = false;
     g_phone_ptr_was = trig_down;
     // the holding hand: its stick chooses, its trigger or A/X opens, B/Y goes back (either hand's: the glass says "A" and
     // "B", and the game hears none of them while the phone is out)
@@ -2597,6 +4008,8 @@ void phone_screen_frame(JNIEnv* env, const quest::FrameInfo& fi, const PhoneSpec
     const bool a = c.a || c.x, b = c.b || c.y;
     const bool tr = (left ? c.left_trigger : c.right_trigger) > (g_phone_prev_trig ? 0.35f : 0.6f);
     const bool back = b && !g_phone_prev_b;
+    // (0.6.5: no stick click is the phone's: the Camera's lens has its own flip button on the glass; both sticks
+    // clicked are the recentre alone)
     if (on) {
         nav |= g_phone_nav.step(left ? c.left_x : c.right_x, left ? c.left_y : c.right_y, now);
         if ((a && !g_phone_prev_a) || (tr && !g_phone_prev_trig)) nav |= kNavActivate;
@@ -2650,22 +4063,99 @@ void phone_screen_frame(JNIEnv* env, const quest::FrameInfo& fi, const PhoneSpec
     }
     if ((r & kPhSettings) != 0) reload_settings();
     g_phone_camera = on && (r & kPhCamera) != 0;
+    if (g_phone_camera) {
+        // 0.6.5 the Camera's lens and zoom; the shutter's photo after this frame's picture (or the selfie lens's own)
+        bool selfie = false;
+        jint zoom = 1;
+        if (g_ph_selfie != nullptr) selfie = env->CallStaticBooleanMethod(g_phone_cls, g_ph_selfie) != JNI_FALSE;
+        if (!java_ok(env, "the phone's lens", g_phone_broken)) return;
+        if (g_ph_zoom != nullptr) zoom = env->CallStaticIntMethod(g_phone_cls, g_ph_zoom);
+        if (!java_ok(env, "the phone's zoom", g_phone_broken)) return;
+        if (selfie != g_phone_selfie) g_phone_gl.forget_camera();  // (the other lens's picture is no longer of now)
+        g_phone_selfie = selfie;
+        g_phone_zoom = std::clamp(static_cast<int>(zoom), 1, 4);
+        if ((r & kPhShutter) != 0) g_phone_shot = true;
+        g_menu.hint("hint_phone_camera_065", "The phone's Camera: the round button takes a photo for the headset's gallery "
+                    "(Pictures/TASM2 VR), and Photos shows them. Tap the flip button beside it (two arrows) for the "
+                    "selfie lens: you see yourself live.", now);
+        // what the Camera says over its picture
+        // (the selfie lens's picture comes while he stands still: said when it has not for a second)
+        // (0.6.9 selfie_live: live, nothing to say)
+        const char* say = !selfie ? ""
+                          : !selfie_possible() ? "The selfie lens works in first person."
+                          : selfie_live_way(now) ? ""
+                          : now - g_selfie_at > 1.0 ? "Stand still to see yourself. The shutter works anyway."
+                          : "";
+        if (g_phone_cam_said != say && g_ph_status != nullptr) {
+            g_phone_cam_said = say;
+            const std::string line = std::string("camera\t") + say + "\n";
+            jstring s = env->NewStringUTF(line.c_str());
+            if (s != nullptr) {
+                env->CallStaticVoidMethod(g_phone_cls, g_ph_status, s);
+                env->DeleteLocalRef(s);
+            }
+            if (!java_ok(env, "the phone's camera words", g_phone_broken)) return;
+            g_phone_redraw = true;
+        }
+    } else {
+        g_phone_shot = false;
+        g_phone_gl.forget_camera();  // (its last picture is not shown again when the Camera opens)
+    }
+    if ((r & kPhFlip) != 0) haptic(g_phone_hand, 0.25f, 0.02f, kFeelMenu);
     g_phone_redraw = g_phone_redraw || (r & kPhRedraw) != 0;
     if ((r & kPhClose) != 0) return phone_away(env, now, "B on its Home", g_phone_away_b);
     if ((r & kPhVrMenu) != 0) {
         phone_away(env, now, "the VR menu chosen on it", g_phone_away_other);
-        if (!options_open(env, fi)) {
+        if (!options_open(env, fi, "the phone's VR menu")) {
             g_menu.note("The VR options could not open here: they are in the launcher's Options.", 4.0, now);
         }
         return;
     }
-    if ((r & kPhGame) != 0) phone_game_open(now);  // (its "opening" picture below, until the menu comes)
+    if ((r & kPhGame) != 0) phone_game_open(now);
+    if ((r & kPhGameClose) != 0) phone_game_close(env, now);  // (its "opening" picture below, until the menu comes)
     // its picture: at most about twenty a second (Java draws it in the processor)
     if (g_phone_redraw && now - g_phone_drawn_at >= 0.045) {
         const jboolean drawn = env->CallStaticBooleanMethod(g_phone_cls, g_ph_render, g_phone_buffer);
         if (!java_ok(env, "drawing the phone's screen", g_phone_broken)) return;
         if (drawn) {
             g_phone_upload = true;  // (to the glass after the game's step: its GL state is put back after that only)
+            g_phone_redraw = false;
+            g_phone_drawn_at = now;
+        }
+    }
+}
+
+// 0.6.5 a frame of the card under the game's menu (the menu itself stands over the phone, phone_game_pose): the other
+// hand's finger on the glass; its Close closes the game's menu (phone_game_close). The pointer and the stick are the
+// menu's.
+void phone_card_frame(JNIEnv* env, const quest::FrameInfo& fi, const PhoneSpec& spec, const Pose& glass, double now) {
+    if (g_phone_broken || g_phone_cls == nullptr || g_ph_input == nullptr || g_ph_render == nullptr ||
+        g_phone_buffer == nullptr) {
+        return;
+    }
+    crash::Phase phase("vr: the phone's card under the game's menu (PhoneUi.java)");
+    const int o = 1 - g_phone_hand;
+    Vec3 tip;
+    PhoneTouch t = phone_finger(fi, spec, glass, g_phone_finger, tip);
+    if (t.down && !g_phone_finger) {
+        haptic(o, 0.2f, 0.018f, kFeelMenu);  // 0.6.9 (inputs I)
+        g_phone_touches++;
+    }
+    g_phone_finger = t.down;
+    g_phone_slop.apply(t.down, t.u, t.v, spec.screen_w, spec.screen_h);  // 0.6.9 (inputs I)
+    if (!t.down) g_phone_card_ready = true;
+    const jint r = env->CallStaticIntMethod(g_phone_cls, g_ph_input, static_cast<jfloat>(t.u), static_cast<jfloat>(t.v),
+                                            static_cast<jboolean>(t.over || t.down),
+                                            static_cast<jboolean>(t.down && g_phone_card_ready), static_cast<jint>(0));
+    if (!java_ok(env, "the phone's card", g_phone_broken)) return;
+    if ((r & kPhClick) != 0) haptic(o, 0.18f, 0.012f, kFeelMenu);
+    g_phone_redraw = g_phone_redraw || (r & kPhRedraw) != 0;
+    if ((r & kPhGameClose) != 0) phone_game_close(env, now);
+    if (g_phone_redraw && now - g_phone_drawn_at >= 0.045) {
+        const jboolean drawn = env->CallStaticBooleanMethod(g_phone_cls, g_ph_render, g_phone_buffer);
+        if (!java_ok(env, "drawing the phone's card", g_phone_broken)) return;
+        if (drawn) {
+            g_phone_upload = true;
             g_phone_redraw = false;
             g_phone_drawn_at = now;
         }
@@ -2685,7 +4175,12 @@ void phone_mute(quest::Controls& k) {
     };
     if (g_phone_held) {
         hand(g_phone_hand, true);
-        hand(1 - g_phone_hand, false);
+        // 0.6.5: the free hand's trigger stays the game's while its web is out (a swing on it goes on) or while it was
+        // pulled off the glass (phone_screen_frame); its buttons and stick click are the phone's
+        const int o = 1 - g_phone_hand;
+        const float keep = o == 0 ? k.left_trigger : k.right_trigger;
+        hand(o, false);
+        if (g_phys[o].rope.live() || g_phone_free_trig_game) (o == 0 ? k.left_trigger : k.right_trigger) = keep;
         return;
     }
     if (!g_phone_linger) return;
@@ -2700,32 +4195,48 @@ void phone_mute(quest::Controls& k) {
     if (g_phone_linger_fists) k.left_grip = k.right_grip = 0;
 }
 
-void menu_button(JNIEnv* env, quest::FrameInfo& fi, double now) {
+// 0.6.8 (move44, menu_guard.h): `busy` = 3D play and he swings, is in the air, on a wall or holds one, holds a web or fights:
+// the tap (the game's pause) and the hold (the VR options) then count only from a still, open left hand.
+void menu_button(JNIEnv* env, quest::FrameInfo& fi, double now, bool busy) {
     const bool m = fi.controls.menu;
-    if (m && !g_menu_button) {
-        g_menu_button = true;
-        g_menu_button_since = now;
-        g_menu_button_long = false;
+    if (m && !g_menu_guard.down()) g_presses.add(now, "the Menu button");  // 0.6.9 (inputs B)
+    MenuGuardIn gin;
+    gin.now = now;
+    gin.button = m;
+    gin.busy = busy && !g_opts_shown;  // (the VR options open: Menu closes them, always)
+    gin.fight = g_menu_fight && !g_opts_shown;  // 0.6.9 (inputs B): in a fight a hold or two taps
+    gin.grip = fi.controls.left_grip;
+    gin.speed = g_hand_speed[0].speed();
+    const MenuGuardOut g = g_menu_guard.update(gin);
+    g_menu_button = g_menu_guard.down();
+    if (g.press == kMenuRefused) {
+        g_menu_refused++;
+        clip(0, now, 0.25f, 0.02f, 0.08f, kFeelMenu);  // (a soft tick: no menu)
+        if (g.why == kMenuWhyQuick) g_menu.hint("hint_menu_fight_069", "In a fight a quick tap of Menu does not pause (a brush of it mid-fight): hold Menu a moment, or tap it twice.", now);
+        else g_menu.hint("hint_menu_busy_068", "The pause did not open: while you swing, climb, fly or fight, tap Menu with an open left hand, held still (a squeezed grip or a moving hand is no tap).", now);
+        if (g_menu_refused <= 60) {
+            LOGI("vr: the Menu button %s while he %s: not taken (%s; the grip %.2f at most, %.1f m/s at most): a still, "
+                 "open left hand presses it%s", g.held >= kMenuHold ? "held 1 s" : "tapped", g_busy_what,
+                 menu_why_name(g.why), g.clench, g.most, g.why == kMenuWhyQuick ? "; in a fight, held a moment or tapped twice" : "");
+        }
     }
-    if (m && g_menu_button && !g_menu_button_long && now - g_menu_button_since >= 1.0) {
-        g_menu_button_long = true;
+    if (g.press == kMenuOptions) {
         if (g_opts_shown) {
             options_close(env);
-        } else if (options_open(env, fi)) {
+        } else if (options_open(env, fi, "the Menu button held 1 s")) {
             haptic(0, 0.35f, 0.03f, kFeelMenu);
             haptic(1, 0.35f, 0.03f, kFeelMenu);
         } else {
             g_menu.note("The VR options could not open here: they are in the launcher's Options.", 4.0, now);
         }
     }
-    if (!m && g_menu_button) {
-        g_menu_button = false;
-        if (!g_menu_button_long) {
-            if (g_opts_shown) {
-                options_close(env);
-            } else {
-                g_start_until = now + 0.1;
-            }
+    if (g.press == kMenuPause) {
+        if (g_opts_shown) {
+            options_close(env);
+        } else {
+            g_start_until = now + 0.1;
+            g_menu_cause.set(busy ? "the Menu button's tap (a still, open left hand while he was busy)"
+                                  : "the Menu button's tap", now);
         }
     }
     fi.controls.menu = !g_opts_shown && now < g_start_until;
@@ -2734,7 +4245,7 @@ void menu_button(JNIEnv* env, quest::FrameInfo& fi, double now) {
 // ---------------------------------------------------------------------------------------------------------------
 // Pictures to the headset
 
-void blit_to(GLuint src_fbo, int sw, int sh, GLuint dst_tex, int dw, int dh) {
+void blit_to(GLuint src_fbo, int sx0, int sx1, int sh, GLuint dst_tex, int dw, int dh) {
     if (dst_tex == 0 || src_fbo == 0) {
         return;
     }
@@ -2746,7 +4257,274 @@ void blit_to(GLuint src_fbo, int sw, int sh, GLuint dst_tex, int dw, int dh) {
     glBindFramebuffer(GL_READ_FRAMEBUFFER, src_fbo);
     glDisable(GL_SCISSOR_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glBlitFramebuffer(0, 0, sw, sh, 0, 0, dw, dh, GL_COLOR_BUFFER_BIT, (sw == dw && sh == dh) ? GL_NEAREST : GL_LINEAR);
+    glBlitFramebuffer(sx0, 0, sx1, sh, 0, 0, dw, dh, GL_COLOR_BUFFER_BIT,
+                      (sx1 - sx0 == dw && sh == dh) ? GL_NEAREST : GL_LINEAR);
+}
+void blit_to(GLuint src_fbo, int sw, int sh, GLuint dst_tex, int dw, int dh) { blit_to(src_fbo, 0, sw, sh, dst_tex, dw, dh); }
+
+// 0.6.9 (menus G, xr/stage.h snapshot_fade): the pause snapshot in an eye's picture `tex` (w x h, drawn over all of it)
+// faded to nothing over its outer edges, colour and coverage alike (premultiplied: rgb *= f, a = f), so the layer laid over
+// the backdrop by its alpha ends in the calm place all round, not in black. False: not drawn (the shader would not
+// build): the picture stays opaque, as 0.6.8's.
+GLuint g_snapfade_prog = 0, g_snapfade_vao = 0;
+bool g_snapfade_failed = false;
+bool snapshot_fade_pass(GLuint tex, int w, int h) {
+    if (tex == 0 || w <= 0 || h <= 0 || g_snapfade_failed) return false;
+    if (g_snapfade_prog == 0) {
+        static const char* kVs = R"(#version 300 es
+out vec2 v_uv;
+void main() {
+    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    v_uv = p;
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+)";
+        // (snapshot_fade's own formula, its margin 0.12)
+        static const char* kFs = R"(#version 300 es
+precision highp float;
+in vec2 v_uv;
+out vec4 o_color;
+float ramp(float x) { float t = clamp(x / 0.12, 0.0, 1.0); return t * t * (3.0 - 2.0 * t); }
+void main() {
+    float f = ramp(v_uv.x) * ramp(1.0 - v_uv.x) * ramp(v_uv.y) * ramp(1.0 - v_uv.y);
+    o_color = vec4(f);
+}
+)";
+        const auto one = [](GLenum type, const char* src) {
+            GLuint s = glCreateShader(type);
+            glShaderSource(s, 1, &src, nullptr);
+            glCompileShader(s);
+            GLint ok = 0;
+            glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+            if (!ok) {
+                glDeleteShader(s);
+                return 0u;
+            }
+            return s;
+        };
+        const GLuint v = one(GL_VERTEX_SHADER, kVs), f = one(GL_FRAGMENT_SHADER, kFs);
+        GLint linked = 0;
+        if (v != 0 && f != 0) {
+            g_snapfade_prog = glCreateProgram();
+            glAttachShader(g_snapfade_prog, v);
+            glAttachShader(g_snapfade_prog, f);
+            glLinkProgram(g_snapfade_prog);
+            glGetProgramiv(g_snapfade_prog, GL_LINK_STATUS, &linked);
+        }
+        if (v != 0) glDeleteShader(v);
+        if (f != 0) glDeleteShader(f);
+        if (!linked) {
+            if (g_snapfade_prog != 0) glDeleteProgram(g_snapfade_prog);
+            g_snapfade_prog = 0;
+            g_snapfade_failed = true;
+            LOGW("vr: the pause snapshot's fading edges could not be built: it stays opaque (0.6.8's way)");
+            return false;
+        }
+        glGenVertexArrays(1, &g_snapfade_vao);
+    }
+    if (g_blit_fbo == 0) glGenFramebuffers(1, &g_blit_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_blit_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    glViewport(0, 0, w, h);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_DEPTH_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    glBlendFuncSeparate(GL_ZERO, GL_SRC_COLOR, GL_ONE, GL_ZERO);  // rgb *= f, a = f
+    glUseProgram(g_snapfade_prog);
+    glBindVertexArray(g_snapfade_vao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindVertexArray(0);
+    glDisable(GL_BLEND);
+    return true;
+}
+
+// 0.6.5 the Camera's photo: `crop` of `fbo` (720 x 1280, the top row first) to PhoneUi.photo, which saves it.
+std::vector<std::uint8_t> g_photo_java;
+jobject g_photo_buffer = nullptr;
+void phone_photo(JNIEnv* env, GLuint fbo, const PhoneCrop& crop, bool selfie) {
+    if (g_phone_broken || g_phone_cls == nullptr || g_ph_photo == nullptr) return;
+    if (g_photo_buffer == nullptr) {
+        g_photo_buffer = direct_buffer(env, g_photo_java, static_cast<size_t>(kPhonePhotoW) * kPhonePhotoH * 4);
+        if (g_photo_buffer == nullptr) {
+            g_phone_photo_fails++;
+            LOGE("vr: no buffer for the phone's photos");
+            return;
+        }
+    }
+    if (!g_phone_gl.read_photo(fbo, crop, false, false, g_photo_java)) {
+        g_phone_photo_fails++;
+        TVR_LOG_LIMITED(10, kWarn, "vr: the phone's photo could not be read (%d x %d at %d, %d)", crop.w, crop.h, crop.x,
+                        crop.y);
+        return;
+    }
+    env->CallStaticVoidMethod(g_phone_cls, g_ph_photo, g_photo_buffer, static_cast<jint>(kPhonePhotoW),
+                              static_cast<jint>(kPhonePhotoH), static_cast<jboolean>(selfie));
+    if (!java_ok(env, "the phone's photo", g_phone_broken)) return;
+    g_phone_photos++;
+    if (selfie) g_selfie_photos++;
+    LOGI("vr: a photo with the phone's %s (%d x %d of the picture)", selfie ? "selfie lens" : "back lens", crop.w, crop.h);
+}
+
+// 0.6.5 a frame from the selfie lens can be drawn now: first person in play, the eyes' own frames, 3D working.
+bool selfie_possible() {
+    return g_first_person && g_own_yaw_set && !g_cine_3d && !g_at_game_cam && g_settings.eye_test == 0 &&
+           !glx::stereo_disabled();
+}
+
+// The left eye's picture kept (this frame's, as the eyes show it) for the selfie frame that follows.
+bool selfie_keep_left() {
+    const GLuint left = glx::target_framebuffer(glx::kLeft);
+    const int w = glx::target_width(glx::kLeft), h = glx::target_height(glx::kLeft);
+    if (left == 0 || w <= 0 || h <= 0) return false;
+    if (g_selfie_keep_tex == 0 || w != g_selfie_keep_w || h != g_selfie_keep_h) {
+        if (g_selfie_keep_tex != 0) glDeleteTextures(1, &g_selfie_keep_tex);
+        if (g_selfie_keep_fbo == 0) glGenFramebuffers(1, &g_selfie_keep_fbo);
+        glGenTextures(1, &g_selfie_keep_tex);
+        glBindTexture(GL_TEXTURE_2D, g_selfie_keep_tex);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_selfie_keep_fbo);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_selfie_keep_tex, 0);
+        g_selfie_keep_w = w;
+        g_selfie_keep_h = h;
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, left);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_selfie_keep_fbo);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    return glGetError() == GL_NO_ERROR;
+}
+
+// After a selfie frame: the lens's picture (its middle 9:16) to the phone's glass and, for the shutter, a photo; then the
+// left eye's picture put back (the eyes show the last frame's again: glx::hold_eyes kept the right one).
+void selfie_frame_end(JNIEnv* env) {
+    const GLuint left = glx::target_framebuffer(glx::kLeft);
+    const int w = glx::target_width(glx::kLeft), h = glx::target_height(glx::kLeft);
+    if (left == 0) return;
+    const PhoneCrop crop = phone_middle_crop(w, h);
+    if (glx::eyes_held() && g_selfie_seed) {
+        // 0.6.9 (selfie_live) a seed: its whole picture (the world behind him, wide) the backdrop, its camera with it (a
+        // shutter pressed meanwhile waits for its own frame)
+        if (g_seed_k_new_ok && g_phone_gl.set_backdrop(left, w, h)) {
+            std::copy(g_seed_k_new, g_seed_k_new + 9, g_back_k);
+            std::copy(g_seed_at_new, g_seed_at_new + 3, g_back_at);
+            g_back_k_ok = true;
+            g_back_fresh = true;
+            g_selfie_stale = false;
+            g_selfie_seeds++;
+        }
+    } else {
+        if (glx::eyes_held()) {
+            if (g_phone_gl.set_camera(left, crop)) g_selfie_frames++;
+            if (g_phone_shot) phone_photo(env, left, crop, true);
+        }
+        g_phone_shot = false;
+    }
+    g_seed_k_new_ok = false;
+    if (g_selfie_keep_fbo != 0 && g_selfie_keep_w > 0 && g_selfie_keep_h > 0) {
+        // (0.6.7 res42: kept at another size, the Resolution changed between: scaled to it, never the lens's view left)
+        const bool same = w == g_selfie_keep_w && h == g_selfie_keep_h;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, g_selfie_keep_fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, left);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glBlitFramebuffer(0, 0, g_selfie_keep_w, g_selfie_keep_h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, same ? GL_NEAREST : GL_LINEAR);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+}
+
+// 0.6.9 (selfie_live) the live way may run now: the option on, the layer's lens picture and the phone's shader working, not
+// in 0.6.8's way for a while (the lens's picture did not come)
+bool selfie_live_way(double now) {
+    return g_settings.selfie_live && !glx::lens_picture().failed && g_phone_gl.usable() && g_phone_gl.compose_usable() &&
+           now >= g_selfie_old_until;
+}
+
+// 0.6.9 (selfie_live) after an eyes' frame the lens was live in: its picture (his draws, drawn by the layer after the right
+// eye's) over the backdrop into the Camera's picture. 30 frames running with none: 0.6.8's way for 3 s (then tried again;
+// 30 s after three in a row with no picture between).
+void selfie_live_end(double now) {
+    if (!g_selfie_live) return;
+    const glx::LensPicture pic = glx::lens_picture();
+    const bool shown = pic.made && g_phone_gl.compose_selfie(pic.color, pic.depth, pic.w, pic.h, pic.clear_depth,
+                                                             g_selfie_h, g_eyes_frame.flip_x, g_eyes_frame.flip_y);
+    if (shown) {
+        g_selfie_live_frames++;
+        g_selfie_misses = g_selfie_misses_streak = 0;
+        g_selfie_at = now;
+        if (!g_selfie_live_told) {
+            g_selfie_live_told = true;
+            LOGI("vr: 0.6.9 the selfie lens LIVE (option selfie_live on): %d of his draws and %d of his mask's pieces drawn "
+                 "into its own picture after the eyes' (%d x %d), over the world behind him (%s)", pic.draws, pic.pieces,
+                 pic.w, pic.h, g_phone_gl.has_backdrop() ? "a seed taken" : "no seed yet: a plain sky colour");
+        }
+        return;
+    }
+    if (pic.failed || !g_phone_gl.compose_usable()) {
+        if (!g_selfie_fail_told) {
+            g_selfie_fail_told = true;
+            LOGW("vr: 0.6.9 the live selfie cannot run (%s): the selfie lens as in 0.6.8 from now on",
+                 pic.failed ? "the layer's lens picture failed" : "its shader failed");
+        }
+        return;
+    }
+    if (++g_selfie_misses >= 30) {
+        g_selfie_misses = 0;
+        const double wait = ++g_selfie_misses_streak >= 3 ? 30.0 : 3.0;  // (three in a row with none between: 30 s)
+        g_selfie_old_until = now + wait;
+        g_selfie_fallbacks++;
+        LOGI("vr: 0.6.9 the live selfie: no picture of him in 30 frames (the layer kept %ld of his draws, %ld could not be "
+             "kept, %ld lens frames made): 0.6.8's way for %.0f s", pic.kept, pic.skipped, pic.frames, wait);
+    }
+}
+
+// The phone in his hand this frame (after the eyes' pictures): the next frame drawn from the selfie lens? The shutter
+// at once; the viewfinder at most every quarter second while he and his head stay still.
+void selfie_schedule(const quest::FrameInfo& fi, const Pose& phone_at, const PhoneSpec& spec, double now) {
+    static Pose s_head;
+    static bool s_known = false;
+    const Vec3 moved = fi.head.position - s_head.position;
+    const Quat turn = fi.head.orientation * quest::conjugate(s_head.orientation);
+    const float turned = 2.0f * std::acos(std::clamp(std::fabs(turn.w), 0.0f, 1.0f));
+    const bool head_still = s_known && quest::length(moved) < 0.004f && turned < 0.012f;  // (0.3 m/s, 50 deg/s at 72 Hz)
+    s_head = fi.head;
+    s_known = true;
+    g_selfie_next = false;
+    g_selfie_seed_next = false;
+    if (!g_phone_camera || !g_phone_selfie || g_phone_state != kPhoneUi) {
+        g_back_fresh = false;  // (0.6.9 selfie_live: the next opening seeds at once)
+        return;
+    }
+    if (!selfie_possible()) {
+        g_phone_shot = false;  // (the Camera says why: phone_screen_frame)
+        return;
+    }
+    const bool still = head_still && g_body_state == kMoveStanding && g_body_hspeed < 0.3f;
+    // 0.6.9 (selfie_live): live, a held frame only for the shutter (0.6.8's whole frame: the photo) and the backdrop's seeds
+    // (when the lens opens, still or not; then while he stands still every 3 s, or after 1 s once it is stale); at most one
+    // seed a second
+    if (selfie_live_way(now)) {
+        const double since = now - g_seed_asked;
+        const bool seed = !g_phone_shot && since >= 1.0 &&
+                          (!g_back_fresh || (still && (since >= 3.0 || g_selfie_stale)));
+        if (!(g_phone_shot || seed) || !selfie_keep_left()) return;
+        g_selfie_next = true;
+        g_selfie_seed_next = seed;
+        if (seed) g_seed_asked = now;
+        g_selfie_lens = phone_front_lens(phone_at, spec);
+        return;
+    }
+    const bool due = g_phone_shot || (still && now - g_selfie_at >= 0.25);
+    if (!due || !selfie_keep_left()) return;
+    g_selfie_next = true;
+    g_selfie_at = now;
+    g_selfie_lens = phone_front_lens(phone_at, spec);
 }
 
 // Each 3D frame: the eyes' pictures kept small (half the game's size), for the world behind the phone.
@@ -2768,8 +4546,22 @@ void eyes_drawn_views(const quest::FrameInfo& fi, const glx::Camera& cam) {
             const Vec3 at = centre ? (fi.eye[0].position + fi.eye[1].position) * 0.5f : fi.eye[as].position;
             g_drawn_pose[e] = Pose{at, q};
             std::copy(ef.fov, ef.fov + 4, g_drawn_fov[e]);
+            g_drawn_dots[e][0] = 0;
+            g_drawn_dots[e][1] = glx::target_width(glx::kLeft);
+            if (ef.part) {  // 0.6.5: the eye's columns of it, and the field of view they cover
+                // (0.6.9 R3: each eye its own frustum: its columns of the one frustum's picture, `crop` wide, are the
+                // whole of the scene's pictures now)
+                const float sw = static_cast<float>(ef.crop > 0 ? ef.crop : g_drawn_dots[e][1]);
+                const float l = std::tan(ef.fov[0]), r = std::tan(ef.fov[1]);
+                for (int k = 0; k < 2; k++) {
+                    if (ef.crop == 0) g_drawn_dots[e][k] = ef.dots[e][k];
+                    g_drawn_fov[e][k] = std::atan(l + (r - l) * static_cast<float>(ef.dots[e][k]) / sw);
+                }
+            }
             continue;
         }
+        g_drawn_dots[e][0] = 0;
+        g_drawn_dots[e][1] = glx::target_width(glx::kLeft);
         g_drawn_pose[e] = fi.eye[as];
         std::copy(fi.fov[as], fi.fov[as] + 4, g_drawn_fov[e]);
         if (g_settings.eye_test == 4 && cam.valid) {  // the game's own picture: its own field of view
@@ -2789,30 +4581,165 @@ void eyes_count(const glx::FrameResult& res) {
     const EyesFrame& ef = g_eyes_frame;
     g_eyes_frames[std::clamp(ef.way, 0, 3)]++;
     if (ef.mono) g_eyes_mono++;
+    if (ef.way == kWayGameFrustum && ef.part) (ef.crop > 0 ? g_eyes_cropped : g_eyes_columns)++;  // (0.6.10 vis67)
     g_eyes_drawn++;
     g_eyes_corrected += res.corrected_draws;
     g_eyes_plain += res.plain_draws;
     g_eyes_plain_depth += res.plain_depth_draws;
+    g_eyes_own_rewrites += res.own_rewrites;
+    g_eyes_early += res.early_draws;
+    g_eyes_cameras = std::max(g_eyes_cameras, res.cameras);
     g_eyes_fov_h = (g_drawn_fov[0][1] - g_drawn_fov[0][0]) * 180.0f / quest::kPi;
     g_eyes_fov_v = (g_drawn_fov[0][2] - g_drawn_fov[0][3]) * 180.0f / quest::kPi;
 }
 void eyes_report() {
     if (g_eyes_drawn <= 0) return;
     const double n = static_cast<double>(g_eyes_drawn);
+    // (0.6.10 vis67: the owner's 0.6.9 log said "0 each eye's own frustum" beside "EACH EYE ITS OWN FRUSTUM": the first is
+    // 0.6.3's way (each eye's own turn), the second the option eye_frustum, counted inside the game's frustum's frames now)
     LOGI("vr: the eyes over 10 s (eye test %d): %ld frames the game's own frustum from each eye's place (%ld of them with "
-         "no offset: the projection's y sign not known yet), %ld each eye's own frustum (a camera the hook left as the "
+         "no offset: the projection's y sign not known yet; %ld of them each eye drawing only its own columns of it, its "
+         "own off-axis frustum: option eye_frustum; %ld handed columns of the one picture; the rest each eye the whole "
+         "picture), %ld each eye's own frustum and turn (0.6.3's way: a camera the hook left as the "
          "game had it, or eye test 5), %ld the game's own picture, %ld other; a frame: %.0f camera draws given the eye's "
          "matrix, %.1f on the scene's pictures left as the game drew them (%.1f of them with depth on); the pictures "
-         "%.0f x %.0f deg, drawn %.2f cm either side of the eyes' centre",
-         g_settings.eye_test, g_eyes_frames[kWayGameFrustum], g_eyes_mono, g_eyes_frames[kWayEyeFrustum],
+         "%.0f x %.0f deg, drawn %.2f cm either side of the eyes' centre; the game wrote over the eyes' own matrix "
+         "%.1f times a frame (set again each time); %.1f draws a frame came before its camera was seen (their matrices: "
+         "the planned camera's in %ld frames, %ld of them a new plan; last frame's camera in %ld, the plan %s), %d "
+         "cameras in a frame at most",
+         g_settings.eye_test, g_eyes_frames[kWayGameFrustum], g_eyes_mono, g_eyes_cropped, g_eyes_columns,
+         g_eyes_frames[kWayEyeFrustum],
          g_eyes_frames[kWayGameOwn], g_eyes_frames[kWayNone], g_eyes_corrected / n, g_eyes_plain / n,
-         g_eyes_plain_depth / n, g_eyes_fov_h, g_eyes_fov_v, g_eyes_frame.offset_cm);
+         g_eyes_plain_depth / n, g_eyes_fov_h, g_eyes_fov_v, g_eyes_frame.offset_cm, g_eyes_own_rewrites / n,
+         g_eyes_early / n, g_early_ways[1] + g_early_ways[2], g_early_ways[2], g_early_ways[0],
+         g_early_lens.proven ? "proven: the engine's camera is as planned" : "NOT proven by the last camera",
+         g_eyes_cameras);
+    g_eyes_early = g_eyes_cameras = 0;
+    g_early_ways[0] = g_early_ways[1] = g_early_ways[2] = 0;
     for (long& v : g_eyes_frames) v = 0;
-    g_eyes_mono = g_eyes_corrected = g_eyes_plain = g_eyes_plain_depth = g_eyes_drawn = 0;
+    g_eyes_mono = g_eyes_corrected = g_eyes_plain = g_eyes_plain_depth = g_eyes_drawn = g_eyes_own_rewrites = 0;
+    g_eyes_cropped = g_eyes_columns = 0;
+}
+
+// 0.6.6: what the watch over the eyes' pictures has proven, kept for this version.
+std::string eye_guard_file() { return g_settings.data_folder + "/vr_eye_guard.txt"; }
+void eye_guard_load() {
+    FILE* f = std::fopen(eye_guard_file().c_str(), "r");
+    if (f == nullptr) return;
+    char version[32] = {};
+    int level = 0;
+    const bool ok = std::fscanf(f, "%31s %d", version, &level) == 2 && std::strcmp(version, TASM2VR_VERSION) == 0;
+    std::fclose(f);
+    if (!ok || level <= 0) return;
+    g_eye_guard.level = g_eye_guard.kept = std::min(level, EyeGuard::kLevels);
+    LOGW("vr: the eyes' pictures were black the newer way on this headset: drawn the older way from the start (level %d)",
+         g_eye_guard.kept);
+}
+void eye_guard_save() {
+    FILE* f = std::fopen(eye_guard_file().c_str(), "w");
+    if (f == nullptr) return;
+    std::fprintf(f, "%s %d\n", TASM2VR_VERSION, g_eye_guard.kept);
+    std::fclose(f);
+}
+
+// 0.6.6 (the owner's 0.6.5: a black world in both eyes, nothing in the log said so): how much of each eye's picture is
+// drawn as it is handed to the headset (before the port's own webs, phone and fades are drawn on it): the dots of a 64 x
+// 64 grid of it that are not black, read back without waiting (gl_layer.h dots_begin: a copy and a read into a buffer, a
+// fence; the counts a frame or two later), once a second, told every 10 s, and watched (vr/eye_guard.h). `tex`: the eyes'
+// images this frame, w x h each; `draws`: the game's camera draws in this frame (0: it drew none).
+// 0.6.10 (vis67): the counts' pace: four a second with the calm place under the game's black pictures (option dark_stage:
+// a black picture found within half a second, wherever it comes), else the watch's (four a second in doubt, else one).
+// The watch is given only the counts begun at its own pace (g_dots_guard), so it judges as it did before.
+double g_guard_next = 0;
+bool g_dots_guard = false;  // the count under way was begun at the watch's pace
+double dots_every() {
+    return g_settings.dark_stage && g_headset->backdrop_ready() ? std::min(g_eye_guard.count_every(), DarkCover::kEvery)
+                                                                : g_eye_guard.count_every();
+}
+void eyes_dots(const unsigned tex[2], const int w[2], const int h[2], int draws, double now) {
+    glx::DotCount c[2];
+    if (glx::dots_ready(c)) {
+        const bool black = c[0].lit * 100 < c[0].total || c[1].lit * 100 < c[1].total;
+        if (now - g_dots_told >= 10.0 || (black && g_dots_scene && g_eye_guard.black_run == 0 && now - g_dots_told >= 1.0)) {
+            g_dots_told = now;
+            LOGI("vr: the eyes' pictures as the headset gets them (frame %ld, %dx%d each, a %d x %d grid of each read back "
+                 "without waiting): left %d of %d dots drawn (brightness %.3f), right %d (%.3f); the scene's columns %d..%d "
+                 "and %d..%d, %.0f x %.0f deg, %.1f and %.1f to spare%s", g_dots_frame, g_dots_size[0], g_dots_size[1],
+                 glx::kDotGrid, glx::kDotGrid, c[0].lit, c[0].total, c[0].mean, c[1].lit, c[1].mean, g_dots_cols[0][0],
+                 g_dots_cols[0][1], g_dots_cols[1][0], g_dots_cols[1][1], g_eyes_fov_h, g_eyes_fov_v, g_spare.across,
+                 g_spare.down, black ? ": AN EYE'S PICTURE IS BLACK" : "");
+        }
+        // 0.6.10 (vis67): the calm place under a black picture (vr/dark_cover.h), told as it comes and goes
+        // (a count begun before the menus: not this picture; 0.6.10 rev67b: none while the calm place is not made, so the log
+        // never says it was shown when it could not be)
+        if (g_settings.dark_stage && g_headset->backdrop_ready() && g_dots_frame >= g_dark_from) {
+            const bool assumed = g_dark.assumed;
+            const DarkCover::Event dv = g_dark.count(black, now);
+            if (dv == DarkCover::Event::kCovered && ++g_dark_lines <= 80) {
+                LOGI("vr: the eyes' pictures are black (frame %ld: left %d of %d dots drawn, right %d; whose dark, the game's "
+                     "or a way of the port's, the watch says, at level %d now): the menus' calm place shown behind them, the "
+                     "picture cross-faded to it (option dark_stage)", g_dots_frame, c[0].lit, c[0].total, c[1].lit,
+                     g_eye_guard.level);
+            } else if (dv == DarkCover::Event::kUncovered && ++g_dark_lines <= 80) {
+                LOGI("vr: the game's picture is drawn (frame %ld: left %d of %d dots, right %d) after %.2f s %s: faded in over "
+                     "the calm place in %.1f s (option dark_stage)", g_dots_frame, c[0].lit, c[0].total, c[1].lit,
+                     now - g_dark.since, assumed ? "of the calm place as 3D began (not counted yet)" : "of black",
+                     static_cast<double>(DarkCover::kFade));
+            }
+        }
+        const int was = g_eye_guard.level;
+        // (0.6.10 vis67: a count begun only for the calm place's pace not given to the watch: its pace as before)
+        const EyeGuard::Event ev = g_dots_guard ? g_eye_guard.count(black, g_dots_scene, now) : EyeGuard::Event::kNone;
+        if (ev != EyeGuard::Event::kNone) {
+            LOGW("vr: the watch over the eyes' pictures: %s (level %d)",
+                 ev == EyeGuard::Event::kTrying  ? "black for a second while the game draws its scene: an older way tried"
+                 : ev == EyeGuard::Event::kFixed ? "black the newer way, drawn the older way, twice: the older way stays"
+                 : ev == EyeGuard::Event::kChance ? "dark or drawn whatever the way: a dark moment of the game's"
+                                                  : "black either way: not the port's newer ways (a dark scene?)",
+                 g_eye_guard.level);
+            if (ev == EyeGuard::Event::kFixed) eye_guard_save();
+        }
+        if (g_eye_guard.level != was) g_eye_guard_since = g_frames, glx::set_plain_way(g_eye_guard.level >= 2);
+        if (g_dots_guard) g_guard_next = std::min(g_guard_next, now + g_eye_guard.count_every());
+        g_dots_next = std::min(g_dots_next, now + dots_every());
+        if (g_res_changed_frame >= 0 && g_dots_frame > g_res_changed_frame) {
+            // 0.6.7 (res42): the first count after a live change of the Resolution: each eye drawn at the new size
+            LOGI("vr: after the Resolution's change %d%% -> %d%% (each eye's picture %dx%d -> %dx%d): frame %ld, %dx%d each, "
+                 "left %d of %d dots drawn, right %d%s", g_res_changed[0][0], g_res_changed[1][0], g_res_changed[0][1],
+                 g_res_changed[0][2], g_res_changed[1][1], g_res_changed[1][2], g_dots_frame, g_dots_size[0], g_dots_size[1],
+                 c[0].lit, c[0].total, c[1].lit, black ? ": AN EYE'S PICTURE IS BLACK" : ": both eyes drawn");
+            g_res_changed_frame = -1;
+            // (the change made and its first frame counted: the Resolution before it is no longer kept, vr/resolution_start.h)
+            resolution_note_forget(resolution_note_path(g_settings.data_folder));
+        }
+    }
+    // (a count only of a frame the game drew, some frames after the way was changed)
+    if (draws < 0 || now < g_dots_next || g_frames < g_eye_guard_since + 4 || w[0] != w[1] || h[0] != h[1] ||
+        !glx::dots_begin(tex, w[0], h[0])) {
+        return;
+    }
+    g_dots_next = now + dots_every();
+    g_dots_guard = now >= g_guard_next;
+    if (g_dots_guard) g_guard_next = now + g_eye_guard.count_every();
+    g_dots_frame = g_frames;
+    g_dots_scene = draws >= 30;
+    g_dots_size[0] = w[0], g_dots_size[1] = h[0];
+    for (int e = 0; e < 2; e++) g_dots_cols[e][0] = g_drawn_dots[e][0], g_dots_cols[e][1] = g_drawn_dots[e][1];
+}
+
+// An eye's picture for the headset (or the snapshot): its columns of target `src`'s (g_drawn_dots), dot for dot where the
+// sizes are the same.
+void blit_eye(int src, int e, GLuint dst_tex, int dw, int dh) {
+    const GLuint from = glx::target_framebuffer(src == 0 ? glx::kLeft : glx::kRight);
+    const int sw = glx::target_width(glx::kLeft), sh = glx::target_height(glx::kLeft);
+    int x0 = g_drawn_dots[e][0], x1 = g_drawn_dots[e][1];
+    if (!g_drawn_valid || x1 <= x0 || x1 > sw) x0 = 0, x1 = sw;
+    blit_to(from, x0, x1, sh, dst_tex, dw, dh);
 }
 
 void keep_snapshot(const quest::FrameInfo& fi) {
-    const int gw = glx::target_width(glx::kLeft), gh = glx::target_height(glx::kLeft);
+    const int gw = std::max(2, g_drawn_valid ? g_drawn_dots[0][1] - g_drawn_dots[0][0] : glx::target_width(glx::kLeft));
+    const int gh = glx::target_height(glx::kLeft);
     const int w = std::max(2, gw / 2), h = std::max(2, gh / 2);
     if (w != g_snap_w || h != g_snap_h) {
         for (int e = 0; e < 2; e++) {
@@ -2832,12 +4759,258 @@ void keep_snapshot(const quest::FrameInfo& fi) {
         g_snap_valid = false;
     }
     for (int e = 0; e < 2; e++) {
-        blit_to(glx::target_framebuffer(e == 0 ? glx::kLeft : glx::kRight), gw, gh, g_snap_tex[e], w, h);
+        blit_eye(e, e, g_snap_tex[e], w, h);
         g_snap_pose[e] = g_drawn_valid ? g_drawn_pose[e] : fi.eye[e];  // (0.6.4: the view it was drawn from)
         std::copy(g_drawn_valid ? g_drawn_fov[e] : fi.fov[e], (g_drawn_valid ? g_drawn_fov[e] : fi.fov[e]) + 4,
                   g_snap_fov[e]);
     }
     g_snap_valid = true;
+}
+
+// 0.6.5 the eyes' fields of view, kept from run to run (data folder, vr_eyes.txt: eight angles).
+void load_eye_fov() {
+    FILE* f = std::fopen((g_settings.data_folder + "/vr_eyes.txt").c_str(), "r");
+    if (f == nullptr) return;
+    float v[8] = {};
+    int n = 0;
+    while (n < 8 && std::fscanf(f, "%f", &v[n]) == 1) n++;
+    std::fclose(f);
+    bool ok = n == 8;
+    for (int e = 0; e < 2 && ok; e++) {
+        ok = v[4 * e] < -0.2f && v[4 * e] > -1.4f && v[4 * e + 1] > 0.2f && v[4 * e + 1] < 1.4f && v[4 * e + 2] > 0.2f &&
+             v[4 * e + 2] < 1.4f && v[4 * e + 3] < -0.2f && v[4 * e + 3] > -1.4f;
+    }
+    if (ok) std::copy(v, v + 8, &g_sized_fov[0][0]);
+}
+void keep_eye_fov(const quest::FrameInfo& fi) {  // once a run, when the headset's are not the ones the sizes are made from
+    if (g_fov_kept || !(fi.fov[0][1] > fi.fov[0][0])) return;
+    g_fov_kept = true;
+    float off = 0;
+    for (int e = 0; e < 2; e++) {
+        for (int k = 0; k < 4; k++) off = std::max(off, std::fabs(fi.fov[e][k] - g_sized_fov[e][k]));
+    }
+    LOGI("vr: the eyes' fields of view (left right up down, degrees): %.1f %.1f %.1f %.1f, %.1f %.1f %.1f %.1f%s",
+         fi.fov[0][0] * 57.29578f, fi.fov[0][1] * 57.29578f, fi.fov[0][2] * 57.29578f, fi.fov[0][3] * 57.29578f,
+         fi.fov[1][0] * 57.29578f, fi.fov[1][1] * 57.29578f, fi.fov[1][2] * 57.29578f, fi.fov[1][3] * 57.29578f,
+         off > 0.002f ? ": not the ones the pictures were sized for, kept for the next start" : "");
+    if (off <= 0.002f) return;
+    FILE* f = std::fopen((g_settings.data_folder + "/vr_eyes.txt").c_str(), "w");
+    if (f == nullptr) return;
+    for (int e = 0; e < 2; e++) {
+        for (int k = 0; k < 4; k++) std::fprintf(f, "%.5f ", fi.fov[e][k]);
+    }
+    std::fclose(f);
+}
+// 0.6.7: the scene's pictures for the eyes' pictures as they are now (gl/scene_size.h), told to the GL layer: at the start,
+// and again when the Resolution changes in the headset's VR menu (between frames: the layer makes its surfaces again).
+// False: the layer refused (in a frame, off its thread).
+// 0.6.9 (multiview R3): each eye its own frustum is wanted (the option on, the eye guard not keeping an older way)
+bool crop_wanted() { return g_settings.eye_frustum && g_eye_guard.kept == 0; }
+bool size_scene() {
+    int eye_w = 0, eye_h = 0, hand = 0;
+    g_headset->target_size(quest::kTargetLeftEye, eye_w, eye_h);
+    glx::SceneSize px = glx::eyes_scene_size(eye_w, eye_h, std::min(1.0, g_settings.resolution / 100.0), g_sized_fov, hand);
+    if (px.w <= 0) {  // (no fields of view to go by: 0.6.4's size, the whole of it each eye's)
+        px = glx::scene_size(glx::game_height() * g_settings.resolution / 100, eye_w, eye_h);
+        hand = 0;
+    }
+    // 0.6.9 (multiview R3, option eye_frustum): the scene's pictures only as wide as the columns an eye is handed, each eye
+    // drawn with its own frustum (corr_from_camera); px stays the one frustum's size (what the columns are counted in)
+    const bool crop = crop_wanted() && hand > 0 && hand < px.w;
+    if (!glx::set_scene_size(crop ? hand : px.w, px.h)) return false;
+    g_scene_px = px;
+    g_hand_w = hand;
+    g_crop_sized = crop;
+    return true;
+}
+
+// 0.6.9 (multiview R3): the option between two frames (a live change, the eye guard keeping an older way: 0.6.8's way
+// exactly then): the scene's pictures made again at the width it asks for, the eyes' targets holding their last pictures
+// (the columns each eye is handed of them scaled with them, as for a Resolution change). Refused (the layer: in a frame,
+// no memory): tried again a few times, then left as it is for the run.
+void apply_eye_frustum(double now) {
+    static int s_fails = 0;
+    static double s_next = 0;
+    const bool want = crop_wanted() && g_hand_w > 0 && g_hand_w < g_scene_px.w;
+    if (want == g_crop_sized || g_headset == nullptr || g_scene_px.w <= 0 || g_selfie_next || g_res_want > 0 ||
+        s_fails >= 3 || now < s_next) {
+        return;
+    }
+    const int was_w = scene_real_w();
+    const double t0 = now_seconds();
+    if (!size_scene()) {
+        s_fails++;
+        s_next = now + 2.0;
+        LOGW("vr: each eye its own frustum %s could not be made now (the GL layer refused: in a frame, or no memory)%s",
+             want ? "on" : "off", s_fails >= 3 ? ": left as it is for this run" : ": tried again in 2 s");
+        return;
+    }
+    const int now_w = scene_real_w();
+    if (was_w > 0 && now_w > 0) {
+        for (int e = 0; e < 2; e++) {
+            for (int k = 0; k < 2; k++) {
+                const long x = std::lround(static_cast<double>(g_drawn_dots[e][k]) * now_w / was_w);
+                g_drawn_dots[e][k] = static_cast<int>(std::clamp(x, 0L, static_cast<long>(now_w)));
+            }
+        }
+    }
+    g_warp.none();  // (the motion from the last frame's pictures says nothing about these)
+    g_crop_told = false;
+    LOGI("vr: each eye its own frustum (option eye_frustum) %s between two frames (%.1f ms): the scene's pictures %dx%d -> "
+         "%dx%d%s", g_crop_sized ? "ON" : "OFF", (now_seconds() - t0) * 1000.0, was_w, g_scene_px.h, now_w,
+         g_scene_px.h,
+         g_crop_sized ? " (only the columns an eye is handed: each eye drawn with its own off-axis frustum)"
+         : !g_settings.eye_frustum ? " (0.6.8's way: one frustum for both eyes, the option off)"
+                                   : " (0.6.8's way: the eye guard keeps the whole picture)");
+}
+
+// 0.6.7: the whole way from the game's drawing to the headset in one line (at the start, and each time the Resolution
+// changes): what is drawn, what each eye is handed of it and whether dot for dot, how sharp that is in the middle of the
+// view, the sharpening. The owner's log then proves what the headset was given.
+void log_picture_way(const char* when) {
+    int eye_w = 0, eye_h = 0, rec_w = 0, rec_h = 0, max_w = 0, max_h = 0;
+    g_headset->target_size(quest::kTargetLeftEye, eye_w, eye_h);
+    g_headset->eye_limits(rec_w, rec_h, max_w, max_h);
+    const int hand = g_hand_w > 0 ? g_hand_w : g_scene_px.w;
+    const bool dot = hand == eye_w && g_scene_px.h == eye_h;
+    const glx::PictureChain pc = glx::picture_chain(rec_w, rec_h, max_w, max_h, g_settings.resolution, g_sized_fov);
+    const bool same = pc.ok && pc.scene_w == g_scene_px.w && pc.scene_h == g_scene_px.h && pc.eye_w == eye_w;
+    // (0.6.7, the owner's up to 200%: over the most the headset takes, the eyes' pictures are made at its most)
+    const int ask_w = rec_w * std::max(100, g_settings.resolution) / 100, ask_h = rec_h * std::max(100, g_settings.resolution) / 100;
+    char most[160] = "";
+    if (rec_w > 0 && (eye_w + 2 < ask_w || eye_h + 2 < ask_h)) {
+        std::snprintf(most, sizeof most, " - the Resolution asks %dx%d, OVER the most the headset takes: made at its most",
+                      ask_w & ~1, ask_h & ~1);
+    }
+    LOGI("vr: the picture's way (%s): Resolution %d%%; the game's screen %dx%d drawn as the scene's pictures of %dx%d for each "
+         "eye (its anti-aliasing and full-screen passes at that size too); %d x %d of them handed to each eye's picture of "
+         "%dx%d (the headset recommends %dx%d, takes at most %dx%d%s), %s; %.1f dots a degree in the middle while the head is "
+         "still, %.1f while it turns (an eye's own frustum would give %.1f); sharpening %s; the GPU's time at this size: "
+         "the next [vr-perf] lines (a frame's budget there: the period)",
+         when, g_settings.resolution, glx::game_width(), glx::game_height(), g_scene_px.w, g_scene_px.h, hand, g_scene_px.h,
+         eye_w, eye_h, rec_w, rec_h, max_w, max_h, most, dot ? "dot for dot (nothing scaled)" : "SCALED (not dot for dot)",
+         same ? pc.still_dpd : 0.0f, same ? pc.turning_dpd : 0.0f, same ? pc.own_dpd : 0.0f,
+         g_settings.sharpen >= 2 ? "quality" : g_settings.sharpen == 1 ? "normal" : "OFF (Performance > Sharpening)");
+}
+
+// 0.6.8 (perf44; the owner: crisp, no grain, smooth): what the picture is made with, in one line at the start and every
+// 10 s, so the headset's log proves it: the Resolution and the sizes, the scene's anti-aliasing and how (the game's
+// multisampled renderbuffers resolved by its blit, which cannot be foveated), the textures' anisotropic filtering, the
+// eyes' layer's filter flags as given in the last frame, the Sharpening, the foveation now.
+void log_picture_now(const char* when) {
+    const glx::PictureStatus ps = glx::picture_status();
+    int eye_w = 0, eye_h = 0;
+    if (g_headset != nullptr) g_headset->target_size(quest::kTargetLeftEye, eye_w, eye_h);
+    char msaa[640], aniso[200];
+    if (ps.msaa_on_chip) {
+        // 0.6.9 (msaa): Performance > Anti-aliasing on the chip, and Foveation on the 3D scene
+        std::snprintf(msaa, sizeof msaa, "the game's %dx MSAA RESOLVED ON THE CHIP (its colour drawn straight into the "
+                      "scene's texture, no colour blit: %ld left out so far); the 3D scene foveated: %s", ps.msaa_samples,
+                      ps.colour_blits_saved, ps.scene_foveated != 0 ? "yes" :
+                      ps.scene_fov_option ? ps.scene_fov_why : "off (Performance > Foveation on the 3D scene)");
+    } else if (ps.msaa_samples > 1) {
+        std::snprintf(msaa, sizeof msaa, "the game's %dx MSAA in multisampled renderbuffers, resolved by its blit (that "
+                      "scene not foveated; on the chip: %s)", ps.msaa_samples,
+                      ps.msaa_chip_option ? ps.msaa_chip_why : "off (Performance > Anti-aliasing on the chip)");
+    } else {
+        std::snprintf(msaa, sizeof msaa, "%s", g_frames > 0 ? "none (the game's anti-aliasing off: the scene a texture, "
+                                                              "foveated)" : "not made yet (the game's first surfaces)");
+    }
+    if (ps.aniso_most < 0) {
+        std::snprintf(aniso, sizeof aniso, "not offered by the driver");
+    } else if (ps.aniso_now <= 1 && ps.aniso_want <= 1) {
+        std::snprintf(aniso, sizeof aniso, "off (Performance > Texture sharpness)%s",
+                      ps.aniso_game_sets > 0 ? "; the game set its own on some" : "");
+    } else {
+        std::snprintf(aniso, sizeof aniso, "%dx (at most %dx here) on %d mipmapped textures of the game's, %d of them "
+                      "above 1x now%s%s", ps.aniso_now, ps.aniso_most, ps.aniso_textures, ps.aniso_on,
+                      ps.aniso_want != ps.aniso_now ? " (a change due at the next frame)" : "",
+                      ps.aniso_game_sets > 0 ? "; the game set its own on some" : "");
+    }
+    const std::uint32_t flags = g_headset != nullptr ? g_headset->eye_layer_flags_given() : 0;
+    // 0.6.9 (multiview R3): each eye its own frustum, and how many 3D frames of the last 10 s had it
+    char crop[320];
+    if (g_crop_sized) {
+        std::snprintf(crop, sizeof crop, "EACH EYE ITS OWN FRUSTUM: the scene %dx%d, only the columns an eye is handed (the one "
+                      "frustum's would be %dx%d: %.0f%% of its dots drawn); %ld 3D frames so, %ld given the whole picture "
+                      "instead (not the game's camera, an eye test, the eye guard)", scene_real_w(),
+                      g_scene_px.h, g_scene_px.w, g_scene_px.h,
+                      g_scene_px.w > 0 ? 100.0 * scene_real_w() / g_scene_px.w : 100.0, g_crop_frames,
+                      g_crop_whole);
+    } else {
+        std::snprintf(crop, sizeof crop, "one frustum for both eyes (0.6.8's way: %s)",
+                      !g_settings.eye_frustum ? "Performance > Each eye its own frustum off"
+                      : g_eye_guard.kept > 0 ? "the eye guard keeps the whole picture"
+                      : g_hand_w <= 0 || g_hand_w >= g_scene_px.w ? "each eye sees all of the picture" : "not made yet");
+    }
+    g_crop_frames = g_crop_whole = 0;
+    LOGI("vr: the picture now (%s): Resolution %d%% (the scene %dx%d for each eye, %d x %d of it handed to its picture of "
+         "%dx%d; %s); anti-aliasing: %s; anisotropic filtering: %s; the eyes' layer: %s (the headset picks: %s); sharpening "
+         "%s; foveation %d now (option %d%s)",
+         when, g_settings.resolution, g_scene_px.w, g_scene_px.h, g_hand_w > 0 ? g_hand_w : g_scene_px.w, g_scene_px.h,
+         eye_w, eye_h, crop, msaa, aniso, g_frames > 0 ? quest::layer_flag_words(flags).c_str() : "given from the first frame",
+         g_settings.layer_filter ? "on" : "off",
+         g_settings.sharpen >= 2 ? "quality" : g_settings.sharpen == 1 ? "normal" : "OFF (Performance > Sharpening)",
+         g_fov_level, g_settings.foveation, g_settings.foveation_dynamic ? " dynamic" : "");
+}
+
+// 0.6.9 (multiview R2, option multiview "Draw both eyes at once"): what ran, at the start and every 10 s: the way, the 3D
+// frames whose scene was drawn once for both eyes, those ended in two passes (and why the last was), the draws each way.
+void log_multiview_now(const char* when) {
+    const glx::MultiviewStatus ms = glx::multiview_status();
+    static const char* const kWay[4] = {"plain layers", "its anti-aliasing resolved ON THE CHIP",
+                                        "its anti-aliasing resolved ON THE CHIP, its depth read from its samples",
+                                        "exact (multisampled layers)"};
+    char way[480];  // (0.6.10 collide67: the depth's words longer)
+    if (ms.way >= 0 && ms.way < 4) {
+        std::snprintf(way, sizeof way, "%s, 2 layers of %dx%d, %dx; the scene's depth checked in play so far: %ld this "
+                      "frame's, %ld an old one%s; these 10 s the hands/phone/webs/motion given no depth while it was not "
+                      "proven yet: %ld left-eye asks, %ld right", kWay[ms.way], ms.width, ms.height, std::max(1, ms.samples),
+                      ms.depth_right, ms.depth_wrong, ms.depth_unchecked ? " (it CANNOT be checked: given unchecked)" : "",
+                      ms.depth_withheld[0], ms.depth_withheld[1]);
+    } else {
+        std::snprintf(way, sizeof way, "no layers now");
+    }
+    const long frames = ms.frames_one + ms.frames_split + ms.frames_two, draws = ms.draws_one + ms.draws_two;
+    LOGI("vr: BOTH EYES AT ONCE (%s; option multiview %s, its depth %s): %s (%s); 3D frames: %ld at once whole, %ld begun at "
+         "once and ended in two passes, %ld in two passes (%.0f%% at once); the scene's draws in them: %ld drawn ONCE for both "
+         "eyes, %ld twice (%.0f%% once); programs with a twin %d, without %d%s%s",
+         when, ms.option ? "On" : "Off", ms.depth_option == 1 ? "exact" : "on the chip", ms.why, way, ms.frames_one,
+         ms.frames_split, ms.frames_two, frames > 0 ? 100.0 * static_cast<double>(ms.frames_one) / static_cast<double>(frames) : 0.0,
+         ms.draws_one, ms.draws_two, draws > 0 ? 100.0 * static_cast<double>(ms.draws_one) / static_cast<double>(draws) : 0.0,
+         ms.twins, ms.twins_failed, ms.last_split[0] != 0 ? "; the last frame ended in two passes: " : "", ms.last_split);
+}
+
+// 0.6.7 (the review's P3): the Resolution this run starts at (vr/resolution_start.h). The one chosen as a rule; after a crash
+// while a Resolution chosen in the headset's VR menu was made (crash::kPhaseResolution), once: the one in force before that
+// change (kept by apply_resolution before its risky work), 100% if it is not known. vr_settings.txt is not written (the
+// choice stays, the launcher shows it, the start after this one uses it); live changes stay refused this run
+// (apply_resolution, as before).
+void start_resolution() {
+    const std::string path = resolution_note_path(g_settings.data_folder);
+    std::string text;
+    const bool has = resolution_note_read(path, text);
+    const int chosen = g_settings.resolution;
+    const ResolutionStart s = resolution_at_start(chosen, crash::last_crash_in(crash::kPhaseResolution),
+                                                  has ? text.c_str() : nullptr, TASM2VR_VERSION);
+    if (s.forget) resolution_note_forget(path);
+    if (!s.note_used) return;
+    const bool noted = resolution_note_write(path, resolution_note_text(TASM2VR_VERSION, true, s.percent, chosen));
+    g_settings.resolution = s.percent;
+    char why[200];
+    if (s.why == ResolutionWhy::kBefore) {
+        std::snprintf(why, sizeof why, "the one in force before the last run crashed making %d%% in the headset's VR menu",
+                      s.asked);
+    } else if (s.why == ResolutionWhy::kChosenAnew) {
+        std::snprintf(why, sizeof why, "the one chosen; the last run crashed making %d%% (from %d%%) in the headset's VR menu, "
+                      "%d%% was chosen since", s.asked, s.before, chosen);
+    } else {
+        std::snprintf(why, sizeof why, "the safe one; the last run crashed making a Resolution in the headset's VR menu and the "
+                      "one before it is not known (%s)", has ? "its note is bad" : "no note of it");
+    }
+    LOGW("vr: the Resolution %d%% chosen, this run starts at %d%%: %s; the choice stays (the launcher shows it, the next start "
+         "uses it), and this run a Resolution chosen in the VR menu counts from the next start%s", chosen, s.percent, why,
+         noted ? "" : " (vr_resolution_before.txt not written: the next start does this again)");
 }
 
 bool start_headset(JNIEnv* env) {
@@ -2860,7 +5033,14 @@ bool start_headset(JNIEnv* env) {
     });
     quest::XrSettings xs;
     xs.refresh_hz = g_settings.refresh;
-    xs.resolution = 1.0f;
+    load_eye_fov();
+    start_resolution();  // 0.6.7 (after a crash in a live change: the Resolution before it, once)
+    // 0.6.6: the eyes' pictures the size the headset asks for, as in 0.6.4; a Resolution over 100% makes them, and the
+    // scene with them, that much bigger (under 100%: the scene alone smaller)
+    xs.resolution = std::max(1.0f, static_cast<float>(g_settings.resolution) / 100.0f);
+    xs.resolution_percent = g_settings.resolution;  // (0.6.7: named in the [vr-perf] counters' line)
+    eye_guard_load();
+    glx::set_plain_way(g_eye_guard.level >= 2);
     xs.panel_width = glx::game_width();
     xs.panel_height = glx::game_height();
     xs.space_warp = g_settings.space_warp != 0;  // off: the extension is not even set up
@@ -2868,6 +5048,19 @@ bool start_headset(JNIEnv* env) {
     xs.gpu_level = g_settings.gpu_level;
     xs.foveation = g_settings.foveation;
     xs.sharpen = g_settings.sharpen;
+    xs.layer_filter = g_settings.layer_filter;  // 0.6.8 (perf44): the headset picks the filter
+    glx::set_anisotropy(g_settings.anisotropy);  // 0.6.8 (perf44): Texture sharpness (from the game's first frame)
+    glx::set_scene_msaa(g_settings.scene_msaa);  // 0.6.9 (msaa): the scene's anti-aliasing resolved on the chip
+    glx::set_left_handed_prompts(g_settings.left_handed);  // 0.6.9 (item L): the Quest Touch prompts' set
+    LOGI("vr: 0.6.9 the phone's selfie lens: %s", g_settings.selfie_live
+         ? "live (option selfie_live on: Spider-Man drawn into its picture in every frame of the eyes, after theirs)"
+         : "as in 0.6.8 (option selfie_live off: a whole frame drawn from it now and then, standing still)");
+    glx::set_scene_fov(g_settings.scene_fov);    // 0.6.9 (msaa): and the 3D scene foveated itself
+    // 0.6.9 (warpobj): cars and people in the smoother motion (handed to the GL layer at each frame's start)
+    LOGI("vr: smoother motion: cars and people %s (Performance > Smooth cars and people)",
+         g_settings.space_warp == 0 ? "not in it (smoother motion off)"
+         : g_settings.warp_objects ? "move as themselves in the made frames" : "move as the world (0.6.8's way)");
+    glx::set_multiview(g_settings.multiview, g_settings.multiview_depth);  // 0.6.9 (multiview R2): both eyes at once
     std::string why;
     if (g_headset == nullptr || !g_headset->start(xs, why)) {
         LOGE("vr: the headset could not start: %s", why.c_str());
@@ -2877,14 +5070,86 @@ bool start_headset(JNIEnv* env) {
     }
     configure_motion();
     glx::set_corr_source(&corr_from_camera);
+    glx::skin::set_targets_source(&targets_for_pose);
     // the scene in the eye's own shape (gl/scene_size.h): before the game makes its first surfaces
+    size_scene();
     int eye_w = 0, eye_h = 0;
     g_headset->target_size(quest::kTargetLeftEye, eye_w, eye_h);
-    const glx::SceneSize scene = glx::scene_size(glx::game_height(), eye_w, eye_h);
-    glx::set_scene_size(scene.w, scene.h);
-    LOGI("vr: the headset started (game screen %dx%d; an eye %dx%d, the scene drawn at %dx%d for it)", glx::game_width(),
-         glx::game_height(), eye_w, eye_h, scene.w, scene.h);
+    LOGI("vr: the headset started (resolution %d%%: the scene drawn at %dx%d, all of it for each eye; %d of its columns handed "
+         "to an eye's picture of %dx%d; the game's screen %dx%d; %s)", g_settings.resolution, scene_real_w(), g_scene_px.h,
+         g_hand_w > 0 ? g_hand_w : g_scene_px.w, eye_w, eye_h, glx::game_width(), glx::game_height(),
+         g_crop_sized ? "EACH EYE ITS OWN FRUSTUM: only the columns it is handed are drawn (option eye_frustum)"
+                      : "one frustum for both eyes, 0.6.8's way");
+    log_picture_way("as the game starts");
+    log_picture_now("as the game starts");  // 0.6.8 (perf44)
+    log_multiview_now("as the game starts");  // 0.6.9 (multiview R2)
     return true;
+}
+
+// 0.6.7 (the owner's 0.6.6 test: "I switched it to 150%. I didn't really see any noticeable difference"): the Resolution
+// chosen in the headset's VR menu, made real between two frames once it has stood still for a moment (j_step, before the
+// next frame begins): the eyes' pictures made again at the new size and the scene's with them. Refused (the headset's
+// no, the GL layer's): kept as it was, and it counts from the next start (the file has it).
+// res42: the GL layer makes the eyes' targets again at once holding their last pictures (gl_layer.cpp
+// remake_targets_keeping), and the columns each eye is handed of them (g_drawn_dots) are scaled with them: a frame that
+// shows the last pictures again before the game draws new ones (the Quest menu up: hold_frame; a frame the game drew
+// nothing in) shows them whole, never a black or half-made eye. Not while the phone's selfie lens has the next frame
+// (selfie_frame_end puts the left eye's kept picture back at its size): the frame after it.
+void apply_resolution(double now) {
+    if (g_res_want <= 0 || now < g_res_due) return;
+    if (g_selfie_next) return;  // (res42: after the selfie lens's frame)
+    const int want = g_res_want, was = g_settings.resolution;
+    g_res_want = 0;
+    if (want == was || g_headset == nullptr) return;
+    static const bool s_blocked = crash::last_crash_in(crash::kPhaseResolution);
+    if (s_blocked) {
+        LOGW("vr: the Resolution %d%% counts from the next start (the last run crashed making the pictures again)", want);
+        return;
+    }
+    // (the review's P3: the one in force kept first; a crash in the change makes the next start use it, start_resolution)
+    resolution_note_write(resolution_note_path(g_settings.data_folder), resolution_note_text(TASM2VR_VERSION, false, was, want));
+    crash::Phase phase(crash::kPhaseResolution);
+    const double t0 = now_seconds();
+    int eye_was[2] = {0, 0};
+    g_headset->target_size(quest::kTargetLeftEye, eye_was[0], eye_was[1]);
+    const glx::SceneSize scene_was = g_scene_px;
+    const int real_was = scene_real_w();  // 0.6.9 (R3: the scene's own width, the handed columns' with each eye's frustum)
+    std::string why;
+    if (!g_headset->resize_eyes(want, why)) {
+        LOGW("vr: the Resolution %d%% could not be made now (%s): it counts from the next start", want, why.c_str());
+        return;
+    }
+    g_settings.resolution = want;
+    if (!size_scene()) {  // (the layer refused: the eyes back to the size the scene still has)
+        g_settings.resolution = was;
+        g_headset->resize_eyes(was, why);
+        LOGW("vr: the Resolution %d%% could not be made now (the GL layer: no memory for it, or in a frame): it counts from "
+             "the next start", want);
+        return;
+    }
+    // the columns each eye is handed of the targets, as the targets' last pictures were scaled (the next frame the game
+    // draws sets them anew)
+    if (scene_was.w > 0 && g_scene_px.w > 0 && real_was > 0) {
+        const int real_now = scene_real_w();
+        for (int e = 0; e < 2; e++) {
+            for (int k = 0; k < 2; k++) {
+                const long x = std::lround(static_cast<double>(g_drawn_dots[e][k]) * real_now / real_was);
+                g_drawn_dots[e][k] = static_cast<int>(std::clamp(x, 0L, static_cast<long>(real_now)));
+            }
+        }
+    }
+    g_warp.none();  // (the motion from the last frame's pictures says nothing about these: a cut)
+    int eye_now[2] = {0, 0};
+    g_headset->target_size(quest::kTargetLeftEye, eye_now[0], eye_now[1]);
+    g_res_changed_frame = g_frames;
+    g_res_changed[0][0] = was, g_res_changed[0][1] = eye_was[0], g_res_changed[0][2] = eye_was[1];
+    g_res_changed[1][0] = want, g_res_changed[1][1] = eye_now[0], g_res_changed[1][2] = eye_now[1];
+    g_dots_next = 0;  // (the eyes' drawn dots counted at the next frame the game draws: eyes_dots tells it)
+    LOGI("vr: the Resolution %d%% -> %d%% at once, between two frames (%.1f ms): each eye's picture %dx%d -> %dx%d, the scene's "
+         "%dx%d -> %dx%d, the eyes' targets made again holding their last pictures; the eyes' drawn dots are counted at the "
+         "next frame the game draws", was, want, (now_seconds() - t0) * 1000.0, eye_was[0], eye_was[1], eye_now[0], eye_now[1],
+         scene_was.w, scene_was.h, g_scene_px.w, g_scene_px.h);
+    log_picture_way(want > was ? "the Resolution raised in the headset, at once" : "the Resolution lowered in the headset, at once");
 }
 
 void leave(JNIEnv* env) {
@@ -2905,6 +5170,7 @@ void leave(JNIEnv* env) {
 
 void j_init(JNIEnv* env, jclass cls) {
     glx::enter_gl_thread();
+    EngineGuard lock;  // (core/host.h)
     if (g_nat.init != nullptr) g_nat.init(env, cls);
 }
 
@@ -2913,6 +5179,8 @@ void j_init_gl(JNIEnv* env, jclass cls) {
     // a new GL context: the port's own GL objects of the old one are gone with it
     g_overlay.reset();
     g_phone_gl.reset();
+    g_back_k_ok = g_back_fresh = g_seed_k_new_ok = false;  // 0.6.9 (selfie_live: the backdrop went with the context)
+    g_selfie_misses = 0;
     g_phone_redraw = true;
     g_phone_drawn_at = -10;
     g_warp.reset();
@@ -2921,15 +5189,25 @@ void j_init_gl(JNIEnv* env, jclass cls) {
     g_snap_w = g_snap_h = 0;
     g_snap_valid = false;
     g_blit_fbo = 0;
+    glx::dots_reset();  // 0.6.6 (the eyes' drawn dots' grid)
+    // 0.6.10 (rev67b): the calm place's pass (vr/dark_cover_gl.h) and the pause snapshot's fading edges (0.6.9): their
+    // framebuffer, program and vertex array were the old context's (in this one those names may be the game's own)
+    g_dark_gl = DarkCoverGl{};
+    g_snapfade_prog = g_snapfade_vao = 0;
+    g_snapfade_failed = false;
+    EngineGuard lock;
     if (g_nat.init_gl != nullptr) g_nat.init_gl(env, cls);
 }
 
 void j_resize(JNIEnv* env, jclass cls, jint width, jint height) {
     glx::enter_gl_thread();
-    const int h = (g_settings.render_height / 2) * 2;
+    // the screen the game believes in: its menus and HUD (0.6.5: always 1440 rows, what they are sharp at; the world's own
+    // size is the Resolution option's, gl/scene_size.h)
+    const int h = 1440;
     const int w = ((h * 16 / 9) / 2) * 2;
     glx::set_game_size(w, h);
     LOGI("vr: the window is %dx%d; the game draws at %dx%d", width, height, w, h);
+    EngineGuard lock;
     if (g_nat.resize != nullptr) g_nat.resize(env, cls, w, h);
 }
 
@@ -2947,8 +5225,23 @@ struct HandPose {
     double since = -10, shot_until = -10;
     float curl[5] = {0.1f, 0.05f, 0.05f, 0.05f, 0.05f};
     bool made = false;
+    // 0.6.5 the thwip shown over whatever else the hand does (step_hand_poses): until when, and how much of it now (0..1)
+    double thwip_until = -10;
+    float thwip = 0;
+    bool line_flying = false;  // the game's web line of this hand was flying out last frame
 };
 HandPose g_hand_pose[2];
+OpenHand g_open_hand[2];      // 1.0.0: an open hand at rest, or held out flat (touch_ease.h)
+OwnFingers g_own_fingers[2];  // 0.6.5: from the wall's fingers to the hand's own and back, eased (touch_ease.h)
+
+// 0.6.5 (the owner: "the web finger gesture (thwip) on the hands for a fight's rapid web shots, web balls, any web
+// shooting"): a web left this hand (the game's own shot or web ball, a swing's web, the port's shot): the thwip on it for
+// about 0.3 s, eased in over 50 ms and out over 120 ms, over the fist too, but never over the grip alone (the grip alone
+// is always a fist), the hand holding the phone, or a hand closed round its web.
+constexpr double kThwipHold = 0.30;
+void thwip_shown(int h, double now) {
+    if (h >= 0 && h < 2) g_hand_pose[h].thwip_until = std::max(g_hand_pose[h].thwip_until, now + kThwipHold);
+}
 
 // The fingers the hand is to have now (thumb, first, middle, ring, little; 0 open, 1 a fist).
 void wanted_curls(const quest::FrameInfo& fi, int h, float curl[5]) {
@@ -2959,11 +5252,16 @@ void wanted_curls(const quest::FrameInfo& fi, int h, float curl[5]) {
     const bool thumb = h == 0 ? c.left_thumb_touch : c.right_thumb_touch;
     const bool pressed = h == 0 ? (c.x || c.y || c.left_click) : (c.a || c.b || c.right_click);
     if (g_phone_held && h == g_phone_hand) {  // 0.6.2: the hand that holds the phone, round it
-        curl[0] = 0.45f, curl[1] = 0.55f;
-        curl[2] = curl[3] = curl[4] = 0.62f;
+        phone_hold_curls(phone_spec_now(), curl);  // (0.6.5: his fingers closed on this phone till they rest on it)
         return;
     }
+    if (climb_held(h)) {  // 0.6.5: a hand on a hold: its fingers on the surface, or curled over the edge it holds
+        std::copy(g_climb[h].curl, g_climb[h].curl + 5, curl);
+        return;
+    }
+    // (0.6.5: not a hand that holds a web: it keeps its web pose, the swing goes on)
     if (g_phone_held && fi.hand_valid[h] && fi.hand_valid[g_phone_hand] && !g_motion.fist(h) &&
+        g_hand_pose[h].web == WebHand::kNone && !g_phys[h].rope.live() &&
         quest::length(fi.hand_grip[h].position - fi.hand_grip[g_phone_hand].position) < 0.45f) {
         // 0.6.4: the other hand near the phone: its first finger out to tap it, the rest folded
         curl[0] = 0.50f, curl[1] = std::clamp(trig, 0.0f, 1.0f) * 0.5f;
@@ -2981,9 +5279,8 @@ void wanted_curls(const quest::FrameInfo& fi, int h, float curl[5]) {
         return;
     }
     const float closed = std::clamp(grip / 0.5f, 0.0f, 1.0f);  // on the way to the fist, all the fingers together
-    curl[0] = std::max(pressed ? 0.85f : thumb ? 0.55f : 0.12f, 0.85f * closed);
-    curl[1] = std::max({closed, trig * 0.9f, finger ? 0.25f : 0.0f});
-    curl[2] = curl[3] = curl[4] = 0.05f + 0.95f * closed;
+    // 1.0.0: an open hand at rest has its fingers a little bent, flat as it pushes its palm out or reaches (touch_ease.h)
+    open_curls(closed, trig, finger, thumb, pressed, g_open_hand[h].flat, curl);
 }
 
 // Each frame, after the controllers went to the game: what each hand does with its web, and its fingers eased there.
@@ -2993,7 +5290,7 @@ void step_hand_poses(const quest::FrameInfo& fi, const MotionEvents& mev, bool p
         const float trig = h == 0 ? fi.controls.left_trigger : fi.controls.right_trigger;
         if (mev.thwipped[h]) p.shot_until = now + 0.30;
         WebHand want = WebHand::kNone;
-        if (play && !(g_phone_held && h == g_phone_hand)) {
+        if (play && !(g_phone_held && h == g_phone_hand) && !climb_held(h)) {  // (0.6.5: nor a hand on a hold)
             WebLine line;
             const bool seen = engine_camera_web_line(h, line);
             if (g_phys[h].rope.live()) {  // 0.6.4: his own web: the web pose as it flies, then the hand closes on it
@@ -3016,8 +5313,36 @@ void step_hand_poses(const quest::FrameInfo& fi, const MotionEvents& mev, bool p
             p.web = want;
             p.since = now;
         }
+        {  // 1.0.0 an open hand: at rest, or its palm pushed out, or reaching (the player's reach as the IK has it)
+            Vec3 wrist, fingers, back;
+            glove_frame(fi.hand_grip[h], h == 0, wrist, fingers, back);
+            const Vec3 neck = quest::neck_of(fi.head);
+            const Vec3 shoulder = quest::rotate(quest::yaw_quat(quest::tracking_yaw(fi.head.orientation)),
+                                                Vec3{h == 0 ? -0.18f : 0.18f, -0.11f, -0.06f});
+            const float arm = glx::skin::status().reach / std::max(1e-3f, g_settings.world_scale);
+            g_open_hand[h].step(fi.hand_valid[h], wrist - neck, shoulder, back * -1.0f,
+                                std::isfinite(arm) && arm > 0.4f ? std::min(arm, 0.75f) : 0.56f, mev.countered[h], dt);
+        }
         float to[5];
         wanted_curls(fi, h, to);
+        // 0.6.5 the thwip (thwip_shown): a shot of the port's, a web line of the game's flying out of this hand
+        {
+            WebLine line;
+            const bool flying = play && engine_camera_web_line(h, line) && line.state == 1;
+            if (mev.thwipped[h] || mev.web_shot[h] || (flying && !p.line_flying)) thwip_shown(h, now);
+            p.line_flying = flying;
+            const bool face = h == 0 ? (fi.controls.x || fi.controls.y) : (fi.controls.a || fi.controls.b);
+            const bool grip_alone = g_motion.fist(h) && trig <= 0.15f && !face;
+            const bool show = play && now < p.thwip_until && !grip_alone && !(g_phone_held && h == g_phone_hand) &&
+                              p.web != WebHand::kHold && !climb_held(h);
+            p.thwip = std::clamp(p.thwip + (show ? dt / 0.05f : -dt / 0.12f), 0.0f, 1.0f);
+            if (p.thwip > 0.0f) {
+                float shoot[5];
+                web_hand_curls(WebHand::kShoot, shoot);
+                const float w = p.thwip * p.thwip * (3.0f - 2.0f * p.thwip);
+                for (int i = 0; i < 5; i++) to[i] += (shoot[i] - to[i]) * w;
+            }
+        }
         const float k = p.made ? std::min(1.0f, dt / 0.045f) : 1.0f;
         for (int i = 0; i < 5; i++) p.curl[i] += (to[i] - p.curl[i]) * k;
         p.made = true;
@@ -3165,7 +5490,14 @@ void web_haptics(const quest::FrameInfo& fi, const MotionEvents& mev, bool play,
     for (int h = 0; h < 2; h++) {
         WebLine line;
         const WebRope& rope = g_phys[h].rope;  // (0.6.4 Physics: the port's own web before the game's line)
-        const int state = !play ? 0 : rope.holding() ? 2 : rope.live() ? 1 : engine_camera_web_line(h, line) ? line.state : 0;
+        // (0.6.5 review: in Physics his webs are the port's alone. Up to 0.6.4 a web let go fell back to the game's own
+        // line's state: its late twirl, still in state 1 then 2 after the port's web had held and gone, gave a second
+        // "leaves the wrist" and "catches" after the let-go)
+        const int state = !play                 ? 0
+                          : rope.holding()      ? 2
+                          : rope.live()         ? 1
+                          : g_physics_on        ? 0
+                          : engine_camera_web_line(h, line) ? line.state : 0;
         if (state == 1 && s_state[h] != 1) {  // the line leaves the wrist
             clip(h, now, 0.60f, 0.02f, 0.05f, kFeelSwing);
             g_web_shot_n[h]++;
@@ -3220,6 +5552,14 @@ void web_haptics(const quest::FrameInfo& fi, const MotionEvents& mev, bool play,
             const float left = static_cast<float>((g_web_pull_until - now) / 0.8);
             f.amp = std::max(f.amp, (0.35f + 0.55f * left) * web_grain(now));
         }
+        // 0.6.8 a web zip in the air (swing_physics.h zip_feel): the line snaps taut, the speed rushes on, then it is the
+        // swing's own pull again; the other hand a lighter echo
+        if (play) {
+            const float mine = zip_feel(static_cast<float>(now - g_zip_felt_at[h]), g_zip_felt_k[h]);
+            const float theirs = kZipFeelOther * zip_feel(static_cast<float>(now - g_zip_felt_at[1 - h]), g_zip_felt_k[1 - h]);
+            const float z = std::max(mine, theirs);
+            if (z > 0) f.amp = std::max(f.amp, z * (z >= 1.0f ? 1.0f : web_grain(now)));
+        }
     }
 }
 
@@ -3250,6 +5590,128 @@ void move_haptics(const MotionEvents& mev, bool play, double now) {
     g_wind_frames += wind > 0.02f ? 1 : 0;
 }
 
+// 0.6.6 what the game waits for from its pad in play (pad_asks.h), as it comes up and as it is answered: felt, how the first
+// time, and a line in the log for each change (the whole game is proven from its code; these lines show it on the headset).
+void pad_asks_told(const MotionInput& in, const MotionEvents& mev, double now) {
+    static PadAsks s_was;
+    static std::uint32_t s_buttons = 0;
+    static int s_lines = 0;
+    static bool s_falling = false;
+    const PadAsks& a = in.asks;
+    for (int h = 0; h < 2; h++) {
+        if (mev.point_taken[h] || mev.shutter[h]) clip(h, now, 0.60f, 0.03f, 0.06f, kFeelSwing);
+        if (mev.point_taken[h]) thwip_shown(h, now);
+        if (mev.skill_pressed) clip(h, now, 0.35f, 0.02f, 0.03f, kFeelSwing);
+        if (a.point == kPointCar && s_was.point != kPointCar) clip(h, now, 0.20f, 0.02f, 0.03f, kFeelSwing);
+    }
+    if ((a.chase && !s_was.chase) || (a.point == kPointCar && s_was.point != kPointCar)) {
+        g_menu.hint("hint_chase_066", "A car to ride: look at it, point an open hand at it and pull that trigger, your web takes "
+                    "you there. Your hands tick when one is in reach. In a chase from car to car A does it too: stay off the street. "
+                    "In third person: click the right stick.", now);
+    }
+    if (a.falling && in.a_prompt && !s_falling) {
+        g_menu.hint("hint_fall_066", "Falling! Look at them and pull a trigger with that hand open: your web takes you there in "
+                    "time. A does the same.", now);
+    }
+    s_falling = a.falling && in.a_prompt;
+    if (a.dialog && !s_was.dialog) {
+        g_menu.hint("hint_dialog_066", "They go on talking when you press A, or point at the screen and pull the trigger. A tap of "
+                    "Menu skips it all.", now);
+    }
+    static double s_photo_hint = -10;  // (asked again: SideMission086 wants it beside a fight, where no hint shows)
+    if (a.photo_wanted && now - s_photo_hint > 1.0) {
+        s_photo_hint = now;
+        g_menu.hint("hint_photo_066", "A photo: hold the left stick clicked and press Y, look at what belongs in the picture, and "
+                    "pull a trigger. B puts the camera away.", now);
+    }
+    if (a.skill && !s_was.skill) {
+        g_menu.hint("hint_skill_066", "This takes a skill you do not have yet. Press A here to open your skills.", now);
+    }
+    const std::uint32_t buttons = hud_a_buttons();
+    const bool taken = mev.point_taken[0] || mev.point_taken[1];
+    const bool changed = a.card != s_was.card || a.dialog != s_was.dialog || a.photo != s_was.photo || a.photo_wanted != s_was.photo_wanted ||
+                         a.skill != s_was.skill || a.point != s_was.point || a.point_left != s_was.point_left ||
+                         a.chase != s_was.chase || a.boss_target != s_was.boss_target || a.items != s_was.items || a.falling != s_was.falling ||
+                         buttons != s_buttons;
+    if ((changed || taken || mev.shutter[0] || mev.shutter[1] || mev.skill_pressed) && s_lines < 400) {
+        s_lines++;
+        LOGI("vr: the game waits for: buttons of A 0x%05x%s%s%s%s%s%s%s%s%s%s%s", buttons, a.falling ? ", someone falls" : "", a.dialog ? ", the next line (A)" : a.card ? ", a card (A)" : "",
+             a.photo ? ", the photo mode" : "", a.photo_wanted ? ", a photo" : "", a.items ? ", a quick item" : "",
+             a.skill ? ", the quest's skill button" : "", a.chase ? ", the chase from car to car" : "",
+             a.point == kPointCar ? (a.point_left ? ", a car (left, L1)" : ", a car (right, R1)")
+                                  : a.point == kPointStill ? ", a still point (R1)" : "",
+             a.boss_target ? ", a boss's target (R1)" : "",
+             taken ? "; taken" : mev.shutter[0] || mev.shutter[1] ? "; the shutter" : "", mev.skill_pressed ? "; A opens the skills" : "");
+    }
+    // 0.6.7 (tuto41, pad_asks.h TutorialWants): a tutorial step up and what it waits for from the hands; a trigger or A that a
+    // step waiting for the jump took as R2 (a tick in that hand)
+    if (a.tutorial_step != s_was.tutorial_step && s_lines < 400) {
+        s_lines++;
+        if (a.tutorial_step >= 0) {
+            LOGI("vr: the tutorial's step 0x%x is up: it waits for %s%s", a.tutorial_step, tutorial_wants_name(a.tutorial),
+                 a.tutorial != kTutNone ? " (the HUD pointer leaves the triggers to it)" : "");
+        } else {
+            LOGI("vr: the tutorial's step 0x%x is over", s_was.tutorial_step);
+        }
+    }
+    // 0.6.7: taught in play, once each (never in a fight: the menu holds hints then): the tutorial's cards a trigger answers now
+    // (the cards' own texts name the pad's button, which works too)
+    if (a.tutorial != s_was.tutorial) {
+        if (a.tutorial == kTutJump) {
+            g_menu.hint("hint_tut_jump_067", "The tutorial waits for the jump or the swing: pull either trigger, aimed anywhere, "
+                        "or press A.", now);
+        } else if (a.tutorial == kTutCard) {
+            g_menu.hint("hint_tut_card_067", "A tutorial card waits for its button: pull a trigger to answer it, or press A.", now);
+        } else if (a.tutorial == kTutMap) {
+            g_menu.hint("hint_tut_map_067", "The map's card waits: pull a trigger to open the map, or press Menu.", now);
+        }
+    }
+    if (mev.tutorial_r2_by >= 0) {
+        static int s_r2_lines = 0;
+        if (s_r2_lines < 40) {
+            s_r2_lines++;
+            LOGI("vr: the tutorial's step 0x%x took %s as R2 (the jump, the swing)", a.tutorial_step,
+                 mev.tutorial_r2_by == 2 ? "A" : mev.tutorial_r2_by == 0 ? "the left trigger" : "the right trigger");
+        }
+        for (int h = 0; h < 2; h++) {
+            if (mev.tutorial_r2_by == h || mev.tutorial_r2_by == 2) clip(h, now, 0.35f, 0.02f, 0.03f, kFeelSwing);
+        }
+    }
+    if (mev.skill_pressed) g_menu_cause.set("A on the quest's skill button (its skills page)", now);  // 0.6.8 (move46)
+    // 0.6.7 (session 42): a card's tap by a trigger (or Tutorial_4's right stick): A's press or a tap of Menu (a tick)
+    if (mev.tutorial_tap_by >= 0) {
+        if (a.tutorial == kTutMap) g_menu_cause.set("the tutorial's minimap card (a trigger: Menu)", now);  // 0.6.8 (move44)
+        static int s_tap_lines = 0;
+        if (s_tap_lines < 40) {
+            s_tap_lines++;
+            LOGI("vr: the tutorial's step 0x%x took %s as its tap (%s)", a.tutorial_step,
+                 mev.tutorial_tap_by == 2 ? "the right stick" : mev.tutorial_tap_by == 0 ? "the left trigger" : "the right trigger",
+                 a.tutorial == kTutMap ? "Menu: the minimap" : "A");
+        }
+        for (int h = 0; h < 2; h++) {
+            if (mev.tutorial_tap_by == h) clip(h, now, 0.35f, 0.02f, 0.03f, kFeelSwing);
+        }
+    }
+    s_was = a;
+    s_buttons = buttons;
+}
+
+// The game's screen, when it changes (the log): what came up, in play and out of it. Whether it is the mail.
+bool game_screen_told() {
+    static char s_name[48] = {};
+    static int s_lines = 0;
+    static bool s_mail = false;
+    char name[48];
+    if (!game_screen(name) || std::strcmp(name, s_name) == 0) return s_mail;
+    std::memcpy(s_name, name, sizeof s_name);
+    s_mail = std::strstr(name, "SideMissionMail") != nullptr;
+    if (s_lines < 300) {
+        s_lines++;
+        LOGI("vr: the game's screen: %s", name);
+    }
+    return s_mail;
+}
+
 // The room's point of a world one (lin is a turn times the scale: its inverse is its transpose over the scale squared),
 // and the world's of a room one.
 Vec3 room_of(const WorldFromRoom& w, const float p[3]) {
@@ -3269,9 +5731,71 @@ void phys_web_drop(PhysWeb& p) {
     p.ask = 0;
 }
 
+// 0.6.8 a shot's own look (web_strand.h web_look): shot number `shot` of hand `h` along `dir` (the room, unit), `last`
+// the set that hand shot last; by his speed through the world (on a web or flying off one; else none) and how the shot
+// lies to where he goes and how steeply up it goes
+WebLook shot_look(int shot, int h, const Vec3& dir, int last, const WorldFromRoom& w) {
+    const DriveState ds = swing_drive_state();
+    float speed = 0, along = 0;
+    if ((ds.riding || ds.flying) && w.valid && w.scale > 1e-3f) {
+        // (his speed in the room's axes: lin is a turn times the scale, the speed in metres a second along the world's)
+        const Vec3 v{(w.lin[0] * ds.v[0] + w.lin[3] * ds.v[1] + w.lin[6] * ds.v[2]) / w.scale,
+                     (w.lin[1] * ds.v[0] + w.lin[4] * ds.v[1] + w.lin[7] * ds.v[2]) / w.scale,
+                     (w.lin[2] * ds.v[0] + w.lin[5] * ds.v[1] + w.lin[8] * ds.v[2]) / w.scale};
+        speed = quest::length(v);
+        if (std::isfinite(speed) && speed > 0.5f) along = (v.x * dir.x + v.y * dir.y + v.z * dir.z) / speed;
+    }
+    const WebLook look = web_look(static_cast<std::uint32_t>(shot) * 2u + static_cast<std::uint32_t>(h & 1), speed, along,
+                                  dir.y, last);
+    g_ps.looks[look.set]++;
+    return look;
+}
+
 // 0.6.4 Physics swinging, before the game's step (after the controllers): the webs that bear him from now on and the ones
 // let go, and what his swing hangs from: swing_drive.h moves him on every web a hand holds, and the game's own swing (his
 // animation, the turn of his body) has the end of one of them as its pivot (game_events.h set_swing_anchor).
+// 0.6.5 a launch off hand `h`'s web stuck at `end_w` (world, game units; swing_physics.h launch_throw): `z` his speed (world
+// axes, m/s). From the hand (from his middle if the drive has no hand for it). False: no launch (not far enough, unknown).
+bool launch_from(int h, const float end_w[3], float pull, float z[3], float& speed) {
+    const float sc = std::max(1.0f, g_settings.world_scale);
+    float at[3];
+    if (!g_up_known || !player_position(at)) return false;
+    Vec3 hand_m{at[0], at[1], at[2]};
+    if (g_drive.hold[h].on) hand_m = hand_m + Vec3{g_drive.hold[h].hand[0], g_drive.hold[h].hand[1], g_drive.hold[h].hand[2]};
+    hand_m = hand_m * (1.0f / sc);
+    const Vec3 anchor_m = Vec3{end_w[0], end_w[1], end_w[2]} * (1.0f / sc);
+    if (!(quest::length(anchor_m - hand_m) > 5.0f)) return false;  // (nearer: a zip, a swing)
+    Vec3 up{0, 0, 0};
+    (g_up_axis == 0 ? up.x : g_up_axis == 1 ? up.y : up.z) = g_up_sign;
+    const LaunchThrow t = launch_throw(hand_m, anchor_m, up, pull, g_settings.zip_strength, g_settings.swing_weight);
+    if (!(t.speed > 0) || !std::isfinite(t.speed)) return false;
+    z[0] = t.way.x * t.speed, z[1] = t.way.y * t.speed, z[2] = t.way.z * t.speed;
+    speed = t.speed;
+    return true;
+}
+
+// 0.6.8 the web zip in the air (swing_physics.h zip_boost): `z` the speed it adds (world axes, m/s), `size` long, along his
+// swing round hand `h`'s web stuck at `end_w` (world, game units); `v` his speed (world, m/s: the drive's), `ahead` the way
+// the head looks (the room's). False: not known.
+bool zip_along(int h, const float end_w[3], const Vec3& ahead, const Vec3& v, const WorldFromRoom& w, float size, float z[3]) {
+    const float sc = std::max(1.0f, g_settings.world_scale);
+    float at[3];
+    if (!g_up_known || !w.valid || !player_position(at)) return false;
+    const Vec3 hand_m = Vec3{at[0] + g_drive.hold[h].hand[0], at[1] + g_drive.hold[h].hand[1], at[2] + g_drive.hold[h].hand[2]} *
+                        (1.0f / sc);
+    const Vec3 anchor_m = Vec3{end_w[0], end_w[1], end_w[2]} * (1.0f / sc);
+    Vec3 up{0, 0, 0};
+    (g_up_axis == 0 ? up.x : g_up_axis == 1 ? up.y : up.z) = g_up_sign;
+    const float k = 1.0f / std::max(1e-3f, w.scale);
+    const Vec3 look{(w.lin[0] * ahead.x + w.lin[1] * ahead.y + w.lin[2] * ahead.z) * k,
+                    (w.lin[3] * ahead.x + w.lin[4] * ahead.y + w.lin[5] * ahead.z) * k,
+                    (w.lin[6] * ahead.x + w.lin[7] * ahead.y + w.lin[8] * ahead.z) * k};
+    const Vec3 b = zip_boost(v, hand_m, anchor_m, up, look, size);
+    if (!(quest::length(b) > 0.1f) || !std::isfinite(b.x + b.y + b.z)) return false;
+    z[0] = b.x, z[1] = b.y, z[2] = b.z;
+    return true;
+}
+
 void phys_webs_pulled(const MotionEvents& mev, bool play, double now) {
     const float sc = std::max(1.0f, g_settings.world_scale);
     const bool quiet = !g_physics_on || !play || player_fighting();  // no webs in the game's fights, as the motion has it
@@ -3290,7 +5814,9 @@ void phys_webs_pulled(const MotionEvents& mev, bool play, double now) {
                 p = PhysWeb{};
                 g_ps.handed++;
             } else {
-                p.rope.let_go(now);
+                const bool known = g_frame_hands_valid && g_frame_hand[h].valid;
+                p.rope.let_go(now, known ? &g_frame_hand[h].grip.position : nullptr);  // (that end falls from his hand)
+                p.launch.on = false;
                 g_ps.let_go[h]++;
             }
         }
@@ -3309,16 +5835,31 @@ void phys_webs_pulled(const MotionEvents& mev, bool play, double now) {
                 float z[3], l = 0;
                 for (int i = 0; i < 3; i++) z[i] = p.end_w[i] - at[i] - g_drive.hold[h].hand[i], l += z[i] * z[i];
                 l = std::sqrt(l);
-                const float speed = std::clamp(5.0f + 3.0f * mev.pull_speed[h], 8.0f, kZipMost);
-                for (float& v : z) v *= speed / std::max(l, 1.0f);
-                if (l > sc) swing_drive_zip(z);
+                // 0.6.5 (the owner: "a web stuck to a wall + a pull launches him good and far"): a strong pull on a web
+                // that sticks to something throws him at it hard, aimed over it, and lets go as he passes it (Launch)
+                float speed = std::min(std::clamp(5.0f + 3.0f * mev.pull_speed[h], 8.0f, kZipMost) *
+                                           std::clamp(g_settings.zip_strength, 0.5f, 2.0f), kLaunchCap);
+                float throw_v[3];
+                const bool launch = p.rope.surface && mev.pull_speed[h] >= kLaunchPull &&
+                                    launch_from(h, p.end_w, mev.pull_speed[h], throw_v, speed);
+                if (launch) {
+                    swing_drive_launch(throw_v);
+                    p.launch.begin(now);
+                    g_ps.launches++;
+                    g_ps.launch_most = std::max(g_ps.launch_most, speed);
+                } else {
+                    for (float& v : z) v *= speed / std::max(l, 1.0f);
+                    if (l > sc) swing_drive_zip(z);
+                }
                 g_yank[h].clear();
                 g_yank[h].last = now;  // (this pull is spent)
-                clip(h, now, 1.00f, 0.07f, 0.12f, kFeelSwing);
+                g_look_from = now + kYankWithin + kYankBrace;  // 0.6.11 (nor is it the zip where he looks, once he is up)
+                clip(h, now, 1.00f, launch ? 0.10f : 0.07f, launch ? 0.22f : 0.12f, kFeelSwing);
+                if (launch) clip(1 - h, now, 0.45f, 0.04f, 0.10f, kFeelSwing);
             }
         }
         if (p.by_grip && p.rope.live() && (quiet || g_grip_now[h] < 0.35f)) {
-            p.rope.let_go(now);
+            p.rope.let_go(now, g_frame_hands_valid && g_frame_hand[h].valid ? &g_frame_hand[h].grip.position : nullptr);
             p.by_grip = false;
             g_ps.let_go[h]++;
             clip(h, now, 0.40f, 0.02f, 0.03f, kFeelSwing);
@@ -3342,6 +5883,8 @@ void phys_webs_pulled(const MotionEvents& mev, bool play, double now) {
     }
     g_drive.physics = g_physics_on;
     g_drive.boosted = g_settings.swing_boost;
+    g_drive.weight = g_settings.swing_weight;  // 0.6.5
+    g_drive.speed = g_settings.swing_speed;
     g_drive.per_metre = sc;
     g_drive.up_axis = g_up_axis;
     g_drive.up_sign = g_up_sign;
@@ -3426,9 +5969,14 @@ void phys_webs_frame(const quest::FrameInfo& fi, const MotionEvents& mev, bool s
             p.shot_until = -1;
             const Vec3 dir = mev.web_shot[h] ? mev.shot_line[h].dir
                                              : normalize(quest::rotate(fi.hand_aim[h].orientation, Vec3{0, 0, -1}));
-            p.rope.shoot(shooter, dir, g_settings.web_attach, now);
+            const int set_was = p.rope.look.set;  // 0.6.8
+            p.rope.shoot(shooter, dir, g_settings.web_attach, now, h == 0 ? -1.0f : 1.0f);  // (h 0: his left)
+            p.heard = ShotHeard{};
+            p.ray_id = 0;
+            p.launch = Launch{};
             p.placed = false;
             p.ask = ++g_phys_shots;
+            p.rope.look = shot_look(p.ask, h, p.rope.dir, set_was, w);  // 0.6.8 this shot's own look
             p.fine = false;
             p.swung = p.anchor_ok = p.by_grip = p.stood = false;
             p.hold_id = 0;
@@ -3437,7 +5985,10 @@ void phys_webs_frame(const quest::FrameInfo& fi, const MotionEvents& mev, bool s
             g_take[h] = WebTake{};  // (that hand has its own web now)
             g_yank[h].clear();
             g_ps.shots[h]++;
-            game_sound("ev_mc_web_shot");
+            // 0.6.10 (web_sound.h, the owner's point 6): the swing's own web sound as it leaves the hand (a miss too); the
+            // game's copy as its swing starts on it is left out while it is out (if it could play: else the game's stays)
+            p.sounded = game_sounds_work() && game_sound(web_sound::kShot);
+            g_ps.sounded += p.sounded ? 1 : 0;
         }
         if (p.rope.state == RopeState::kNone) {
             p.haul = 0;
@@ -3455,18 +6006,69 @@ void phys_webs_frame(const quest::FrameInfo& fi, const MotionEvents& mev, bool s
         if (g_overlay.web_answer(h, id, a) && id == p.ask && p.ask != 0) {
             g_ps.answers++;
             if (p.fine) {
-                p.rope.answer(a.hit ? a : p.coarse);
+                p.heard.depth = Heard::kHit;
+                p.heard.d = a.hit ? a : p.coarse;
                 p.ask = 0;
             } else if (a.hit) {
                 p.fine = true;
                 p.coarse = a;
                 p.ask = ++g_phys_shots;
                 g_ps.fine++;
-            } else if (a.seen >= 4) {
-                p.rope.answer(a);
+            } else if (depth_heard(a) == Heard::kNothing) {  // (0.6.5: most of its reach seen free, web_swing.h)
+                p.heard.depth = Heard::kNothing;
+                p.heard.d = a;
                 p.ask = 0;
             } else {
                 g_ps.unseen++;  // hardly any of it in the picture: asked on, till it has flown its reach
+            }
+        }
+        // 0.6.5 the world's own rays along it (asked below the frame it was shot): the buildings as the game has them
+        WebRayHeard wr;
+        if (p.ray_id > 0 && p.placed && swing_drive_web_heard(h, wr) && wr.id == p.ray_id) {
+            if (wr.state == 1) {
+                RayAnswer got;
+                got.hit = true;
+                got.way = room_of(w, wr.at) - room_of(w, p.from_w);
+                got.dist = quest::length(got.way);
+                got.seen = wr.rays;
+                got.ring = wr.ring;  // 0.6.9: -1 the shot's own line (web_swing.h shot_decided)
+                p.heard.world = Heard::kHit;
+                p.heard.w = got;
+            } else {
+                p.heard.world = wr.state == 2 ? Heard::kNothing : Heard::kCannot;
+                g_ps.world_cannot += wr.state == 3 ? 1 : 0;
+            }
+            p.heard.w.seen = wr.rays;
+            p.ray_id = -wr.ring - 2;  // (answered: -1 its own line, -2.. a ring; never asked again for this shot)
+        }
+        RayAnswer decided;
+        // 0.6.9 (inputs N, web_swing.h shot_decided): the attach follows the drawn web: a surface on its own line holds it
+        // where the tip meets it (the game's collision or the picture, the nearer); nothing only once neither can show one
+        const float nothing_by = p.rope.attach == 1 ? kWebReach : kAirReach - 0.5f;
+        if (p.rope.state == RopeState::kFlying && !p.rope.decided &&
+            shot_decided(p.heard, decided, p.rope.flown(now), nothing_by)) {
+            p.rope.answer(decided);
+            if (decided.hit) {
+                const bool by_world = p.heard.world == Heard::kHit && decided.ring == p.heard.w.ring &&
+                                      decided.dist == p.heard.w.dist;
+                (by_world ? (decided.ring < 0 ? g_ps.by_world : g_ps.by_help) : g_ps.by_depth)++;
+                if (!by_world && p.heard.world != Heard::kCannot) {
+                    // the picture's wall where the game's collision had none (or had it farther): held on what is seen
+                    TVR_LOG_LIMITED(100, kInfo, "vr: a web held on the wall in the picture at %.0f m (the %s hand): the game's "
+                                    "collision %s", decided.dist, h == 0 ? "left" : "right",
+                                    p.heard.world == Heard::kHit ? "had one farther or off its line" : "had none on its line");
+                }
+            } else {
+                g_ps.by_nothing++;
+                // why a web met nothing (0.6.9: each one, its reason): where he aimed it, what the world's rays and the picture said
+                TVR_LOG_LIMITED(300, kInfo, "vr: a web met nothing within %.0f m (the %s hand): %s; aimed %.0f deg up, the "
+                                "world %s (%d rays), the picture %s (clear to %.0f m, %d points), the tip out %.0f m", kWebReach,
+                                h == 0 ? "left" : "right", shot_nothing_why(p.heard),
+                                std::asin(std::clamp(p.rope.dir.y, -1.0f, 1.0f)) * 57.29578f,
+                                p.heard.world == Heard::kNothing ? "met nothing" : p.heard.world == Heard::kCannot ? "unable" : "not yet",
+                                p.heard.w.seen,
+                                p.heard.depth == Heard::kNothing ? "saw nothing" : p.heard.depth == Heard::kWaiting ? "not yet" : "unable",
+                                p.heard.d.clear_to, p.heard.d.seen, p.rope.flown(now));
             }
         }
         if (p.rope.decided || p.rope.state != RopeState::kFlying) p.ask = 0;
@@ -3476,15 +6078,36 @@ void phys_webs_frame(const quest::FrameInfo& fi, const MotionEvents& mev, bool s
             g_ps.caught[h]++;
             g_ps.surface[h] += p.rope.surface ? 1 : 0;
             g_ps.caught_sum += p.rope.span_at_catch;
+            g_ps.held_far += p.rope.span_at_catch > 50.0f ? 1 : 0;  // 0.6.8
+            g_ps.held_farthest = std::max(g_ps.held_farthest, p.rope.span_at_catch);
+            // 0.6.5 it takes hold: the game's own sound as its line does (its state 2: "ev_mc_web_tension"), and a firmer
+            // thump on a building than in the air
+            game_sound("ev_mc_web_tension");
+            if (p.rope.surface) {
+                clip(h, now, 1.00f, 0.05f, 0.11f, kFeelSwing);
+                // (0.6.8: a yank in the air is the zip along the swing now; the launch is from his feet or a wall)
+                g_menu.hint("hint_web_building_068", "Your web holds on the building. On your feet, pull that hand gently "
+                            "to swing on it, or fast to launch yourself up and over. In the air, just hold on and swing.", now);
+            }
         }
         if (ev.missed) {
             g_ps.missed[h]++;
-            clip(h, now, 0.20f, 0.02f, 0.06f, kFeelSwing);  // it meets nothing and goes slack
-            g_menu.hint("hint_web_missed", "That web met nothing to hold: with Webs attach on Buildings only, it must hit something (VR options, Swinging).", now);
+            clip(h, now, 0.30f, 0.02f, 0.16f, kFeelSwing);  // it meets nothing and goes slack, slipping away
+            // (0.6.8: the reach is 100 m)
+            g_menu.hint("hint_web_missed_068", "That web met nothing to hold: aim at a building within 100 m. Webs attach "
+                        "(VR options, Swinging) on Anywhere holds in the air too.", now);
         }
         world_of(w, p.rope.origin, p.from_w);
         world_of(w, p.rope.end(), p.end_w);
         p.placed = true;
+        // 0.6.5 a web just shot: the world's own rays along it, from the game's next step
+        if (p.ray_id == 0 && p.rope.state == RopeState::kFlying && !p.rope.decided) {
+            float tip[3], way[3];
+            world_of(w, p.rope.origin + p.rope.dir, tip);
+            for (int i = 0; i < 3; i++) way[i] = tip[i] - p.from_w[i];
+            p.ray_id = ++g_phys_shots;
+            swing_drive_web_ray(h, p.ray_id, p.from_w, way, kWebReach);
+        }
         // how fast the hand hauls on it: against the body (the head), back along the web
         if (hand) {
             const Vec3 rel = hi.grip.position - fi.head.position;
@@ -3502,7 +6125,8 @@ void phys_webs_frame(const quest::FrameInfo& fi, const MotionEvents& mev, bool s
             p.haul = 0;
         }
         // a web taken over from the hand that shot it bears him as any other: at once in the air
-        if (p.by_grip && p.rope.state == RopeState::kHeld && !drive.stood && now - p.pulled_at > 0.4 &&
+        // (0.6.5: not while a hand or a wall run has him: the web stood down for it, it bears him once he is off)
+        if (p.by_grip && p.rope.state == RopeState::kHeld && !drive.stood && now - p.pulled_at > 0.4 && !g_climb_has &&
             (g_body_state == kMoveAir || g_body_state == kMoveSwinging)) {
             p.rope.swing();
             p.pulled_at = now;
@@ -3521,9 +6145,25 @@ void phys_webs_frame(const quest::FrameInfo& fi, const MotionEvents& mev, bool s
             p.pulled_at = now;
             g_ps.stood++;
         }
-        if (p.rope.state == RopeState::kHeld && p.rope.length > 65.0f) {  // he left it far behind
-            p.rope.let_go(now);
+        // he left it far behind (0.6.9 fix15, web_swing.h web_left_behind: 0.6.8's 65 m let every web that caught past 65 m
+        // go on the frame it caught)
+        if (p.rope.state == RopeState::kHeld && web_left_behind(p.rope.length, p.rope.span_at_catch)) {
+            p.rope.let_go(now, hand ? &shooter : nullptr);
             p.cut = true;
+            g_ps.left_behind[h]++;
+        }
+        // 0.6.5 a launch off a web that sticks to something lets go as he passes it (swing_physics.h Launch): the speed is
+        // his to fly on
+        if (p.launch.on) {
+            if (!p.rope.holding()) {
+                p.launch.on = false;
+            } else if (p.launch.step(quest::length(p.rope.end() - shooter), now)) {
+                p.rope.let_go(now, hand ? &shooter : nullptr);
+                p.cut = true;
+                g_ps.launch_let_go++;
+                clip(h, now, 0.60f, 0.02f, 0.06f, kFeelSwing);
+                continue;
+            }
         }
         if (p.rope.state != RopeState::kSwinging) continue;
         if (drive.riding) {  // (his swing is over when the player says so)
@@ -3557,31 +6197,197 @@ void phys_webs_frame(const quest::FrameInfo& fi, const MotionEvents& mev, bool s
             }
             const bool thrown = (type == 20 || type == 21) && ahead <= 0;  // (at once: before the game shoots another)
             if (thrown || (now - p.out_since > 0.12 && (feet || ahead <= 0))) {
-                p.rope.let_go(now);
+                p.rope.let_go(now, hand ? &shooter : nullptr);
                 p.cut = true;
                 (feet ? g_ps.cut_land : g_ps.cut_out)++;
             }
-        } else if (!p.swung && feet && now - p.pulled_at > 2.0) {  // the game gave no swing here
-            p.rope.let_go(now);
+        } else if (!p.swung && feet && now - p.pulled_at > 2.0 && !p.launch.on) {  // the game gave no swing here
+            p.rope.let_go(now, hand ? &shooter : nullptr);
             p.cut = true;
             g_ps.cut_land++;
         }
     }
 }
 
+// 0.6.6 the game's Web Lift level as it stands (web_lift.h; read on the game's thread, as the frame is), for a yank in the
+// air: 0 with no skill, or where it cannot be read
+int web_lift_now() {
+    const WebLiftRead r = web_lift_read([](std::uint32_t a) { return guest::read_u32(a); }, kGameLoadBias);
+    if (!r.read) g_ps.lift_unread++;
+    g_ps.lift_level = r.level;
+    return r.level;
+}
+
+// 0.6.11 the zip where he looks (swing_physics.h look_throw): why a yank with trigger and grip was none
+enum LookNo : int { kLookNoAir = 0, kLookNoHold = 1, kLookNoWall = 2, kLookNoWorld = 3 };
+
+// ... given: `y` the yank's peak. Thrown the way the head looks, every web let go (R2 up; their triggers spent until they are
+// pulled anew: MotionInput.web_cut), two lines shot ahead from his wrists, felt in both hands. False: none (the yank is what
+// it is without the grip), the reason counted.
+bool look_zip(const quest::FrameInfo& fi, const WorldFromRoom& w, float y, double now) {
+    if (now - g_look_refused_at < kYankWithin) return false;  // (the same yank, refused a moment ago)
+    g_ps.look_asked++;
+    const DriveState drv = swing_drive_state();
+    int no = -1;
+    if (g_climb_has) no = kLookNoHold;
+    else if (!(g_body_state == kMoveAir || g_body_state == kMoveSwinging) || drv.stood ||
+             (std::isfinite(drv.height) && drv.height < 0.3f)) no = kLookNoAir;
+    else if (!w.valid || !g_up_known) no = kLookNoWorld;
+    const Vec3 ahead = normalize(quest::rotate(fi.head.orientation, Vec3{0, 0, -1}));
+    const Vec3 v{drv.v[0], drv.v[1], drv.v[2]};
+    const float k = 1.0f / std::max(1e-3f, w.scale);
+    const Vec3 look{(w.lin[0] * ahead.x + w.lin[1] * ahead.y + w.lin[2] * ahead.z) * k,
+                    (w.lin[3] * ahead.x + w.lin[4] * ahead.y + w.lin[5] * ahead.z) * k,
+                    (w.lin[6] * ahead.x + w.lin[7] * ahead.y + w.lin[8] * ahead.z) * k};
+    Vec3 to{0, 0, 0};
+    if (no < 0) {
+        Vec3 up{0, 0, 0};
+        (g_up_axis == 0 ? up.x : g_up_axis == 1 ? up.y : up.z) = g_up_sign;
+        to = look_throw(v, look, up, y, g_settings.zip_strength,
+                        swing_tuning(g_settings.swing_boost, g_settings.swing_weight, g_settings.swing_speed).most, drv.height,
+                        drv.wall, Vec3{drv.wall_normal[0], drv.wall_normal[1], drv.wall_normal[2]});
+        if (!(quest::length(to) > 1.0f)) no = kLookNoWall;
+    }
+    if (no >= 0) {
+        g_look_refused_at = now;
+        g_ps.look_no[no]++;
+        return false;
+    }
+    const float speed = quest::length(to);
+    const float z[3] = {to.x, to.y, to.z};
+    swing_drive_look(z);
+    const Vec3 way = to * (1.0f / speed);
+    const Vec3 way_room = normalize(Vec3{w.lin[0] * way.x + w.lin[3] * way.y + w.lin[6] * way.z,
+                                         w.lin[1] * way.x + w.lin[4] * way.y + w.lin[7] * way.z,
+                                         w.lin[2] * way.x + w.lin[5] * way.y + w.lin[8] * way.z});
+    for (int h = 0; h < 2; h++) {
+        PhysWeb& p = g_phys[h];
+        const bool hand = g_frame_hands_valid && g_frame_hand[h].valid;
+        Vec3 wrist, fingers, back, shooter;
+        if (hand) {
+            glove_frame(g_frame_hand[h].grip, h == 0, wrist, fingers, back);
+            shooter = web_shooter(wrist, fingers, back);
+        }
+        const int last_set = p.rope.look.set;
+        if (p.rope.live()) {
+            p.rope.let_go(now, hand ? &shooter : nullptr);
+            p.cut = true;
+            p.by_grip = false;
+            p.launch.on = false;
+        }
+        g_take[h] = WebTake{};
+        g_yank[h].clear();
+        g_zip_grow[h].stop();
+        LookLine& l = g_look_line[h];
+        l.rope = WebRope{};
+        if (hand) {
+            const Vec3 end = fi.head.position + (shooter - fi.head.position) * 0.5f + way_room * kLookLineFar;
+            l.rope.shoot(shooter, end - shooter, 0, now, h == 0 ? -1.0f : 1.0f);
+            l.rope.decided = l.rope.holds = true;  // (it reaches there; nothing of his hangs on it)
+            l.rope.target = quest::length(end - shooter);
+            l.rope.look = shot_look(++g_phys_shots, h, l.rope.dir, last_set, w);
+            world_of(w, shooter, l.from_w);
+            world_of(w, end, l.end_w);
+        }
+        // felt in both hands alike: the lines snap taut, the speed rushes on (zip_feel, web_haptics)
+        g_zip_felt_at[h] = now;
+        g_zip_felt_k[h] = 1;
+        clip(h, now, 1.00f, kZipCrack, 0.05f, kFeelSwing);
+    }
+    g_look_yank.clear();
+    g_look_from = now + kYankBrace;
+    game_sound("ev_mc_web_shot");
+    g_ps.look_given++;
+    g_ps.zips++;
+    g_ps.zip_most = std::max(g_ps.zip_most, speed);
+    g_look_given = LookGiven{true, now, way, quest::length(v), speed,
+                             std::acos(std::clamp(dot(way, normalize(look)), -1.0f, 1.0f)) * 57.29578f};
+    return true;
+}
+
+// ... each frame, before phys_web_hands' own yanks: whether each hand has trigger and then grip on a web of its own (`with`;
+// phys_web_hands asks look_zip for such a hand's yank along its web too, so one yank is never both zips), and the pull in to
+// him. `was`, `at`: each hand from the head and in the room a frame ago.
+void phys_look_zip(const quest::FrameInfo& fi, const WorldFromRoom& w, bool with[2], double now, float dt) {
+    static Vec3 s_was[2], s_at[2];
+    static bool s_known[2] = {false, false};
+    static YankMove s_move[2];
+    const float grip[2] = {fi.controls.left_grip, fi.controls.right_grip};
+    const Vec3 look = normalize(quest::rotate(fi.head.orientation, Vec3{0, 0, -1}));
+    const Vec3 chest = fi.head.position - Vec3{0, 0.35f, 0};
+    const bool shared = g_take[0].on || g_take[1].on;
+    double from[2] = {g_look_from, g_look_from};
+    bool ready = w.valid && g_settings.look_zip;
+    for (int h = 0; h < 2; h++) {
+        const PhysWeb& p = g_phys[h];
+        const bool web = w.valid && p.rope.holding() && p.placed && !p.by_grip;
+        with[h] = g_look_grip[h].step(grip[h], (g_phone_held && h == g_phone_hand) || climb_held(h), web, p.rope.shot_at, now) &&
+                  g_settings.look_zip;
+        const PhysWeb& held = p.rope.holding() ? p : g_phys[1 - h];
+        if (held.rope.holding()) {
+            from[h] = std::max(from[h], yank_from(held.rope.held_at));
+            if (held.launch.on) ready = false;  // (a launch off a building under way)
+        }
+        const bool hand = g_frame_hands_valid && g_frame_hand[h].valid;
+        const Vec3 at = hand ? g_frame_hand[h].grip.position : Vec3{0, 0, 0};
+        const Vec3 rel = at - fi.head.position;
+        if (!hand || !s_known[h] || !(dt > 1e-3f)) {
+            s_move[h] = YankMove{};
+        } else {
+            // back along the web it holds, or in to him against his look: whichever is more
+            const Vec3 moved = rel - s_was[h], mine = at - s_at[h];
+            const Vec3 ways[2] = {look_pull_way(at, chest, look),
+                                  held.rope.holding() && held.placed ? normalize(at - held.rope.end()) : Vec3{0, 0, 0}};
+            const int i = dot(moved, ways[1]) > dot(moved, ways[0]) ? 1 : 0;
+            const float ease = std::min(1.0f, dt / 0.02f);
+            s_move[h].back += (std::clamp(dot(moved, ways[i]) / dt, -10.0f, 10.0f) - s_move[h].back) * ease;
+            s_move[h].whole += (std::min(quest::length(moved) / dt, 12.0f) - s_move[h].whole) * ease;
+            s_move[h].own += (std::clamp(dot(mine, ways[i]) / dt, -10.0f, 10.0f) - s_move[h].own) * ease;
+        }
+        s_was[h] = rel, s_at[h] = at, s_known[h] = hand;
+    }
+    if (!ready || !(with[0] || with[1])) {
+        g_look_yank.clear();
+        with[0] = with[1] = false;
+    } else {
+        const float y = g_look_yank.step(s_move, with, shared, from, now, dt);
+        if (y > 0) look_zip(fi, w, y, now);  // (its webs are let go: no other zip from this yank)
+    }
+    LookGiven& g = g_look_given;
+    if (g.on && now - g.at >= kLookSeen) {
+        g.on = false;
+        const DriveState drv = swing_drive_state();
+        const Vec3 v{drv.v[0], drv.v[1], drv.v[2]};
+        const float s = quest::length(v);
+        const float off = s > 0.5f ? std::acos(std::clamp(dot(v, g.way) / s, -1.0f, 1.0f)) * 57.29578f : 180.0f;
+        g_ps.look_seen++;
+        g_ps.look_before += g.before, g_ps.look_after += s, g_ps.look_off += off;
+        g_ps.look_off_most = std::max(g_ps.look_off_most, off);
+        TVR_LOG_LIMITED(80, kInfo, "vr: 0.6.11 a web zip where he looks: he went %.1f m/s, thrown at %.1f (%.0f deg off his look: the "
+                        "street, a wall); %.2f s on he goes %.1f m/s, %.0f deg off it%s", g.before, g.thrown, g.off_aim, now - g.at, s,
+                        off, drv.riding ? ", on his next web" : drv.flying ? "" : " (not flying: the game has him)");
+    }
+}
+
 // 0.6.4 the hands on the webs, after phys_webs_frame: a free hand's grip closed round the other hand's web takes hold of it;
 // a strong yank back along a web that holds is a web zip: thrown to where it sticks, the stronger the faster.
+// 0.6.8 in the air the zip is a burst of speed along his swing, the web still held (the owner: "This is not a grapple
+// shot"), on a strong deliberate yank only (swing_physics.h Yank); the launch over a building is from his feet or a wall.
 void phys_web_hands(const quest::FrameInfo& fi, bool seen, double now, float dt) {
-    static bool s_closed[2] = {false, false};
+    static WebGrip s_grip[2];
     static Vec3 s_was[2];
+    static Vec3 s_at[2];  // 0.6.8 the hand in the room (its own motion, YankMove.own)
     static bool s_known[2] = {false, false};
     const WorldFromRoom w = seen && g_physics_on ? overlay_world() : WorldFromRoom{};
     const float grip[2] = {fi.controls.left_grip, fi.controls.right_grip};
+    bool look_hand[2] = {false, false};
+    phys_look_zip(fi, w, look_hand, now, dt);  // 0.6.11
     for (int h = 0; h < 2; h++) {
-        g_grip_now[h] = grip[h];
-        const bool closed = grip[h] > (s_closed[h] ? 0.35f : 0.55f);
-        const bool pressed = closed && !s_closed[h];
-        s_closed[h] = closed;
+        // 0.6.5 (a hand that holds the phone or a wall: its grip is that one's, never a web's)
+        const bool other = (g_phone_held && h == g_phone_hand) || climb_held(h);
+        g_grip_now[h] = other ? 0.0f : grip[h];
+        s_grip[h].step(grip[h], other);
+        const bool closed = s_grip[h].closed, pressed = s_grip[h].pressed;
         const int o = 1 - h;
         PhysWeb& theirs = g_phys[o];
         const bool hands = g_frame_hands_valid && g_frame_hand[h].valid && g_frame_hand[o].valid;
@@ -3602,37 +6408,153 @@ void phys_web_hands(const quest::FrameInfo& fi, bool seen, double now, float dt)
             g_ps.taken[h]++;
             clip(h, now, 0.80f, 0.035f, 0.05f, kFeelSwing);
         }
-        // the yank
+        // the yank (0.6.8: swing_physics.h Yank, YankMove: the hand itself straight back along its web, fast and far; one
+        // zip a web; never with both hands on one web, that is a climb; not in the first moment of its hold, nor in a launch)
         const bool own = g_phys[h].rope.holding();
         PhysWeb& web = own ? g_phys[h] : theirs;
         const bool holds = w.valid && hands && web.placed && (own || t.on);
+        const bool shared = t.on || (own && g_take[o].on);
         const Vec3 rel = hands ? g_frame_hand[h].grip.position - fi.head.position : Vec3{0, 0, 0};
+        const Vec3 at_room = hands ? g_frame_hand[h].grip.position : Vec3{0, 0, 0};
         if (!holds || !s_known[h] || !(dt > 1e-3f)) {
             g_yank[h].clear();
-            g_yank_way[h] = 0;
+            g_yank_way[h] = g_yank_whole[h] = g_yank_own[h] = 0;
         } else {
             const Vec3 way = normalize(web.rope.end() - g_frame_hand[h].grip.position);
-            const float back = std::clamp(-dot(rel - s_was[h], way) / dt, -10.0f, 10.0f);
-            g_yank_way[h] += (back - g_yank_way[h]) * std::min(1.0f, dt / 0.02f);
-            const float y = now - web.rope.held_at > 0.06 ? g_yank[h].step(g_yank_way[h], now, dt) : 0.0f;
-            if (y > 0 && g_settings.swing_zip) {
-                const float speed = zip_speed(y);
-                float z[3];
-                for (int i = 0; i < 3; i++) {
-                    z[i] = (w.lin[3 * i] * way.x + w.lin[3 * i + 1] * way.y + w.lin[3 * i + 2] * way.z) * speed /
-                           std::max(1e-3f, w.scale);
+            const Vec3 moved = rel - s_was[h];
+            const float back = std::clamp(-dot(moved, way) / dt, -10.0f, 10.0f);
+            const float whole = std::min(quest::length(moved) / dt, 12.0f);
+            const float mine = std::clamp(-dot(at_room - s_at[h], way) / dt, -10.0f, 10.0f);
+            const float ease = std::min(1.0f, dt / 0.02f);
+            g_yank_way[h] += (back - g_yank_way[h]) * ease;
+            g_yank_whole[h] += (whole - g_yank_whole[h]) * ease;
+            g_yank_own[h] += (mine - g_yank_own[h]) * ease;
+            // 0.6.10 (swing_physics.h kYankBrace): a pull begun as the web catches is the brace, never a yank; one begun
+            // after it counts from its own start (0.6.9 counted nothing in the first 0.25 s: the air's shoot-and-yank cut)
+            const bool ready = !shared && !web.launch.on;
+            if (now - web.rope.held_at > 0.06 && g_yank_before[h].step(g_yank_way[h], now, dt)) g_ps.yanks_067++;
+            float y = 0;
+            if (ready) {
+                const double was_last = g_yank[h].last;
+                y = g_yank[h].step(YankMove{g_yank_way[h], g_yank_whole[h], g_yank_own[h]}, now, dt, web.rope.shot_at,
+                                   yank_from(web.rope.held_at));
+                if (y > 0 && now - web.rope.held_at <= 0.25) g_ps.yank_early++;  // (0.6.9's gate: cut or later)
+                if (y > 0 && now - was_last < kYankRest) g_ps.yank_chain++;      // (0.6.9's rest: refused)
+            } else {
+                g_yank[h].clear();
+            }
+            // 0.6.11 trigger and grip on this web: its yank is the zip where he looks (none: on his feet, a wall ahead: as before)
+            if (y > 0 && own && look_hand[h] && look_zip(fi, w, y, now)) y = 0;
+            else if (y > 0 && own && closed && g_settings.look_zip && !look_hand[h]) g_ps.look_fist++;
+            // 0.6.9 (inputs J, swing_physics.h ZipGrow): the zip just given grows as the pull goes on harder
+            if (y <= 0 && g_settings.swing_zip) {
+                const float more = g_zip_grow[h].step(now, g_yank_own[h] >= kYankOwn * g_yank_way[h] ? g_yank_way[h] : 0.0f);
+                if (more > 0) {
+                    const float z[3] = {g_zip_grow_way[h].x * more, g_zip_grow_way[h].y * more, g_zip_grow_way[h].z * more};
+                    swing_drive_boost(z);
+                    g_zip_grown++;
+                    g_zip_grown_most = std::max(g_zip_grown_most, g_zip_grow[h].given);
+                    g_ps.zip_most = std::max(g_ps.zip_most, g_zip_grow[h].given);
+                    TVR_LOG_LIMITED(60, kInfo, "vr: 0.6.9 the web zip grew with the pull (the %s hand: %.1f m/s now): +%.1f m/s, "
+                                    "%.1f in all", h == 0 ? "left" : "right", g_zip_grow[h].peak, more, g_zip_grow[h].given);
                 }
-                swing_drive_zip(z);
-                clip(h, now, 1.00f, 0.09f, 0.16f, kFeelSwing);
-                clip(o, now, 0.45f, 0.04f, 0.08f, kFeelSwing);
-                web.rope.tug_at = now;
-                web.rope.tug = 1;
-                game_sound("ev_mc_web_shot");
-                g_ps.zips++;
-                g_ps.zip_most = std::max(g_ps.zip_most, speed);
+            }
+            if (y > 0 && g_settings.swing_zip) {
+                // 0.6.5: times the option zip_strength; a web stuck to something launches him over it and lets go as he
+                // passes it (swing_physics.h Launch); a web in the air zips him to it as 0.6.4
+                // 0.6.8: the launch and that zip on his feet or a wall only; in the air the zip is along his swing
+                // 0.6.6 the game's Web Lift skill (web_lift.h): in the air or on the web (never from his feet, never on a
+                // wall), each level he bought throws him up faster, as the game's own pull up; with none, as before
+                bool air = (g_body_state == kMoveAir || g_body_state == kMoveSwinging) && !g_climb_has && g_up_known;
+                if (air) {  // (a web held on his feet: the drive stands him on the ground)
+                    const DriveState drv = swing_drive_state();
+                    air = !drv.stood && !(std::isfinite(drv.height) && drv.height < 0.3f);
+                }
+                float speed = air ? boost_speed(y, g_settings.zip_strength) : zip_speed(y, g_settings.zip_strength);
+                float throw_v[3];
+                const bool launch = !air && web.rope.surface && launch_from(own ? h : o, web.end_w, y, throw_v, speed);
+                const int lift_level = air ? web_lift_now() : 0;
+                float up_w[3] = {0, 0, 0};
+                up_w[g_up_axis == 0 ? 0 : g_up_axis == 1 ? 1 : 2] = g_up_sign;
+                bool lifted = false;
+                bool zipped = true;
+                if (air) g_ps.air_yanks++;
+                if (launch) {
+                    swing_drive_launch(throw_v);
+                    web.launch.begin(now);
+                    g_ps.launches++;
+                    g_ps.launch_most = std::max(g_ps.launch_most, speed);
+                } else if (air) {
+                    // 0.6.8 the web zip of a swinging game: a burst of speed along his swing round where this web sticks
+                    // (the way he looks if he hardly swings), the web still held: he swings on with it
+                    const Vec3 ahead = normalize(quest::rotate(fi.head.orientation, Vec3{0, 0, -1}));
+                    const DriveState drv = swing_drive_state();
+                    const Vec3 v{drv.v[0], drv.v[1], drv.v[2]};
+                    float z[3];
+                    zipped = zip_along(own ? h : o, web.end_w, ahead, v, w, speed, z);
+                    if (zipped) {
+                        lifted = web_lift_throw(z, up_w, lift_level, kLaunchCap);
+                        if (lifted) g_ps.lift_most = std::max(g_ps.lift_most, z[0] * up_w[0] + z[1] * up_w[1] + z[2] * up_w[2]);
+                        swing_drive_boost(z);
+                        g_ps.boosts++;
+                        // 0.6.9 (inputs J): the pull still going on adds to it (not with Web Lift's throw: that is its own)
+                        const float zl = std::sqrt(z[0] * z[0] + z[1] * z[1] + z[2] * z[2]);
+                        if (!lifted && zl > 0.1f) {
+                            g_zip_grow[h].begin(now, y, speed, g_settings.zip_strength);
+                            g_zip_grow_way[h] = Vec3{z[0] / zl, z[1] / zl, z[2] / zl};
+                        } else {
+                            g_zip_grow[h].stop();
+                        }
+                        TVR_LOG_LIMITED(60, kInfo, "vr: 0.6.8 web zip (the %s hand: %.1f m/s at its peak, %.2f s after the web "
+                                        "held): +%.1f m/s along his swing (he went %.1f m/s)%s", h == 0 ? "left" : "right", y,
+                                        now - web.rope.held_at, speed, quest::length(v),
+                                        lifted ? ", Web Lift took it up faster" : "");
+                    } else {
+                        g_ps.zip_unknown++;
+                    }
+                    // 0.6.11 (the other zip told once he has the first)
+                    static int s_air_zips = 0;
+                    if (zipped && g_settings.look_zip && ++s_air_zips == 3) {
+                        g_menu.hint("hint_look_zip_0611", "A web zip where you look: in the air, hold the trigger "
+                                    "(your web), then squeeze that hand's grip too, and yank it toward you. The "
+                                    "trigger alone and a yank zips along your swing, as before.", now);
+                    }
+                } else {  // (his feet or a wall, a web in the air or within 5 m: to where it sticks, as 0.6.4)
+                    float z[3];
+                    for (int i = 0; i < 3; i++) {
+                        z[i] = (w.lin[3 * i] * way.x + w.lin[3 * i + 1] * way.y + w.lin[3 * i + 2] * way.z) * speed /
+                               std::max(1e-3f, w.scale);
+                    }
+                    swing_drive_zip(z);
+                }
+                if (lifted) {
+                    g_ps.lifted++;
+                    g_menu.hint("hint_lift_066", "Your Web Fluid Upgrade (the game's Web Lift skill): a web above you pulls "
+                                "you up faster when you yank it in the air, more with each level.", now);
+                }
+                if (zipped && air && !launch) {
+                    // 0.6.8 felt as a zip: the line snaps taut, then the speed rushes on (swing_physics.h zip_feel, played
+                    // in web_haptics), the other hand a lighter echo
+                    g_zip_felt_at[h] = now;
+                    const float size = speed / std::clamp(g_settings.zip_strength, 0.5f, 2.0f);
+                    g_zip_felt_k[h] = std::clamp((size - kBoostLeast) / (kBoostMost - kBoostLeast), 0.0f, 1.0f);
+                    clip(h, now, 1.00f, kZipCrack, 0.05f, kFeelSwing);
+                    clip(o, now, kZipFeelOther, kZipCrack, 0.10f, kFeelSwing);
+                } else if (zipped) {
+                    clip(h, now, 1.00f, launch ? 0.12f : 0.09f, launch ? 0.22f : 0.16f, kFeelSwing);
+                    clip(o, now, 0.45f, 0.04f, 0.08f, kFeelSwing);
+                }
+                if (zipped) {
+                    web.rope.tug_at = now;
+                    web.rope.tug = 1;
+                    game_sound("ev_mc_web_shot");
+                    g_ps.zips++;
+                    g_ps.zip_most = std::max(g_ps.zip_most, speed);
+                }
             }
         }
         s_was[h] = rel;
+        s_at[h] = at_room;
         s_known[h] = hands;
     }
 }
@@ -3674,22 +6596,48 @@ void phys_web_strands(OverlayFrame& ov, double now, float dt) {
         const bool upper = quest::length(low.to - at) < quest::length(low.to - low.from);
         ov.web[h] = low;
         ov.web[h].from = at;
+        // (0.6.8: the piece between his hands has no twirl, ripple or splat: those are the line's to where it sticks)
+        WebStrand& between = upper ? low : ov.web[h];
         if (upper) {
             low.to = at;
-            low.slack = 0.04f;
         } else {
             ov.web[h].to = low.from;
-            ov.web[h].slack = 0.04f;
         }
+        between.slack = 0.04f;
+        between.bow = between.ripple = between.splat = 0;
         g_ps.strand_frames[h]++;
+    }
+    // 0.6.11 a zip where he looks: the two lines shot ahead, that pull him there and let go; gone the moment he shoots a web
+    for (int h = 0; h < 2; h++) {
+        LookLine& l = g_look_line[h];
+        if (l.rope.state == RopeState::kNone) continue;
+        const WorldFromRoom w = overlay_world();
+        if (!w.valid || g_phys[h].rope.live() || g_take[h].on || !g_frame_hands_valid || !g_frame_hand[h].valid) {
+            l.rope = WebRope{};
+            continue;
+        }
+        Vec3 wrist, fingers, back;
+        glove_frame(g_frame_hand[h].grip, h == 0, wrist, fingers, back);
+        const Vec3 shooter = web_shooter(wrist, fingers, back);
+        const Vec3 from = room_of(w, l.from_w);
+        l.rope.place(from, room_of(w, l.end_w) - from);
+        l.rope.step(shooter, now);
+        l.rope.swing();  // (taut: it pulls him)
+        if (l.rope.live() && now - l.rope.shot_at > kLookLineSeconds) l.rope.let_go(now, &shooter);
+        world_of(w, l.rope.origin, l.from_w);
+        world_of(w, l.rope.end(), l.end_w);
+        ov.web[h] = l.rope.strand(shooter, now);
+        g_ps.strand_frames[h] += ov.web[h].on ? 1 : 0;
     }
 }
 
 // 0.6.3 his webs for the eyes (web_strand.h): from each wrist's shooter to where the game's line ends, both in the room.
 void web_strands(WebStrand out[2], bool own, double now) {
     static int s_state[2] = {0, 0};
-    static double s_shot[2] = {-10, -10}, s_gone[2] = {-10, -10};
+    static double s_shot[2] = {-10, -10}, s_gone[2] = {-10, -10}, s_held[2] = {-10, -10};
     static Vec3 s_end[2];
+    static WebLook s_look[2];  // 0.6.8 each shot its own look (web_strand.h web_look; the game's swing: his speed unknown)
+    static std::uint32_t s_looks = 0;
     const WorldFromRoom w = own ? overlay_world() : WorldFromRoom{};
     for (int h = 0; h < 2; h++) {
         out[h] = WebStrand{};
@@ -3702,7 +6650,11 @@ void web_strands(WebStrand out[2], bool own, double now) {
         }
         if (seen) {
             s_end[h] = room_of(w, line.end);
-            if (s_state[h] == 0) s_shot[h] = now;
+            if (s_state[h] == 0) {
+                s_shot[h] = now;
+                s_look[h] = web_look(++s_looks * 2u + static_cast<std::uint32_t>(h), 0, 0, 0, s_look[h].set);
+            }
+            if (line.state == 2 && s_state[h] != 2) s_held[h] = now;
             s_state[h] = line.state;
         } else if (s_state[h] != 0) {
             s_state[h] = 0;
@@ -3718,9 +6670,18 @@ void web_strands(WebStrand out[2], bool own, double now) {
         s.to = s_end[h];
         const float len = quest::length(s.to - s.from);
         s.on = std::isfinite(len) && len > 0.05f;
-        s.out = std::clamp(static_cast<float>((now - s_shot[h]) * 110.0) / std::max(len, 0.1f), 0.0f, 1.0f);
+        s.out = std::clamp(static_cast<float>((now - s_shot[h]) * kWebSpeed) / std::max(len, 0.1f), 0.0f, 1.0f);
         s.alpha = 1.0f - going;
         s.slack = seen ? (s_state[h] == 2 ? 0.0f : 0.02f * len) : 0.05f * len * going;
+        // 0.6.5 the game's twirl on the way out, then straight (its own line is not drawn in first person: one web)
+        if (seen && s_state[h] == 1) {
+            s.to = s.from + (s.to - s.from) * s.out;
+            web_fly(s, s_look[h], s.out, len * s.out, static_cast<float>(now - s_shot[h]), h == 0 ? -1.0f : 1.0f);
+            s.out = 1;
+        } else if (seen && s_state[h] == 2) {
+            // (0.6.8: no splat: where the game's line holds may be the air)
+            web_catch(s, s_look[h], static_cast<float>(now - s_held[h]), len, h == 0 ? -1.0f : 1.0f, false);
+        }
         g_strand_frames[h] += s.on ? 1 : 0;
     }
 }
@@ -3810,6 +6771,475 @@ void minimap_frame(const quest::FrameInfo& fi, double now) {
     }
 }
 
+// ---- 0.6.5 climbing by hand and wall runs (the owner: "When near a wall / gripping at a wall (make sure the hand
+// detects when it's right on a wall before it allows you to grip it to climb) you can click grip and the hand properly
+// latches on to the wall and you can climb, using both hands of course. You can launch yourself off a wall using one hand
+// as needed, and when near a ledge you auto climb / clamber." and "if swinging, and you hit a wall, you wall run on it
+// and keep momentum"). Physics swinging in first person only (climb.h moves him as swing_drive.h does); third person
+// keeps the game's own wall.
+
+// Hand `h`'s hold let go of: drawn off it (`count`: why, for the log).
+void climb_release(int h, long* count = nullptr) {
+    ClimbHand& c = g_climb[h];
+    if (!c.latch.latched) return;
+    c.latch.drop();
+    c.off = 1;
+    if (count != nullptr) (*count)++;
+}
+bool climb_release_both(long* count = nullptr) {
+    const bool any = climb_held(0) || climb_held(1);
+    climb_release(0);
+    climb_release(1);
+    if (any && count != nullptr) (*count)++;
+    return any;
+}
+
+// The webs that bear him stood down (the web stays in the hand): a hold or a wall run bears him now; in the air again,
+// a web still held bears him as ever.
+void climb_stand_webs(double now) {
+    for (PhysWeb& p : g_phys) {
+        if (p.rope.state != RopeState::kSwinging) continue;
+        p.rope.stand();
+        p.stood = true;
+        p.pulled_at = now;
+        g_ps.stood++;
+    }
+}
+
+// The hold hand `h` takes on the surface it is right on (ClimbHand.seen_*, the room): where it holds in the world, and
+// his hand at rest on it (the palm 4 mm off it, laid flat, the fingers along it as the player's point).
+bool climb_take(int h, const quest::FrameInfo& fi, const ArmSpace& a, double now) {
+    using namespace climb_detail;
+    ClimbHand& c = g_climb[h];
+    if (!fi.hand_valid[h] || now - c.seen_at_t > 0.12) return false;
+    const float size = climb_hand_size();
+    Vec3 wrist, fingers, back;
+    glove_frame(fi.hand_grip[h], h == 0, wrist, fingers, back);
+    const Vec3 n = unit(c.seen_n);
+    const Vec3 palm = wrist + (fingers * kClimbPalmAlong - back * kClimbPalmFace) * size;
+    const Vec3 on_it = palm - n * dot(palm - c.seen_at, n);
+    const Vec3 ahead = quest::rotate(fi.head.orientation, Vec3{0, 0, -1});
+    Vec3 f{0, 0, 0};
+    for (const Vec3& w : {fingers, Vec3{0, 1, 0}, ahead}) {  // the fingers laid on it (into it: up it, or ahead)
+        f = flat(w, n);
+        if (quest::length(f) > 0.3f) break;
+    }
+    if (!(quest::length(f) > 0.3f)) return false;
+    f = unit(f);
+    float palm_w[3], n_w[3], f_w[3], was_w[3], anchor_w[3];
+    if (!arm_world(a, on_it, palm_w) || !arm_world_way(a, n, n_w) || !arm_world_way(a, f, f_w) ||
+        !arm_world_way(a, fingers, was_w) || !arm_world(a, fi.hand_grip[h].position, anchor_w) || !a.player_ok) {
+        return false;
+    }
+    for (int i = 0; i < 3; i++) {
+        c.palm[i] = palm_w[i] + n_w[i] * kClimbPalmGap * a.scale;
+        c.n[i] = n_w[i];
+        c.f_to[i] = f_w[i];
+        c.f_was[i] = was_w[i];
+        c.anchor[i] = anchor_w[i];
+        c.hand[i] = anchor_w[i] - a.player[i];
+    }
+    // his hand as it was drawn (the controller's, or what the touch made of it) eases onto the hold from there
+    const glx::skin::Hand& shown = g_last_targets.hand[h];
+    if (g_last_targets.on && shown.valid && std::isfinite(shown.wrist[0] + shown.wrist[1] + shown.wrist[2])) {
+        std::copy(shown.wrist, shown.wrist + 3, c.from);
+        std::copy(shown.fingers, shown.fingers + 3, c.f_from);
+        std::copy(shown.back, shown.back + 3, c.b_from);
+    } else if (!arm_world(a, wrist, c.from) || !arm_world_way(a, back, c.b_from)) {
+        return false;
+    } else {
+        std::copy(was_w, was_w + 3, c.f_from);
+    }
+    // the fingers: pressed on a wall or a top, curled over the edge of one (a ledge's, a corner's)
+    static const float kOnWall[5] = {0.22f, 0.14f, 0.12f, 0.14f, 0.18f};
+    static const float kOnTop[5] = {0.20f, 0.06f, 0.06f, 0.06f, 0.08f};
+    static const float kOverEdge[5] = {0.45f, 0.55f, 0.60f, 0.60f, 0.60f};
+    const float* curl = c.seen_convex_edge ? kOverEdge : n.y > kClimbFloor ? kOnTop : kOnWall;
+    std::copy(curl, curl + 5, c.curl);
+    c.on = 0;
+    c.off = 0;
+    c.id = ++g_climb_ids;
+    c.since = now;
+    c.anchor_pos = g_anchor_pos;
+    c.anchor_yaw = g_anchor_yaw;
+    return true;
+}
+
+// Before the controllers go to the game: each hand's latch (climb_physics.h latch_step): the tick as it comes right onto
+// a surface it may hold, the hold as its grip is pressed there afresh, let go as it opens (the last hold let go with the
+// arm moving: a throw). The world's map is the last step's (g_arm_space), his place with it: what the step moves him by.
+void climb_hands(const quest::FrameInfo& fi, bool play, bool menus, double now, float dt) {
+    using namespace climb_detail;
+    g_climb_dt = dt;
+    const ArmSpace& a = g_arm_space;
+    const bool view = a.valid && a.player_ok && g_frames - a.frame <= 3 && g_first_person && !g_cine_3d;
+    // the game's own state: one the port knows nothing of (a quick-time event, a scripted moment, his death) for a
+    // moment, or a jump of his place (a respawn, a mission's move): every hold lets go, nothing is kept of it
+    static double s_odd_since = -1;
+    const int type = player_move_type();
+    if (type == 18 || (type >= 0 && move_of_type(type) != kMoveUnknown)) s_odd_since = -1;
+    else if (s_odd_since < 0) s_odd_since = now;
+    const bool odd = play && s_odd_since >= 0 && now - s_odd_since > 0.25;
+    static float s_place[3] = {0, 0, 0};
+    static bool s_place_ok = false;
+    bool moved = false;
+    if (a.player_ok && view) {
+        float d = 0;
+        for (int i = 0; i < 3; i++) d += (a.player[i] - s_place[i]) * (a.player[i] - s_place[i]);
+        moved = s_place_ok && std::sqrt(d) > 3.0f * std::max(1.0f, g_settings.world_scale);
+        std::copy(a.player, a.player + 3, s_place);
+        s_place_ok = true;
+    } else if (!view) {
+        s_place_ok = false;
+    }
+    const bool fight = in_combat(now) || player_fighting();
+    g_climb_on = g_settings.climbing && g_physics_on && play && !menus && !g_opts_shown && view && g_settings.hand_touch &&
+                 g_flip.kind == 0 && !engine_camera_play_held();
+    if (moved) climb_release_both(&g_cl.dropped_place);
+    else if (odd) climb_release_both(&g_cl.dropped_state);
+    else if (!g_climb_on && !fight) climb_release_both(&g_cl.dropped_play);
+    const float size = climb_hand_size();
+    const bool standing = g_body_state == kMoveStanding || g_body_state == kMoveRunning;
+    for (int h = 0; h < 2; h++) {
+        ClimbHand& c = g_climb[h];
+        c.off = std::max(0.0f, c.off - dt / 0.12f);
+        if (c.latch.latched) c.on = std::min(1.0f, c.on + dt / 0.10f);
+        if (c.latch.latched && (quest::length(g_anchor_pos - c.anchor_pos) > 1e-4f ||
+                                std::fabs(g_anchor_yaw - c.anchor_yaw) > 1e-4f)) {
+            climb_release(h, &g_cl.dropped_recentre);  // (recentred: the room it held in is not the room now)
+        }
+        const bool tracked = fi.hand_valid[h] && fi.views_valid;
+        if (tracked) c.lost_since = -1;
+        else if (c.lost_since < 0) c.lost_since = now;
+        const bool kept = !tracked && c.lost_since >= 0 && now - c.lost_since < 0.25;  // (a moment untracked: it holds)
+        // the hand against his head: how fast it moves (a hand thrown at the wall is a fist), the throw's meter
+        c.raw_speed = 0;  // (0.6.8: this frame's own, unsmoothed)
+        if (tracked) {
+            const Vec3 rel = fi.hand_grip[h].position - fi.head.position;
+            if (c.rel_known && dt > 1e-3f) {
+                const float v = quest::length(rel - c.rel_was) / dt;
+                if (std::isfinite(v)) c.speed += (std::min(v, 10.0f) - c.speed) * std::min(1.0f, dt / 0.03f);
+                if (std::isfinite(v)) c.raw_speed = std::min(v, 10.0f);
+            }
+            c.rel_was = rel;
+            c.rel_known = true;
+            c.meter.step(rel, now, dt);
+        } else {
+            c.rel_known = false;
+            if (!kept) c.meter.clear();
+        }
+        // right on a surface: the palm within reach of one the hand touch fitted there, facing it, where it was seen,
+        // and the touch at it a moment ago (its own word that the hand is at the wall)
+        bool near = false, on = false;
+        bool near_only = false;  // (0.6.8: on it by climb_near alone, not right on it)
+        float near_d = -1;       // (0.6.8: the palm's distance off a wall near it that it may hold; negative: none)
+        Vec3 near_at{0, 0, 0}, near_n{0, 0, 0};
+        Vec3 n{0, 0, 0};
+        if (tracked) {
+            Vec3 wrist, fingers, back;
+            glove_frame(fi.hand_grip[h], h == 0, wrist, fingers, back);
+            const Vec3 palm = wrist + (fingers * kClimbPalmAlong - back * kClimbPalmFace) * size;
+            const Overlay::Solids& so = g_overlay.solids_at(h);
+            float pushed = quest::length(g_overlay.push_of(h));
+            if (!std::isfinite(pushed)) pushed = 0;
+            float best = 1e9f;
+            int bi = -1;
+            for (int k = 0; k < so.n && k < 2; k++) {
+                const Overlay::Plane& p = so.p[k];
+                const float d = climb_contact(palm, back * -1.0f, p.at, p.n, p.sup, p.nsup, pushed);
+                if (d >= 0 && d < best) best = d, bi = k;
+            }
+            if (bi >= 0) {
+                near = true;
+                n = unit(so.p[bi].n);
+                on = now - g_climb_touch_at[h] <= 0.25 && climb_latchable(n, Vec3{0, 1, 0}, standing);
+                if (on) {
+                    c.seen_at = so.p[bi].at;
+                    c.seen_n = n;
+                    c.seen_at_t = now;
+                    c.seen_convex_edge = false;
+                    if (so.convex && so.n == 2) {
+                        const Overlay::Plane& o = so.p[1 - bi];
+                        c.seen_convex_edge = std::fabs(dot(palm - o.at, unit(o.n))) < 0.09f * size;
+                    }
+                }
+                if (climb_near_wall(n, Vec3{0, 1, 0})) c.wall_at_t = now;  // (0.6.8: at a wall, for a push off it)
+            }
+            // 0.6.8 (move46; the owner: "grip alone = fist except a hand on or near a wall"; logs_13/14: no press ever came
+            // within the 6 cm of right on): not right on one, a WALL near the palm (climb_physics.h climb_near, 30 cm;
+            // climb_near_wall, move47: never the ground he lands on, a top or a ceiling): the grip takes it too (below),
+            // where the hand is, and his drawn palm goes onto it (climb_take)
+            if (!on) {
+                float nb = 1e9f;
+                int ni = -1;
+                for (int k = 0; k < so.n && k < 2; k++) {
+                    const Overlay::Plane& p = so.p[k];
+                    if (!climb_near_wall(p.n, Vec3{0, 1, 0})) continue;
+                    const float d = climb_near(palm, back * -1.0f, p.at, p.n, p.sup, p.nsup);
+                    if (d >= 0 && d < nb) nb = d, ni = k;
+                }
+                if (ni >= 0) {
+                    c.wall_at_t = now;
+                    const Vec3 nn = unit(so.p[ni].n);
+                    if (climb_latchable(nn, Vec3{0, 1, 0}, standing)) near_d = nb, near_at = so.p[ni].at, near_n = nn;
+                }
+            }
+        }
+        // 0.6.8 (move47, climb_physics.h near_grip_step) what the latch is told: right on it, or near a wall with the hand
+        // calm, never with a grip closed as the hand was thrown (a punch: a fist, even as it comes to rest by the wall)
+        const float grip = h == 0 ? fi.controls.left_grip : fi.controls.right_grip;
+        const float peak = std::max(c.raw_speed, quest::length(c.meter.take(now)));  // (its most this tenth of a second)
+        if (near_grip_step(c.near_grip, c.latch, on, near_d, c.speed, peak, grip, now) && !on) {
+            on = near_only = true;
+            c.seen_at = near_at;
+            c.seen_n = near_n;
+            c.seen_at_t = now;
+            c.seen_convex_edge = false;
+        }
+        // (the phone in this hand; a new grip at the hip is the phone's, a hold pulled down past the hip is kept)
+        const bool phone = climb_phone_bars(g_phone_held && g_phone_hand == h, g_settings.phone_menus,
+                                            tracked && behind_hip(fi, h), c.latch.latched);
+        const bool web = g_phys[h].rope.live() || g_take[h].on || g_take[h].near_it;
+        LatchIn li;
+        li.may = g_climb_on && (tracked || kept) && !phone;
+        li.fight = fight;
+        li.web = web;
+        li.on = on;
+        li.grip = grip;
+        li.speed = c.speed;
+        li.now = now;
+        const bool was_closed = c.latch.closed;
+        const LatchEvent ev = latch_step(c.latch, li);
+        const bool pressed = c.latch.closed && !was_closed;
+        if (ev == LatchEvent::kReady) {
+            g_cl.ready[h]++;
+            clip(h, now, near_only ? 0.18f : 0.30f, 0.015f, 0.03f, kFeelTouch);  // the tick: this hand can take hold here
+            g_menu.hint("hint_climb_068", "Your hand is on a wall or near it: close its grip and it takes hold of the wall. "
+                        "Pull it down to climb, hand over hand; open the grip to let go.", now);
+        } else if (ev == LatchEvent::kTaken) {
+            if (climb_take(h, fi, a, now)) {
+                g_cl.taken[h]++;
+                g_cl.late[h] += pressed ? 0 : 1;
+                g_cl.taken_near[h] += near_only ? 1 : 0;
+                clip(h, now, 0.85f, 0.03f, 0.06f, kFeelTouch);  // the hold
+                climb_stand_webs(now);
+                g_climb_web.taken();  // (a web pulled off the wall a moment ago: this hold has him now, not it)
+            } else {
+                c.latch.drop();  // (nothing to hold after all: a fist)
+                g_cl.no_touch++;
+            }
+        } else if (ev == LatchEvent::kLetGo) {
+            c.off = 1;
+            g_cl.let_go[h]++;
+            clip(h, now, 0.30f, 0.015f, 0.04f, kFeelTouch);
+            // the last hold let go of: the arm's speed as it would move him, into the world (the map turns, it does not
+            // scale: m/s stay m/s), for climb.h's throw (climb_throw: slower than kThrowLeast is a plain let-go)
+            const Vec3 arm = c.meter.take(now);
+            float v[3];
+            if (!climb_held(1 - h) && finite(arm) && arm_world_way(a, arm, v, false)) {
+                std::copy(v, v + 3, g_climb_throw_v);
+                g_climb_throw_id++;
+                const float speed = quest::length(arm);
+                if (speed >= kThrowLeast) g_cl.throws++;
+                g_cl.arm_most = std::max(g_cl.arm_most, speed);
+            }
+        } else if (ev == LatchEvent::kLost) {
+            c.off = 1;
+            g_cl.lost[h]++;
+        }
+        // a fresh press at a surface that took no hold: why (the 10 s log)
+        if (pressed && !c.latch.latched && near) {
+            if (fight) g_cl.no_fight++;
+            else if (web) g_cl.no_web++;
+            else if (phone) g_cl.no_phone++;
+            else if (!g_climb_on) g_cl.no_off++;
+            else if (!climb_latchable(n, Vec3{0, 1, 0}, standing)) g_cl.no_floor++;
+            else if (!on) g_cl.no_touch++;
+        }
+        // 0.6.8 (move46, move47) a push off the wall: this hand open (its grip and trigger let go), free (no hold, phone or
+        // fight; no web out on either hand, not swinging) and at a wall as its thrust ENDS with the hand still open
+        // (climb_physics.h PushHand: a reach whose grip closes at the wall is a hold, a fist is a punch); the thrust's best
+        // arm speed as it would move him (the throw's meter), into the world
+        {
+            const float trig = h == 0 ? fi.controls.left_trigger : fi.controls.right_trigger;
+            const bool webs = g_phys[0].rope.live() || g_phys[1].rope.live() || g_take[0].on || g_take[1].on;
+            const bool open = g_climb_on && tracked && !fight && !web && !webs && !phone && g_body_state != kMoveSwinging &&
+                              !c.latch.latched && !c.latch.closed && li.grip < kLatchOff && trig < 0.35f;
+            Vec3 arm{0, 0, 0};
+            c.push_ok = c.push.step(open, now - c.wall_at_t <= 0.3, c.meter.v, now, arm) && finite(arm) &&
+                        arm_world_way(a, arm, c.push_v, false);
+        }
+        // the hand from his place, as the step will move him by it (untracked for a moment: as it was)
+        float w[3];
+        if (c.latch.latched && tracked && a.player_ok && arm_world(a, fi.hand_grip[h].position, w)) {
+            for (int i = 0; i < 3; i++) c.hand[i] = w[i] - a.player[i];
+        }
+    }
+    g_climb_holding = climb_held(0) || climb_held(1);
+    g_climb_has = g_climb_holding || g_climb_st.climbing || g_climb_st.running || g_climb_st.clambering;
+    // 0.6.8 (move46) on the game's own wall (26) without a hold for a moment: how to push off it, and that a grip holds
+    // (`fight`, `type`: this step's, above)
+    {
+        static double s_wall_since = -1;
+        if (g_climb_on && !g_climb_holding && !fight && type == 26) {
+            if (s_wall_since < 0) s_wall_since = now;
+        } else {
+            s_wall_since = -1;
+        }
+        if (s_wall_since >= 0 && now - s_wall_since > 1.5) {
+            g_menu.hint("hint_wall_push_068", "On a wall: thrust your open hands at it and you push off and fly. Close a grip "
+                        "with a hand on it or near it and you hold on and climb.", now);
+        }
+    }
+    if (g_climb_has) g_climb_ease_until = now + 0.4;
+    g_climb_ease = g_first_person && now < g_climb_ease_until;
+    if (g_climb_holding) {
+        g_cl.held_frames++;
+        const double since = std::min(climb_held(0) ? g_climb[0].since : now, climb_held(1) ? g_climb[1].since : now);
+        if (now - since > 1.5) {
+            g_menu.hint("hint_climb_more_065", "Climbing: fling your arm as you let go and you throw yourself off the wall, "
+                        "or press A to jump off. At the top you clamber over on your own.", now);
+        }
+    }
+}
+
+// After the motion (its A and its webs pulled): what climb.h is asked for this step.
+void climb_ask(const quest::FrameInfo& fi, const MotionEvents& mev, bool play, double now) {
+    const ArmSpace& a = g_arm_space;
+    const bool own = g_physics_on && g_first_person && play && !g_opts_shown && !g_cine_3d;
+    const bool any = own && (g_settings.climbing || g_settings.wall_run);
+    // A off a hold or a run (motion.h climb_jump): the hands let go, the jump is the wall's
+    if (mev.climb_jump && any) {
+        g_climb_jump_id++;
+        g_cl.a_off++;
+        climb_release_both();
+    }
+    // a web pulled while the wall or a hand has him: he lets go of it, the web bears him
+    if ((mev.web_pulled[0] || mev.web_pulled[1]) && any && (g_climb_has || g_body_state == kMoveWall)) {
+        g_climb_web.pulled(now);
+        g_cl.webs_off++;
+        climb_release_both();
+    }
+    ClimbAsk ask;
+    ask.climbing = g_climb_on;
+    ask.wall_run = own && g_settings.wall_run;
+    for (int h = 0; h < 2; h++) {
+        const ClimbHand& c = g_climb[h];
+        ClimbAskHold& k = ask.hold[h];
+        k.on = climb_held(h);
+        if (!k.on) continue;
+        k.id = c.id;
+        std::copy(c.anchor, c.anchor + 3, k.anchor);
+        std::copy(c.n, c.n + 3, k.n);
+        std::copy(c.hand, c.hand + 3, k.hand);
+    }
+    ask.eye_valid = a.valid && a.player_ok && g_frames - a.frame <= 3;
+    for (int i = 0; i < 3 && ask.eye_valid; i++) ask.eye[i] = a.eye[i] - a.player[i];
+    // the stick as a level way in the world (the way the head faces is its forward): a run's steering, a jump's way
+    {
+        const float sx = g_settings.left_handed ? fi.controls.right_x : fi.controls.left_x;
+        const float sy = g_settings.left_handed ? fi.controls.right_y : fi.controls.left_y;
+        const float mag = std::sqrt(sx * sx + sy * sy);
+        const float dz = std::clamp(g_settings.deadzone, 0.0f, 0.6f);
+        if (mag > dz && mag > 1e-3f && std::isfinite(mag) && a.valid && fi.views_valid) {
+            const float k = std::min(1.0f, (mag - dz) / std::max(1e-3f, 1.0f - dz)) / mag;
+            const float yaw = quest::tracking_yaw(fi.head.orientation);
+            const Vec3 f{-std::sin(yaw), 0, -std::cos(yaw)}, r{std::cos(yaw), 0, -std::sin(yaw)};
+            arm_world_way(a, (r * sx + f * sy) * k, ask.steer, false);
+        }
+    }
+    ask.throw_id = g_climb_throw_id;
+    std::copy(g_climb_throw_v, g_climb_throw_v + 3, ask.throw_v);
+    for (int h = 0; h < 2; h++) {  // 0.6.8 a push off the wall (climb_hands)
+        ask.push_open[h] = g_climb[h].push_ok;
+        std::copy(g_climb[h].push_v, g_climb[h].push_v + 3, ask.push_v[h]);
+    }
+    ask.jump_id = g_climb_jump_id;
+    const int type = player_move_type();
+    ask.web = g_climb_web.step(now, type >= 26 && type <= 31);
+    ask.launch = g_settings.climb_launch;
+    ask.per_metre = std::max(1.0f, g_settings.world_scale);
+    ask.up_axis = g_up_axis;
+    ask.up_sign = g_up_sign;
+    climb_drive_set(ask);
+}
+
+// After the game's step: what climb.h did (its counts against the last frame's): the holds it let go (a hand stretched
+// too far, nothing in the world where it held, a clamber), the webs stood down for a wall run, and all of it felt.
+void climb_after_step(bool play, double now) {
+    const ClimbDriveState st = climb_drive_state();
+    g_climb_st = st;
+    if (!g_climb_seen_known) {
+        g_climb_seen = st;
+        g_climb_seen_known = true;
+    }
+    ClimbDriveState& was = g_climb_seen;
+    for (int h = 0; h < 2; h++) {
+        if (st.slips[h] != was.slips[h] && climb_held(h)) {
+            climb_release(h, &g_cl.slips[h]);
+            clip(h, now, 0.50f, 0.05f, 0.12f, kFeelTouch);  // it slips off
+        }
+        if (st.refused[h] != was.refused[h] && climb_held(h)) {
+            climb_release(h, &g_cl.nothing[h]);
+            clip(h, now, 0.25f, 0.02f, 0.05f, kFeelTouch);
+        }
+    }
+    const auto both = [&](float amp, float hold, float fade) {
+        clip(0, now, amp, hold, fade, kFeelSwing);
+        clip(1, now, amp, hold, fade, kFeelSwing);
+    };
+    if (st.clambers != was.clambers) {  // over the top: the hands let go, his arms push him up
+        climb_release_both();
+        both(0.55f, 0.05f, 0.15f);
+    }
+    if (st.clambered != was.clambered) both(0.40f, 0.03f, 0.10f);
+    if (st.launches != was.launches || st.jumps != was.jumps) both(1.0f, 0.08f, 0.16f);  // thrown or jumped off
+    if (st.pushes != was.pushes) both(0.9f, 0.06f, 0.16f);  // 0.6.8 pushed off the wall
+    if (st.runs != was.runs) {  // a wall run: it bears him, not the webs
+        climb_stand_webs(now);
+        both(0.70f, 0.04f, 0.12f);
+        g_menu.hint("hint_wall_run_065", "Wall run: you keep your speed along the wall, and the stick steers it. A jumps off, "
+                    "a web pulled takes you off; slow down and you cling to the wall.", now);
+    }
+    if (st.run_steps != was.run_steps) {  // his footsteps on it, one hand and the other
+        clip(static_cast<int>(st.run_steps & 1), now, 0.25f, 0.02f, 0.05f, kFeelSwing);
+        g_cl.run_steps++;
+    }
+    if (st.wall_hits != was.wall_hits) {  // he met the wall: as hard as he came
+        const float k = wall_hit_feel(st.hit_speed);
+        both(k, 0.03f + 0.04f * k, 0.08f + 0.10f * k);
+        g_cl.wall_hits++;
+    }
+    was = st;
+    // the game's own wall state entered (the log: with the hands or a run, or the game's own way)
+    {
+        static bool s_on = false;
+        const bool on = play && player_move_type() == 26;
+        if (on && !s_on) {
+            g_cl.onwall_in++;
+            g_cl.onwall_in_ours += g_climb_has ? 1 : 0;
+        }
+        s_on = on;
+    }
+    // the hold felt: softly while a hand holds, more as his body lags behind it (the arm's strain)
+    for (int h = 0; h < 2; h++) {
+        float amp = 0;
+        if (play && climb_held(h)) {
+            const float s = std::isfinite(st.stretch[h]) ? std::clamp(st.stretch[h] / kClimbSlip, 0.0f, 1.0f) : 0.0f;
+            amp = 0.06f + 0.30f * s * s;
+            g_cl.held_most = std::max(g_cl.held_most, st.stretch[h]);
+        }
+        g_floor[h][4] = Floor{amp, kFeelTouch};
+    }
+}
+
+// The options or the game unfocused: every hold let go, nothing asked.
+void climb_off() {
+    climb_release_both(&g_cl.dropped_play);
+    g_climb_on = g_climb_holding = false;
+    climb_drive_set(ClimbAsk{});
+}
+
 // The HUD's copy on the panel: the disc faded (after blit_to). The wrist's picture and layer (drawn into its own image).
 void minimap_draw(unsigned panel_tex, int pw, int ph, quest::MinimapLayer& wrist_layer) {
     const unsigned hud = glx::target_texture(glx::kHud);
@@ -3833,6 +7263,9 @@ void minimap_draw(unsigned panel_tex, int pw, int ph, quest::MinimapLayer& wrist
 void game_step(JNIEnv* env, jclass cls) {
     crash::set_phase(g_game_steps < kStepsBeforeInput ? "the game's step (one of its first frames)" : "the game's step");
     if (g_game_steps < 3) LOGI("vr: the game's step %ld begins", g_game_steps + 1);
+    // Revived 1.10's lock (core/host.h) over the step and what the port writes into the game after it; the step's own
+    // lock nests inside it
+    EngineGuard lock;
     const double t0 = now_seconds();
     g_nat.step(env, cls);
     const double ms = (now_seconds() - t0) * 1000.0;
@@ -3849,6 +7282,8 @@ void game_step(JNIEnv* env, jclass cls) {
              g_steps_slow_told == 60 ? " (the last such line)" : "");
     }
     engine_camera_after_step();          // the game's own camera inputs back (the hook gave the engine the view)
+    // 0.6.5 the max render distance, live (game_options.h): between the game's steps, inside the lock
+    render_distance_step(t0 + ms / 1000.0, g_frame_owned && engine_camera_scene_fix_ready(), ms);
     engine_camera_plan(CamPlan{}, g_frames);  // the next step leaves the camera alone unless its frame plans it
     combat_aim(nullptr, g_frames);  // a line is for the step its frame planned, never a later one
     update_body_state();
@@ -3894,6 +7329,7 @@ bool hold_frame(JNIEnv* env, const quest::FrameInfo& fi) {
     }
     g_held_frames++;
     crash::set_phase("vr: the game held (the Quest menu)");
+    int dark_eyes = 0;
     if (fi.should_render) {
         for (int e = 0; e < 2; e++) {
             const quest::Target t = e == 0 ? quest::kTargetLeftEye : quest::kTargetRightEye;
@@ -3901,10 +7337,15 @@ bool hold_frame(JNIEnv* env, const quest::FrameInfo& fi) {
             g_headset->target_size(t, w, h);
             const unsigned tex = g_headset->acquire(t);
             const int src = g_settings.eye_test == 1 ? 0 : g_settings.eye_test == 3 ? 1 : e;
-            if (tex != 0) {
-                blit_to(glx::target_framebuffer(src == 0 ? glx::kLeft : glx::kRight), glx::target_width(glx::kLeft),
-                        glx::target_height(glx::kLeft), tex, w, h);
-            }
+            if (tex != 0) blit_eye(src, e, tex, w, h);
+            // 0.6.10 (vis67): held while the calm place covered a black picture: still over it (vr/dark_cover.h)
+            if (tex != 0 && g_dark.on && g_dark_gl.pass(tex, w, h, g_dark.alpha)) dark_eyes++;
+        }
+        if (g_dark.on && g_headset->backdrop_ready()) {
+            quest::BackdropLayer bd;
+            bd.shown = true;
+            bd.yaw = g_dark_yaw;
+            g_headset->show_backdrop(bd, dark_eyes == 2);
         }
     }
     g_warp.none();
@@ -3955,6 +7396,8 @@ void j_step(JNIEnv* env, jclass cls) {
         game_step(env, cls);
         return;
     }
+    apply_resolution(now_seconds());  // 0.6.7 (between frames: none begun)
+    apply_eye_frustum(now_seconds());  // 0.6.9 (multiview R3)
     quest::FrameInfo fi;
     crash::set_phase("vr: waiting for the headset's frame (OpenXR)");
     if (!g_headset->begin_frame(fi)) {
@@ -3971,7 +7414,38 @@ void j_step(JNIEnv* env, jclass cls) {
     }
     const bool menus = !static_bool(env, g_gl_activity, g_fid_action, false);
     mark("vr: the Menu button (the VR options)");
-    if (fi.focused) menu_button(env, fi, now);
+    // 0.6.8 (move44, menu_guard.h): each controller's speed in the room, and whether he is busy (last frame's 3D play: he
+    // swings, is in the air, on a wall or holds one, holds a web, fights): then no menu opens from a clench or a moving hand
+    for (int h = 0; h < 2; h++) g_hand_speed[h].update(fi.hand_valid[h], fi.hand_grip[h].position, now);
+    {
+        const bool fight = in_combat(now) || player_fighting();
+        const bool wall = g_body_state == kMoveWall || climb_held(0) || climb_held(1);
+        const bool webs = g_phys[0].rope.live() || g_phys[1].rope.live() || g_take[0].on || g_take[1].on;
+        g_busy_what = fight ? "fights" : wall ? "is on a wall" : g_body_state == kMoveSwinging ? "swings"
+                      : webs ? "holds a web" : g_body_state == kMoveAir ? "is in the air" : "plays";
+        const bool busy = !menus && g_was_3d && !engine_camera_play_held() &&
+                          (fight || wall || webs || g_body_state == kMoveSwinging || g_body_state == kMoveAir);
+        g_menu_fight = !menus && g_was_3d && !engine_camera_play_held() && fight;  // 0.6.9 (inputs B)
+        if (fi.focused) menu_button(env, fi, now, busy);
+        setup_auto_open(env, fi, now, menus && !busy);  // 0.6.9 (menus K)
+    }
+    // 0.6.9 (menus F): the floor, and the crouch's shift for the measured standing eye height
+    const bool floor_known = fi.views_valid && fi.head_above_floor >= 0;
+    const float floor_off = fi.head_above_floor - fi.head.position.y;
+    g_eye_shift = g_settings.play_stance == 0 && floor_known && g_anchored
+                      ? tvr::calib::eye_height_shift(g_anchor_pos.y + floor_off, g_settings.body_eye)
+                      : 0.0f;
+    {
+        static int s_body_told = -1;
+        const int key = (g_settings.body_span > 0 ? 1 : 0) + (g_settings.body_eye > 0 ? 2 : 0) + g_settings.play_stance * 4;
+        if (key != s_body_told) {
+            s_body_told = key;
+            LOGI("vr: your body: %s, eyes %s, arms %s (setup %s)", g_settings.play_stance == 1 ? "seated" : "standing",
+                 g_settings.body_eye > 0 ? "measured" : "not measured (the crouch from the recentre)",
+                 g_settings.body_span > 0 ? "measured (his arms as long, 7% more for a far hand)" : "not measured (the reach learned)",
+                 g_settings.setup_done ? "done" : "not done yet");
+        }
+    }
     const QuickActions qa = g_menu.update(fi.controls, now);
     if (qa.recentre && fi.views_valid) {
         recentre(fi.head);
@@ -4010,7 +7484,10 @@ void j_step(JNIEnv* env, jclass cls) {
     if (cine.around && !(g_up_known && g_projy_known)) {
         if (g_cine_wait_since < 0) {
             g_cine_wait_since = now;
-            LOGI("vr: the cutscene waits for the game's projection (black) before it is shown around him");
+            // (0.6.10 vis67: since 0.6.9 the wait shows the menus' calm place when it is made, not black: the log says which)
+            LOGI("vr: the cutscene waits for the game's projection (%s) before it is shown around him",
+                 g_settings.menu_room && g_headset->backdrop_ready() ? "the menus' calm place all round, never black"
+                                                                    : "black: the menus' place off or not made");
         }
         if (now - g_cine_wait_since > kCineWait) {
             g_cine_fell_back = true;
@@ -4057,8 +7534,9 @@ void j_step(JNIEnv* env, jclass cls) {
     const bool play_3d = three_d && !g_cine_3d;  // 3D play (not a cutscene around him: no gestures, jump, touch)
     if (g_cine_3d) {
         g_cine_frames++;
-        g_menu.hint("hint_cine_3d", "A cutscene, all around you: look anywhere. To skip it, point at Skip and pull the "
-                    "trigger.", now);
+        // (1.0.0, hud74: the Skip that comes and goes)
+        g_menu.hint("hint_cine_3d_069", "A cutscene, all around you: look anywhere. Its Skip goes by itself: point at its place "
+                    "(lower right) and it comes back; pull the trigger on it to skip (or tap Menu).", now);
     }
     // 0.6.1 (the UI audit): each change of what the picture is, so the next log tells which of the game's screens (the
     // pause phone, the map, the shop, a tutorial, a result) come as the phone/big screen and which in 3D play
@@ -4071,12 +7549,37 @@ void j_step(JNIEnv* env, jclass cls) {
                 LOGI("vr: the picture is now %s (%.2f s; the game's play flag %s, its camera %s)",
                      mode == 0 ? "3D play" : mode == 1 ? "the cutscene screen" : mode == 2 ? "the big screen"
                      : mode == 3 ? "the game's menus (the phone)" : mode == 5 ? "a cutscene around him in 3D"
-                     : mode == 6 ? "black (a cutscene waiting for the game's projection)"
+                     : mode == 6 ? (g_settings.menu_room && g_headset->backdrop_ready()
+                                        ? "the menus' calm place (a cutscene waiting for the game's projection)"
+                                        : "black (a cutscene waiting for the game's projection; the menus' place off or not made)")
                      : "2D (no camera from the game yet)",
                      now, menus ? "off" : "on", cam.valid && g_frames_since_camera < 30 ? "fresh" : "stale");
             }
             s_mode = mode;
         }
+    }
+    // 0.6.8 (move44, move46; menu_guard.h): a menu of the game's that comes up while he plays (its play flag goes off: the
+    // pause, the map, the skills, the shop, a result): ONE line naming what opened it, the port's last press that opens one
+    // (MenuCause) or the game itself
+    {
+        static bool s_menus_was = true;
+        if (menus && !s_menus_was && g_first_3d_at >= 0) {
+            char screen[48] = {};
+            const bool named = game_screen(screen);
+            const char* by = g_menu_cause.recent(now);
+            static long s_opened = 0;
+            if (++s_opened <= 200) {
+                LOGI("vr: the game's %s opened: by %s (its screen %s)",
+                     named && std::strstr(screen, "_Igm") != nullptr ? "pause menu" : "menu",
+                     by != nullptr ? by : "the game itself (no Menu tap, phone, minimap card, HUD touch or skill button of the "
+                                          "port's in the last 1.5 s)",
+                     named ? screen : "not known yet");
+                char last[400];
+                LOGI("vr: ... the port's presses in the last 2 s before it: %s", g_presses.recent(now, 2.0, last, sizeof(last)));
+            }
+            g_menu_cause = MenuCause{};
+        }
+        s_menus_was = menus;
     }
     if (three_d && g_first_3d_at < 0) {
         g_first_3d_at = now;
@@ -4093,6 +7596,9 @@ void j_step(JNIEnv* env, jclass cls) {
     if (!g_first_person) {
         g_own_yaw_set = false;
     }
+    // 0.6.10 (body64, option body_always): the game never culls his model in first person (its own box is not where his
+    // body is drawn: he vanished as the eyes stood ahead of its head joint); given back as soon as first person ends
+    player_model_culling(g_first_person && g_settings.body_always, g_frames);
     // 0.6.4: Physics swinging where there are hands a web leaves: first person chosen and his head found (a menu or a
     // cutscene does not change it); third person swings the game's own way
     g_physics_on = g_settings.swing_style == 0 && want_fp && !player_head_lost() && g_up_known && g_projy_known &&
@@ -4123,8 +7629,33 @@ void j_step(JNIEnv* env, jclass cls) {
         // 0.6.0: the hands' controls from the start of play (the owner's 0.5.2 test: "no VR motion controls"), not only
         // once a fight begins; a new key, so it shows on an install that saw the old hints
         if (g_first_person && g_settings.gestures && s_play_for > 8.0) {
-            g_menu.hint("hint_hands_063", "Your hands are his. Grip is always a fist: just punch, at who you want to hit. "
-                        "In a fight, pull a trigger with that hand open to web who you point at.", now);
+            g_menu.hint("hint_hands_063", "Your hands are his. Grip is a fist: just punch, at who you want to hit (outside "
+                        "a fight, a hand on or near a wall holds on instead). In a fight, pull a trigger with that hand open to "
+                        "web who you point at.", now);  // (0.6.8, move47: on or near a wall)
+        }
+        if (g_settings.gestures && g_settings.web_taps && g_fight.ends > 0) {  // 0.6.9 (inputs O): after his first fight
+            g_menu.hint("hint_web_taps_069", "In a fight, tap a trigger with that hand open, as fast as you like: each tap is a web "
+                        "at the one you point at, from either hand. Right after a punch lands it is a web combo; held, it webs "
+                        "up the stunned.", now);
+        }
+        // 0.6.5: the rest of what he can do, each once he has done what comes before it (a fight's, after the fight)
+        static double s_air_for = 0;
+        if (g_body_state == kMoveAir || g_body_state == kMoveSwinging) s_air_for += fi.frame_seconds;
+        if (g_settings.air_flip && s_air_for > 25.0) {
+            g_menu.hint("hint_flip_065", "In the air, hold A and flick the stick: forward a front flip, back a back flip, left "
+                        "or right a side flip, a diagonal a twirl. Keep A held and flick again to chain them.", now);
+        }
+        if (g_physics_on && g_teach.swings >= 5) {
+            g_menu.hint("hint_web_climb_065", "Climb your web: close your other hand round it (the grip) and pull, hand over "
+                        "hand. Either hand keeps hold when the other lets go.", now);
+        }
+        if (g_teach.sided) {
+            g_menu.hint("hint_side_065", "Feel where it comes from (VR options, Hands and haptics): a buzz in one hand is a "
+                        "blow coming from that side; two quick pulses in both, from behind.", now);
+        }
+        if (hit_stop_froze()) {  // (the game did it: it may refuse, in another slow motion)
+            g_menu.hint("hint_hit_stop_065", "Hit-stop (VR options, Controls): punch hard and the world freezes for a split "
+                        "second as the blow lands.", now);
         }
     }
     if (g_first_person) {
@@ -4149,6 +7680,8 @@ void j_step(JNIEnv* env, jclass cls) {
     const PhoneSpec phone_spec_here = phone_spec_now();
     const Pose phone_at = phone_body ? phone_hold_pose(fi.hand_grip[phone_hand], phone_hand == 0, phone_spec_here) : Pose{};
     const Pose phone_glass = phone_glass_pose(phone_at, phone_spec_here);
+    // 0.6.5: the game's menu over the upright phone, its own shape (the glass shows its card, phone_card_frame)
+    const Pose phone_menu_at = phone_game_pose(phone_at, phone_spec_here, kPhoneGameWidth, phone_game_aspect());
     const bool play_menu = menus && g_played && !g_big_screen && !phone && fi.views_valid;
     if (!play_menu) g_menu_placed = false;
     if (!phone && g_phone_drag) {
@@ -4173,13 +7706,18 @@ void j_step(JNIEnv* env, jclass cls) {
     const bool cine_screen = cine.screen && !phone && fi.views_valid;
     // (0.6.4: the game's menu on the phone's glass, its own layer there: sharp; the flat 0.6.3 picture in the hand only if
     // the phone's drawing failed)
-    const Pose screen = phone ? (phone_body ? phone_glass : phone_pose(fi, phone_hand))
+    const Pose screen = phone ? (phone_body ? phone_menu_at : phone_pose(fi, phone_hand))
                         : cine_screen ? cutscene_pose(fi.head)
                         : play_menu && !cine.screen ? menu_pose(fi.head, now, dt)
                         : screen_pose();
-    const float screen_w = phone ? (phone_body ? phone_spec_here.screen_w : g_settings.phone_width) : g_settings.screen_width;
+    const float screen_w = phone ? (phone_body ? kPhoneGameWidth : g_settings.phone_width) : g_settings.screen_width;
     const float screen_h = cutscene_screen_height(screen_w, glx::game_width(), glx::game_height(),
                                                   cine_screen && kCutsceneWide);
+    // 0.6.9 (menus G, xr/stage.h): where the game's 2D is on the screen (not the phone's glass), the screen curved about
+    // the eyes (the Big screen distance its radius), as the headset will be given it (panel.curve below)
+    g_curve_now = !three_d && !phone && g_settings.screen_curve && g_headset->curves_screen()
+                      ? quest::curved_screen(screen, screen_w, screen_h, g_settings.screen_distance)
+                      : quest::CurvedScreen{};
     quest::PointerLayers layers;
     bool pointer_trigger = false;
     MotionEvents mev;
@@ -4193,41 +7731,140 @@ void j_step(JNIEnv* env, jclass cls) {
         g_own_yaw_set = true;
     }
     for (int h = 0; h < 2; h++) g_floor[h][3] = Floor{};  // (the Spider-Sense's buzz: set again below while it lasts)
+    // 0.6.6 (qte.h): the game's tap circles, pull bars and shoot bar up now (read alone, game_events.h hud_taps). While one is
+    // up the hands and triggers answer it (L1, R1, A: motion.cpp), so the pointer touches nothing then: a trigger pulled at
+    // the panel would touch a circle before its time, which the game counts as a fail
+    const TapSeen taps_now = menus || g_opts_shown ? TapSeen{} : hud_taps();
+    const bool taps_up = taps_now.kind != kTapNone;
+    // 0.6.6 what else the game waits for from its pad in play (pad_asks.h). In its photo mode a trigger is the shutter: the
+    // pointer touches nothing then either
+    const PadAsks asks_now = play_3d && !g_opts_shown ? pad_asks() : PadAsks{};
+    g_menu.card_up(game_card_up(asks_now));  // session 62 (item T): no hint pops up over one of the game's own cards
+    const bool mail_up = game_screen_told();
+    if (mail_up) g_menu.hint("hint_mail_066", "Mail: push the right stick left or right for the one before and the next, or point at the arrows.", now);  // 0.6.6 (motion.cpp: the flick)
+    const bool hud_ptr_was = g_ptr_hud_3d_was;  // 0.6.8 (move44): the HUD pointer in 3D play last frame
+    g_ptr_hud_3d_was = false;                   // (set again below while it is)
+    const bool ptr_menu_was = g_ptr_menu_was;   // 0.6.9 (inputs B): the pointer in a menu or on a screen last frame
+    g_ptr_menu_was = false;                     // (set again below while it is)
+    bool ptr_now = false;                       // 0.6.9 (inputs A): pointer() ran this frame (its dot and press are now)
+    // 1.0.0 (hud74): the cutscene's Skip button, before the pointer (its ray and presses in a cutscene are the button's)
+    if (!g_cine_3d) skip_button_frame(fi, false, cine.screen, screen, screen_w, screen_h, now, dt);
+    else skip_button_frame(fi, g_hud_last_valid, false, g_hud_last, g_hud_last_w, g_hud_last_h, now, dt);
     if (fi.focused && g_opts_shown) {
+        g_scene_key.step(true, 0);  // 0.6.9 (inputs B): nothing goes to the game: the first frame back is a change
         options_frame(env, fi, now, layers);  // the game gets nothing (release_all as they opened)
+        combat_speed_frame(0, false, false);
+        combat_web_frame(false, false, false, false);  // 0.6.9 (inputs O)
         set_swing_anchor(false, nullptr);
         swing_drive_set(DriveAsk{});
+        climb_off();  // 0.6.5
     } else if (fi.focused) {
-        if (!three_d && !cine_wait && fi.views_valid) {
+        if (!three_d && !cine_wait && fi.views_valid && !taps_up) {
             g_pointer_lock = phone ? poke_hand : -1;
+            // 0.6.9 (inputs B): a trigger held as the pointer comes (a menu the game opened while he swung, a cutscene on the
+            // screen, the VR options just closed) is no touch until let go, as the HUD pointer's in play (0.6.8)
+            if (!ptr_menu_was) {
+                for (int h = 0; h < 2; h++) {
+                    g_ptr_stale[h] = (h == 0 ? fi.controls.left_trigger : fi.controls.right_trigger) > 0.35f;
+                    if (g_ptr_stale[h] && ++g_ptr_stale_kept <= 30) {
+                        LOGI("vr: the pointer came on a menu or a screen with the %s trigger held: no touch until it is let go",
+                             h == 0 ? "left" : "right");
+                    }
+                }
+            }
+            g_ptr_menu_was = true;
             const bool poking = phone && poke(env, fi, poke_hand, screen, screen_w, screen_h, layers);
             if (phone && !poking) phone_stick(env, fi, dt);
             if (!poking) {
                 pointer_trigger = pointer(env, fi, screen, screen_w, screen_h, layers);
+                ptr_now = true;
             } else {
                 pointer_trigger = true;
             }
-        } else if (three_d && fi.views_valid && (engine_camera_play_held() || g_cine_3d) && g_hud_last_valid &&
-                   g_hud_last_w > 0 && g_hud_last_h > 0) {
+        } else if (three_d && fi.views_valid && (engine_camera_play_held() || g_cine_3d || (asks_now.dialog && !player_fighting())) &&
+                   g_hud_last_valid && g_hud_last_w > 0 && g_hud_last_h > 0 &&
+                   HudRayGate::allow_held(player_fighting(), g_cine_3d, game_card_up(asks_now)) &&
+                   asks_now.tutorial == kTutNone && !asks_now.photo && !taps_up) {
+            // 0.6.7 (tuto41): not while a tutorial step waits for the hands (pad_asks.h TutorialWants: Tutorial_Fly's jump and
+            // swing, Tutorial_Move's and the sky fight's blows, web and dodge): its HUD buttons are the pad's, a tap there is
+            // nothing, and the trigger is what the step asks (motion.cpp). Session 41: the pointer took his every trigger in
+            // Tutorial_Fly's fall and the card stayed.
+            // 0.6.6: and while someone in a quest talks (a line goes on only as it is touched, or A)
+            // (0.6.9, inputs O: not in a fight: there the triggers are his webs, and A goes on with the line)
             // 0.6.2: and through a cutscene around him: its Skip and the game's taps on the HUD panel
             // 0.6.1 (session 19): the game holds its play for a pop-up of its HUD (a tutorial's card, a prompt, a
             // confirm box) and waits for a tap: the pointer works on the HUD panel then (the game stands still, so its
             // trigger is no jump or web). 0.6.0 had no pointer in play: such a card could not be tapped.
             g_pointer_lock = -1;
-            pointer_trigger = pointer(env, fi, g_hud_last, g_hud_last_w, g_hud_last_h, layers);
-            g_poke_down = false;
-            static long s_hud_taps_logged = 0;
-            if (pointer_trigger && g_on_screen && s_hud_taps_logged < 20) {
-                s_hud_taps_logged++;
-                LOGI("vr: a tap on the HUD %s (the pointer on its panel)",
-                     g_cine_3d ? "in a cutscene around him" : "while the game holds its play");
+            // 0.6.8 (move44, menu_guard.h): a trigger held as the pointer comes (his swing, a web, the tutorial's R2) is no
+            // touch until let go (logs_14 66.768: the tutorial's R2 still held became 8 touches of the HUD), and it stays
+            // the game's meanwhile; no touch begins on the minimap (the pause)
+            if (!hud_ptr_was) {
+                for (int h = 0; h < 2; h++) {
+                    g_ptr_stale[h] = (h == 0 ? fi.controls.left_trigger : fi.controls.right_trigger) > 0.35f;
+                    if (g_ptr_stale[h] && ++g_ptr_stale_kept <= 30) {
+                        LOGI("vr: the HUD pointer came in play with the %s trigger held: no touch until it is let go",
+                             h == 0 ? "left" : "right");
+                    }
+                }
             }
+            g_ptr_hud_3d_was = true;
+            g_ptr_hud_3d = true;
+            pointer_trigger = pointer(env, fi, g_hud_last, g_hud_last_w, g_hud_last_h, layers);
+            // 0.6.11 (v68): its ray and dot only once it has been in play a moment, never from a hand whose trigger was held
+            // as it came (a card's end: the game holds its play a moment more while he already shoots a web)
+            if (!g_hud_ray.shown(!hud_ptr_was, g_ptr_stale[g_pointer_lock >= 0 ? g_pointer_lock : g_pointer_hand], now)) {
+                layers.beam = layers.dot = false;
+                if (++g_hud_ray_held == 1) {
+                    LOGI("vr: 0.6.11 the HUD pointer's ray not drawn in its first %.2f s in play, nor from a hand whose trigger "
+                         "was held as it came (its touch as before)", HudRayGate::kSettle);
+                }
+            }
+            ptr_now = true;
+            g_ptr_hud_3d = false;
+            g_poke_down = false;
         } else {
             touch_release(env);
             g_poke_down = false;
         }
+        // 0.6.9 (inputs A, input_guard.h CineSkip): the cutscene's Skip is the game's pad Start prompt, which a touch does not
+        // take (logs 17 43.253-46.094: 7 pulls on it, the cutscene played on): in a cutscene (around him or on the screen) a
+        // fresh pull with the dot on the panel is the game's Start too (kSkipStart, a Menu tap's way), the touch as ever. One
+        // pull one Start; one held as the cutscene began is none until let go. Each logged, and 0.5 s on whether it ended.
+        {
+            SkipIn si;
+            si.now = now;
+            si.cutscene = (g_cine_3d || cine.screen) && !taps_up;
+            // (1.0.0, hud74: only at the button, and only where the game has one; no word of it: anywhere on the panel)
+            si.on_panel = ptr_now && (g_skip_known ? g_skip_rules && g_skip_button.takes(g_pointer_hand, g_skip_in)
+                                                   : g_on_screen);
+            si.press = ptr_now && pointer_trigger;
+            si.u = g_ptr_u;
+            si.v = g_ptr_v;
+            const SkipOut so = g_cine_skip.update(si);
+            if (so.start) {
+                g_start_until = now + kSkipStart;
+                fi.controls.menu = true;  // (this frame too: menu_button ran before)
+                g_menu_cause.set("the trigger on the cutscene's screen (its Skip: the game's Start)", now);
+                g_presses.add(now, "Skip (Start)");
+                haptic(g_pointer_hand, 0.35f, 0.03f, kFeelMenu);
+                LOGI("1.0.0 the cutscene's Skip button: skipped (the %s trigger at it)", g_pointer_hand == 0 ? "left" : "right");
+            }
+            if (g_skip_rules && g_skip_out.alpha < 0.5f) layers.beam = layers.dot = false;  // (gone with the button)
+            if (so.pressed) {
+                LOGI("vr: a trigger in a cutscene %s at %.2f, %.2f: %s", g_cine_3d ? "around him" : "on the screen", g_ptr_u,
+                     g_ptr_v, so.start ? "the game's Start sent (its Skip)" : so.held ? "held as the cutscene began: nothing"
+                     : so.soon ? "a Start just sent: nothing" : "the dot off the panel: nothing");
+            }
+            if (so.check) {
+                LOGI("vr: 0.5 s after the Skip's Start the cutscene %s", so.ended ? "is over (skipped)"
+                     : "goes on (the game did not take Start here: not skippable, or not yet)");
+            }
+        }
         if (phone_live && g_phone_state != kPhoneGame) {
             phone_screen_frame(env, fi, phone_spec_here, phone_glass, now, layers);
+        } else if (phone && phone_body && g_phone_state == kPhoneGame && phone_screen_works()) {
+            phone_card_frame(env, fi, phone_spec_here, phone_glass, now);
         }
         // 0.6.4: what the phone keeps from the game
         quest::FrameInfo fi_play;
@@ -4236,6 +7873,30 @@ void j_step(JNIEnv* env, jclass cls) {
             fi_play = fi;
             phone_mute(fi_play.controls);
             fg = &fi_play;
+        }
+        // 0.6.5 each hand's hold on a wall, before the motion (a hand that holds is no fist; A leaves the wall)
+        climb_hands(fi, play_3d, menus, now, dt);
+        // 0.6.6 the Spider-Sense's bindings (spidey_sense.h): the sticks and the thumb rest, and what refuses them: a quick-
+        // time event up, the phone, a hand on a wall or round a web to climb it, the game holding its play (a card). With the
+        // thumb rest chosen, a push of the turn stick up or down turns nothing (RestTurnHold)
+        SpideyHow sense;
+        {
+            const bool swipe_up = !menus && !g_opts_shown && hud_qte().swipe != 0;
+            bool blocked = taps_up || swipe_up || g_phone_held || g_phone_linger || engine_camera_play_held();
+            for (int h = 0; h < 2; h++) {
+                blocked = blocked || climb_held(h) || g_take[h].on || (g_phys[h].by_grip && g_phys[h].rope.live());
+            }
+            sense.with = g_settings.spidey_sense_with;
+            sense.length = g_settings.spidey_sense_length;
+            sense.buttons = sense_buttons(fg->controls, g_settings.left_handed, blocked);
+            sense.world = play_3d;
+            sense.scene = g_cine_3d || cine.screen || cine_wait;
+            static RestTurnHold s_turn;
+            if (s_turn.update(sense.buttons, g_settings.spidey_sense && sense.with == kSenseRestStick && play_3d)) {
+                if (fg == &fi) fi_play = fi;
+                (g_settings.left_handed ? fi_play.controls.left_x : fi_play.controls.right_x) = 0;
+                fg = &fi_play;
+            }
         }
         MotionInput in;
         in.fi = fg;
@@ -4253,6 +7914,9 @@ void j_step(JNIEnv* env, jclass cls) {
         in.swinging = play_3d && g_body_state == kMoveSwinging;
         in.on_wall = play_3d && g_body_state == kMoveWall;
         in.menus = menus;
+        // 0.6.9 (inputs B, input_guard.h SceneKey): what the game shows changed (a menu, a cutscene; focus or the VR options
+        // back): every press held across it is spent until let go (motion.cpp, gamepad's PadSpent and BACK)
+        in.scene_changed = g_scene_key.step(false, (menus ? 1 : 0) | (g_cine_3d || cine.screen || cine_wait ? 2 : 0));
         in.pointer_trigger = pointer_trigger || ((!three_d || g_cine_3d) && g_on_screen);
         in.chord = qa.chord_held;
         in.combat = in_combat(now);
@@ -4268,26 +7932,116 @@ void j_step(JNIEnv* env, jclass cls) {
         // 0.6.2: the game's own combat states (0x27..0x35: report_controls; the owner's 0.6.1 fight logged types 39, 45,
         // 46): the triggers are his fists then, never the jump or the swing
         {
-            in.fighting = play_3d && player_fighting();
+            in.fighting = fight_step(play_3d, now);  // 0.6.9 (inputs O): steady through the whole fight
             g_ctl.fight_frames += in.fighting ? 1 : 0;
         }
+        // 0.6.6 the game's swipe arrow (qte.h), wherever it shows one: in play, in a scene around him, on the flat screen
+        in.qte = menus || g_opts_shown ? QteSeen{} : hud_qte();
+        // 0.6.6 its tap circles, pull bars and shoot bar (qte.h TapQte): L1 and R1 by the hand on that side, the same wherever
+        in.taps = taps_now;
+        in.asks = asks_now;
+        if (asks_now.at_known && g_first_person) {
+            const WorldFromRoom w = overlay_world();
+            for (int h = 0; h < 2; h++) {
+                if (w.valid && fi.hand_valid[h]) in.point_way[h] = room_of(w, asks_now.at) - fi.hand_aim[h].position;
+            }
+        }
+        in.mail = mail_up;
         if (play_3d) {
-            bool fin = false;
-            in.a_prompt = hud_a_prompt(fin);
-            in.finisher_prompt = fin;
+            const std::uint32_t shown = hud_a_buttons();
+            in.a_prompt = shown != 0;
+            in.finisher_prompt = ((shown >> 18) & 1u) != 0;
+            // 0.6.5 for the reach and the slingshot (reach_prompts.h): in first person, not while the phone is in his hand
+            // or its buttons are still being let go, the game holds its play (a card, a scripted scene) or shows the shot from
+            // its own camera
+            in.a_buttons = g_first_person && !g_phone_held && !g_phone_linger && !engine_camera_play_held() && !g_at_game_cam
+                               ? shown : 0;
         }
         for (int h = 0; h < 2; h++) {  // 0.6.4 Physics: the webs as the last frame left them
             const PhysWeb& p = g_phys[h];
             in.web_held[h] = p.rope.state == RopeState::kHeld;
             in.web_cut[h] = p.cut;
             in.web_down[h] = p.stood;
+            in.web_wait[h] = combat_web_waits(h);  // 0.6.9 (inputs O)
             g_phys[h].stood = false;
             if (p.by_grip && p.rope.state == RopeState::kSwinging) in.web_grip_hand = h;
             if (p.rope.holding() && fi.hand_valid[h]) in.web_dir[h] = normalize(p.rope.end() - fi.hand_grip[h].position);
         }
+        // 0.6.5 climbing (climb.h): a hand that holds a wall is no fist and shoots nothing; while a hand or a wall run has
+        // him he is on the wall for the motion (no gestures, no web of his own bears him by itself, A leaves the wall),
+        // and R2 is down while climb.h asks for the game's jump (a hold drawn down from his feet, off the wall)
+        {
+            const bool has = play_3d && (g_climb_has || g_climb_st.hanging);
+            for (int h = 0; h < 2; h++) in.climb_hand[h] = climb_held(h);
+            in.climbing = has;  // (A in a clamber: nothing)
+            in.climb_r2 = play_3d && g_climb_st.want_jump;
+            if (has) {
+                in.on_wall = true;
+                in.in_air = false;
+            }
+        }
         mev = gamepad(env, *fg, in);
         // the phone opened the VR menu this very frame: what gamepad() has just sent must not stay pushed under it
         if (g_opts_shown) release_all(env);
+        // 0.6.5 how fast his blows land (game_events.h): before the game's step, the mode (first person in play only), X and
+        // whether a tutorial step waits for a blow; then each throw, one attack each (0.6.10): a punch (not one that answers the
+        // finisher prompt: A), the X button as it goes down
+        combat_speed_frame(play_3d && g_first_person && !g_opts_shown ? g_settings.combat_speed : 0, mev.x_down,
+                           asks_now.tutorial == kTutWeb || asks_now.tutorial == kTutBlow || asks_now.tutorial == kTutDodge);
+        for (int h = 0; h < 2; h++) {
+            if (mev.punched[h] && !mev.finisher_by_punch && !in.finisher_prompt) combat_punch_thrown(h);
+        }
+        if (mev.x_button) combat_punch_thrown(combat_speed::kFromButton);
+        // 0.6.9 (inputs O, web_taps.h): the triggers' webs in a fight: each tap for the game's step below, a hold, a pull that
+        // is none. Not while a tutorial step waits for the hands: it watches the pad's B itself
+        {
+            combat_web_frame(in.fighting && g_settings.web_taps && g_settings.gestures && !g_opts_shown &&
+                                 asks_now.tutorial != kTutWeb && asks_now.tutorial != kTutBlow && asks_now.tutorial != kTutDodge,
+                             mev.b_by_gesture, mev.b_button, g_up_sign * g_yaw_sign < 0);
+            for (int h = 0; h < 2; h++) {
+                if (mev.web_tap[h]) combat_web_tap(h);
+                if (mev.tap_held[h]) combat_web_held(h);
+                if (mev.web_no[h] != 0) combat_web_refused(h, mev.web_no[h]);
+            }
+            web_taps::Taps::Drop drops[8];
+            const int nd = take_web_drops(drops, 8);
+            static long s_tap_lines = 0;
+            for (int i = 0; i < nd; i++) {
+                if (drops[i].why == web_taps::kFist || drops[i].why == web_taps::kHeld || s_tap_lines >= 200) continue;
+                s_tap_lines++;
+                LOGI("vr: a web tap of the %s trigger was no web: %s (tapped %.0f ms before; his state type %d)",
+                     drops[i].hand == 0 ? "left" : "right", web_taps::why_text(drops[i].why), drops[i].waited * 1000.0,
+                     player_move_type());
+            }
+        }
+        // 0.6.9 (inputs C/H): each punch the game never took, and why (the next log tells which blows were lost)
+        {
+            combat_speed::Waiting::Drop drops[8];
+            const int nd = take_combat_drops(drops, 8);
+            static long s_drop_lines = 0;
+            for (int i = 0; i < nd && s_drop_lines < 300; i++, s_drop_lines++) {
+                LOGI("vr: a punch never became an attack: %s (thrown %.0f ms before, the game free to take it %.0f ms of that; "
+                     "his state type %d)", combat_speed::drop_why(drops[i].why), drops[i].waited * 1000.0, drops[i].ready * 1000.0,
+                     player_move_type());
+            }
+        }
+        // 0.6.9 (inputs S): each attack of the attack button's as it begins: the throw that began it and how long that waited
+        // (the time the game was busy: his own clip after a miss or before the window, a hit taken, a dodge); 0.6.10: or none
+        {
+            combat_speed::Began begun[8];
+            const int nt = take_combat_begins(begun, 8);
+            static long s_took_lines = 0;
+            for (int i = 0; i < nt && s_took_lines < 400; i++, s_took_lines++) {
+                if (begun[i].waited >= 0) {
+                    LOGI("vr: a punch became an attack (skill %d) %.0f ms after the throw (%.0f ms of it the game busy), by %s",
+                         begun[i].skill, begun[i].waited * 1000.0, std::max(0.0, begun[i].waited - begun[i].ready) * 1000.0,
+                         combat_speed::from_text(begun[i].from));
+                } else {
+                    LOGI("vr: an attack began with no throw of his (skill %d): the game's own (his state type %d)", begun[i].skill,
+                         player_move_type());
+                }
+            }
+        }
         // 0.6.1: the web of the trigger that holds the swing leaves that hand (game_events.h set_swing_hand)
         set_swing_hand(mev.swing_hand);
         // 0.6.1 the web pull (the owner: "pull myself off the ground with a web"): a trigger pulled with the hand open
@@ -4328,32 +8082,126 @@ void j_step(JNIEnv* env, jclass cls) {
             set_web_pull(play_3d ? s_pull_until : 0.0, now);
         }
         if (mev.flip != 0) flip_begin(mev.flip, now);
-        // 0.6.4 the Spider-Sense (option spidey_sense, off by default): an open hand held at the temple
+        // 0.6.4 the Spider-Sense (option spidey_sense, on by default since 0.6.5), with the binding chosen (spidey_sense_with)
         {
-            const SpideyFrame sf = spidey_sense_frame(*fg, g_settings.spidey_sense, g_settings.spidey_sense_cooldown,
+            const SpideyFrame sf = spidey_sense_frame(*fg, g_settings.spidey_sense, g_settings.spidey_sense_cooldown, sense,
                                                       play_3d && !g_phone_held && !g_opts_shown, now);
             for (int h = 0; h < 2; h++) g_floor[h][3] = Floor{sf.amp[h], kFeelCombat};
             if (sf.silent && sf.started) port_sound(env, "spidey_sense", 0.9f);
-            if (sf.hint) {
+            if (sf.hint && sense.with == kSenseTemple) {
                 g_menu.hint("hint_sense_064", "Spider-Sense: hold an open hand still at your temple for a moment and "
                             "everything slows down.", now);
+            } else if (sf.hint && sense.with == kSenseRestStick) {
+                g_menu.hint("hint_sense_rest_066", "Spider-Sense: rest your left thumb on its thumb rest, push the right "
+                            "stick up and everything slows down (left-handed: the other way round).", now);
+            } else if (sf.hint && g_settings.left_handed) {
+                g_menu.hint("hint_sense_click_left_handed_066", "Spider-Sense (left-handed): click the right stick, short, "
+                            "and everything slows down. It works while you run or swing too.", now);
+            } else if (sf.hint) {
+                g_menu.hint("hint_sense_click_066", "Spider-Sense: click the left stick, short, and everything slows down. "
+                            "It works while you run or swing too.", now);
+            }
+            // 0.6.8 (move46): it ends at once with its seconds kept (spidey_sense.h), told as one first begins
+            if (sf.started) {
+                g_menu.hint("hint_sense_end_068", "Spider-Sense: use it again while it runs to end it at once. The seconds "
+                            "you did not use are kept for the next time.", now);
             }
         }
+        // 0.6.5 the reach for the game's buttons and the slingshot (reach_prompts.h): how, the first time each button comes up
+        // (in a fight none is there for them: the hint waits for the next time)
+        if (mev.reach.shown == kPromptInteract || mev.reach.shown == kPromptSurvey) {
+            g_menu.hint("hint_reach_065", "Where the game shows a button like this, reach an open hand out in front of you and "
+                        "hold it there a moment: you talk, help or take a look. A does the same.", now);
+        } else if (mev.reach.shown == kPromptManual) {
+            g_menu.hint("hint_reach_both_065", "This one takes both hands: reach both open hands out in front of you and hold them "
+                        "there a moment to lift, pull, carry or disarm. A does the same.", now);
+        } else if (mev.reach.shown == kPromptAction) {
+            g_menu.hint("hint_sling_065", "A launch point: hold both fists out in front of you, close together, pull them back to "
+                        "your chest fast and open them, like a slingshot. A does the same.", now);
+        }
+        // 0.6.6 the swipe arrow (qte.h): how, the first time; a tick of the hand that swept, or both; a thump as the game takes it
+        if (mev.swipe.came) {
+            g_menu.hint("hint_swipe_066", "A big arrow means swipe: sweep a hand the way it points, quickly. Leaning or ducking "
+                        "that way works too, and so does pushing the right stick there.", now);
+        }
+        if (mev.swipe.pushed) {
+            const bool one = mev.swipe.swept[0] != mev.swipe.swept[1];
+            for (int h = 0; h < 2; h++) {
+                if (!one || mev.swipe.swept[h]) clip(h, now, 0.45f, 0.02f, 0.02f, kFeelCombat);
+            }
+        }
+        if (mev.swipe.counted) {
+            for (int h = 0; h < 2; h++) clip(h, now, 0.80f, 0.04f, 0.08f, kFeelCombat);
+        }
+        // 0.6.6 the tap circles, pull bars, shoot bar (qte.h TapQte): how, the first time (outside a fight: nothing pops up in
+        // one); a tick in the hand whose circle opens its good window (both as the shoot bar's marker comes into the blue), a
+        // thump in the hand whose press the game took; a log line of each (the headset's log settles what the PC cannot)
+        {
+            const TapOut& tq = mev.taps;
+            if (tq.came && (tq.kind == kTapGroup || tq.kind == kTapTurns || tq.kind == kTapBoth)) {
+                g_menu.hint("hint_taps_066", "Circles to tap: punch toward the circle with the hand on its side, or pull that "
+                            "hand's trigger. Your hand buzzes when it is time; a tap a bit early is kept for that moment. Two at "
+                            "once: both hands.", now);
+            } else if (tq.came && tq.kind == kTapPull) {
+                g_menu.hint("hint_pull_066", "Two bars to fill: yank each hand back toward you, again and again, or pull its "
+                            "trigger again and again. Both bars full and it gives.", now);
+            } else if (tq.came && tq.kind == kTapShoot) {
+                g_menu.hint("hint_shoot_066", "Pull a trigger (or press A) as the marker runs through the blue. Both hands buzz "
+                            "as it comes in.", now);
+            }
+            for (int h = 0; h < 2; h++) {
+                if (tq.opened[h]) clip(h, now, 0.35f, 0.03f, 0.02f, kFeelCombat);
+                if (tq.shoot_in) clip(h, now, 0.35f, 0.03f, 0.02f, kFeelCombat);
+                if (tq.took[h]) clip(h, now, 0.80f, 0.04f, 0.08f, kFeelCombat);
+            }
+            static int s_tap_logs = 0;
+            if (s_tap_logs < 400 && (tq.came || tq.pressed[0] || tq.pressed[1] || tq.took[0] || tq.took[1] ||
+                                     (tq.a && !g_ctl.tap_a_was))) {
+                s_tap_logs++;
+                LOGI("qte: widget %d%s%s%s%s%s%s (L1 %d R1 %d A %d; left frame %d of %d-%d, right frame %d of %d-%d)", tq.kind,
+                     tq.came ? " up" : "", tq.pressed[0] ? " L1 pressed" : "", tq.pressed[1] ? " R1 pressed" : "",
+                     tq.took[0] ? " left taken" : "", tq.took[1] ? " right taken" : "", tq.a && !g_ctl.tap_a_was ? " A pressed" : "",
+                     tq.press[0] ? 1 : 0, tq.press[1] ? 1 : 0, tq.a ? 1 : 0, in.taps.side[0].frame, in.taps.side[0].open,
+                     in.taps.side[0].close, in.taps.side[1].frame, in.taps.side[1].open, in.taps.side[1].close);
+            }
+            g_ctl.tap_a_was = tq.a;
+        }
+        if (play_3d) pad_asks_told(in, mev, now);  // 0.6.6
         phys_webs_pulled(mev, play_3d, now);  // 0.6.4: what bears him from this step on, what is let go
+        climb_ask(*fg, mev, play_3d, now);  // 0.6.5: the holds, a throw, a jump, a web pulled off the wall
         g_ctl.a_jumps += mev.a_jumped && !g_ctl.a_was ? 1 : 0;
         g_ctl.a_was = mev.a_jumped;
+        if (mev.a_kept_off) {  // 0.6.9 (fix15): an A that would have been the game's pause (motion.cpp)
+            g_ctl.a_kept_off++;
+            g_a_kept_off_total++;
+            TVR_LOG_LIMITED(30, kInfo, "vr: 0.6.9 A held on as he %s with nothing of the game's to take it: kept from the game "
+                            "until let go (its A there is a tap on the HUD's minimap: the pause menu by accident)",
+                            g_body_state == kMoveWall || in.climbing ? "is on a wall" : "landed or plays on his feet");
+        }
         g_ctl.finisher_punches += mev.finisher_by_punch ? 1 : 0;
         g_ctl.a_prompt_frames += in.a_prompt ? 1 : 0;
         g_ctl.finisher_frames += in.finisher_prompt ? 1 : 0;
         g_ctl.air_frames += in.in_air ? 1 : 0;
+        {
+            const ReachOut& r = mev.reach;
+            if (r.reached[0] && r.reached[1]) g_ctl.reach_two++;
+            else if (r.reached[0] || r.reached[1]) g_ctl.reach_one++;
+            g_ctl.slung += r.slung ? 1 : 0;
+            g_ctl.sling_aimed += r.sling_aimed ? 1 : 0;
+            g_ctl.sling_drawn += r.sling_drawn ? 1 : 0;
+            if (r.shown >= 0) g_ctl.reach_frames[r.shown == kPromptAction ? 2 : r.shown == kPromptManual ? 1 : 0]++;
+            for (int i = 0; i < 6; i++) g_ctl.reach_why[i] += ((r.why[0] >> i) & 1) + ((r.why[1] >> i) & 1);
+        }
         // 0.5.3: what the body did, for the 10 s log
         for (int h = 0; h < 2; h++) {
             g_gest.punches += mev.punched[h] ? 1 : 0;
-            if (mev.punched[h] && std::isfinite(mev.punch_peak[h])) {
-                const double pk = mev.punch_peak[h];
-                g_gest.peak_least = g_gest.peak_sum == 0 ? pk : std::min(g_gest.peak_least, pk);
+            // (0.6.5: as the fist stops, with the stroke's whole peak: a punch_early press goes before its peak)
+            if (mev.stroke_done[h] && std::isfinite(mev.stroke_peak[h])) {
+                const double pk = mev.stroke_peak[h];
+                g_gest.peak_least = g_gest.peaks == 0 ? pk : std::min(g_gest.peak_least, pk);
                 g_gest.peak_sum += pk;
                 g_gest.peak_most = std::max(g_gest.peak_most, pk);
+                g_gest.peaks++;
             }
             g_gest.thwips += mev.thwipped[h] ? 1 : 0;
             g_gest.counters += mev.countered[h] ? 1 : 0;
@@ -4367,9 +8215,13 @@ void j_step(JNIEnv* env, jclass cls) {
         }
     } else {
         release_all(env);
+        g_scene_key.step(true, 0);  // 0.6.9 (inputs B): unfocused: the first frame back is a change
         g_poke_down = false;
+        combat_speed_frame(0, false, false);
+        combat_web_frame(false, false, false, false);  // 0.6.9 (inputs O)
         set_swing_anchor(false, nullptr);
         swing_drive_set(DriveAsk{});
+        climb_off();  // 0.6.5
     }
     mark("vr: the eyes' matrices");
     // the eyes' matrices: from the last frame's camera now, from this frame's as soon as its draws show it
@@ -4381,18 +8233,46 @@ void j_step(JNIEnv* env, jclass cls) {
     step_hand_poses(fi, mev, play_3d, now, dt);
     for (int h = 0; h < 2; h++) {
         g_frame_hand[h] = hand_input(fi, h);
-        if (play_3d && g_settings.hand_touch) g_overlay.touch_adjust(h, g_frame_hand[h]);
-        // a fist stays a fist against a wall, a web hand keeps its web (the hand itself still stops there)
-        if (g_motion.fist(h) || g_hand_pose[h].web != WebHand::kNone) {
-            std::copy(g_hand_pose[h].curl, g_hand_pose[h].curl + 5, g_frame_hand[h].curl);
+        // (0.6.5: a hand on a hold is the world's: the touch asks no surface of it, climb_draw puts it there)
+        if (play_3d && g_settings.hand_touch) g_overlay.touch_adjust(h, g_frame_hand[h], dt, climb_held(h));
+        // 0.6.9 (inputs I; the owner: "make it so the finger actually touches/collides with the screen"): the poking hand's
+        // first finger stops ON the phone's glass, drawn on it and never through it (PhoneFingerStop); its touch is the
+        // tracked finger's (phone_finger)
+        if (h == poke_hand) {
+            if (phone_body && (phone_live || phone) && g_frame_hand[h].valid) {
+                const float curl = h == 0 ? fi.controls.left_trigger : fi.controls.right_trigger;
+                const float size = std::clamp(100.0f / std::max(1e-3f, g_settings.world_scale), 0.5f, 2.0f);
+                const float out = g_phone_finger_stop.step(phone_glass, phone_spec_here,
+                                                           index_tip(g_frame_hand[h].grip, h == 0, curl, size));
+                if (out > 0.0f) {
+                    g_frame_hand[h].grip.position =
+                        g_frame_hand[h].grip.position + quest::rotate(phone_glass.orientation, Vec3{0, 0, 1}) * out;
+                    g_phone_stopped_frames++;
+                }
+            } else {
+                g_phone_finger_stop.front = false;
+            }
         }
+        // a fist stays a fist against a wall, a web hand keeps its web (the hand itself still stops there), and (0.6.5) a
+        // thwip its thwip, and a hand on a hold its hold
+        const bool own = g_motion.fist(h) || g_hand_pose[h].web != WebHand::kNone || g_hand_pose[h].thwip > 0.0f ||
+                         climb_held(h);
+        g_own_fingers[h].step(own, g_hand_pose[h].curl, g_frame_hand[h].curl, dt);
+    }
+    g_phone_cast_on=g_settings.phone_shadow && phone_body && three_d && g_first_person && !g_opts_shown;
+    glx::phone_corners(nullptr);
+    if (g_phone_cast_on) {
+        g_phone_cast_pose=relative_to_anchor(phone_at);
+        g_phone_cast_spec=phone_spec_here;
     }
     g_frame_hands_valid = true;
     if (three_d) {
         for (int e = 0; e < 2; e++) {
             g_frame_rel[e] = relative_to_anchor(fi.eye[e]);
             std::copy(fi.fov[e], fi.fov[e] + 4, g_frame_fov[e]);
+            if (e == 1) keep_eye_fov(fi);
         }
+        step_spare(fi);  // 0.6.6: what the pictures have to spare, before the plan
         step_chest(fi, dt);  // 0.6.1: the player's chest (his body turns toward it), before the plan and the IK's targets
         // the HUD's place this frame, before the plan (the markers on it) and the panel (shown there)
         g_hud_last = hud_pose(fi.head, fi.frame_seconds, in_combat(now));
@@ -4402,16 +8282,34 @@ void j_step(JNIEnv* env, jclass cls) {
         g_hud_last_valid = true;
         minimap_frame(fi, now);  // 0.6.1 the minimap: the objective, the HUD disc's fade, the wrist's glance
         flip_frame(now, g_body_state == kMoveAir || g_body_state == kMoveSwinging);
+        // 0.6.5 this frame from the phone's selfie lens (asked for at the end of the last: selfie_schedule)
+        g_selfie_now = g_selfie_next && !g_cine_3d && selfie_possible() && phone_live && g_phone_camera &&
+                       g_phone_selfie && g_phone_state == kPhoneUi;
+        if (g_selfie_now) g_selfie_lens = phone_front_lens(phone_at, phone_spec_here);
+        // 0.6.9 (selfie_live): a held frame asked for as a seed is one (without him); else the lens live in the eyes' frame
+        g_selfie_seed = g_selfie_now && g_selfie_seed_next;
+        g_selfie_live = !g_selfie_now && !g_cine_3d && selfie_possible() && phone_live && g_phone_camera && g_phone_selfie &&
+                        g_phone_state == kPhoneUi && selfie_live_way(now);
+        if (g_selfie_live) g_selfie_lens = phone_front_lens(phone_at, phone_spec_here);
+        g_planned_lens.ok = false;
         if (g_cine_3d) plan_cutscene();  // 0.6.2: the engine's camera hung at the cutscene's
         else plan_camera(g_first_person && g_own_yaw_set);
         plan_aim(mev, g_first_person && g_own_yaw_set);
         corr_from_camera(cam, corr);
+        corr_before_draws(cam, corr);  // 0.6.6: for the draws before this frame's camera is seen
     } else {
         engine_camera_plan(CamPlan{}, g_frames);  // the hook leaves the camera as the game has it (its frame current)
         combat_aim(nullptr, g_frames);
         g_chest.reset();  // the chest begins again at the head's yaw
         g_chest_valid = false;
-        glx::set_fade(false, 0, 0);
+        glx::set_fade(false, nullptr);
+        glx::set_lens_ball(false, nullptr);  // 0.6.9 (fix15)
+        glx::set_low_fade(false, nullptr, nullptr);
+        {
+            const float none[3] = {0, 0, 0};
+            glx::set_hide_sphere(false, none, 0);
+            glx::set_head_follow(false, 0);
+        }
         glx::skin::set_targets(glx::skin::Targets{});
         g_last_targets = glx::skin::Targets{};
     }
@@ -4420,6 +8318,9 @@ void j_step(JNIEnv* env, jclass cls) {
     g_warp_on = three_d && !phone_live && g_settings.eye_test == 0 && g_headset->makes_frames() &&
                 g_warp.wanted(g_settings.space_warp, three_d, now, g_headset->last_work_seconds(),
                               g_headset->display_refresh() > 1.0f ? 1.0 / g_headset->display_refresh() : 1.0 / 72.0);
+    // 0.6.9 (warpobj): the GL layer keeps this frame's draws of cars and people only when its motion goes to the headset
+    // (g_warp.frame below) and the option is on; else it looks at none (0.6.8's way: no work while smoother motion stands by)
+    glx::set_warp_objects(g_settings.warp_objects && g_warp_on);
     {
         WebLine line;  // (0.6.3: a web out: hidden behind what is nearer in each eye)
         const bool web = play_3d && (engine_camera_web_line(0, line) || engine_camera_web_line(1, line) ||
@@ -4427,14 +8328,53 @@ void j_step(JNIEnv* env, jclass cls) {
         glx::set_want_depth(!three_d ? 0 : g_warp_on || web || phone_live ? 2 : g_settings.hand_touch && play_3d ? 1 : 0);
     }
     glx::set_share_passes(g_settings.shared_shadows);
+    glx::set_shadow_quality(g_settings.shadow_quality);  // 1.0.0 (shad74): from this frame on (the "gl: 1.0.0 the sun's" lines)
     if (three_d) update_foveation(fi, now);
     crash::set_phase("gl: the frame's start (the eyes' targets)");
+    g_selfie_now = g_selfie_now && three_d;
+    g_selfie_next = false;
+    g_selfie_seed = g_selfie_seed && g_selfie_now;  // 0.6.9 (selfie_live)
+    g_selfie_seed_next = false;
+    g_selfie_live = g_selfie_live && three_d;
+    glx::hold_without_him(g_selfie_seed);  // 0.6.9 (selfie_live: the backdrop's seed: his own draws left out)
+    glx::hold_eyes(g_selfie_now);  // 0.6.5 (the eyes keep the last frame's pictures)
     glx::begin_frame(three_d ? glx::Mode::kStereo : glx::Mode::kFlat, corr[0], corr[1]);
+    g_gl_frame_open = true;  // 0.6.9 (selfie_live)
+    // 0.6.5 what the hooks do for the two fight options in this step (both on by default): look where a warning or a blow
+    // comes from (haptic_direction: first person), freeze the world on a hard punch (hit_stop)
+    threat_watch(g_settings.haptic_direction && play_3d && g_first_person);
+    {  // 0.6.10 (web_sound.h, the owner's point 6): his webs out sounded as they left the hand: the game's swing copy is left out
+        static web_sound::Copies s_copies;
+        const bool live[2] = {g_phys[0].rope.live(), g_phys[1].rope.live()};
+        const bool sounded[2] = {g_phys[0].sounded, g_phys[1].sounded};
+        const bool copies = s_copies.frame(live, sounded, now);
+        web_sound_copies(play_3d && g_first_person && g_physics_on && copies);
+    }
+    hit_stop_allow(g_settings.hit_stop && play_3d && !g_opts_shown);
+    event_feel_watch(g_settings.haptic_events && g_settings.haptics && g_first_person);  // 0.6.5 the game's sounds
+    set_game_code_fast(g_settings.game_code_fast);  // 0.6.10 (opt65): the game's UI search by the port (ui_search.h)
     const double t_step0 = now_seconds();
     game_step(env, cls);
     const double t_step1 = now_seconds();
     g_t_step += (t_step1 - t_step0) * 1000.0;
     g_t_frames++;
+    // 0.6.5: first person hung at the game's camera this frame (a far shot), or back from it: a fade, not a jump
+    {
+        static bool s_far = false;
+        const bool far_now = play_3d && g_first_person && g_at_game_cam;
+        if (far_now) {
+            g_far_last = g_frames;
+            g_far_frames++;
+        }
+        if (far_now != s_far) {
+            g_blink = 1.0f + dt / 0.12f;  // (black on this frame, then the snap turn's fade)
+            if (far_now) g_far_shots++;
+            TVR_LOG_LIMITED(20, kInfo, "vr: %s", far_now
+                ? "the game's camera is far from him: its shot around you, with the eyes' whole view drawn"
+                : "the game's camera is back at him: first person");
+        }
+        s_far = far_now;
+    }
     // 0.6.2 a cutscene around him: its camera this step (the hook kept the game's own): a jump of its place or forward is
     // a camera cut. The view went with it in this same frame (the hook maps with this step's camera); for smoother
     // motion it is a cut (a new anchor serial: no frame made across it). Counted for the log.
@@ -4449,14 +8389,17 @@ void j_step(JNIEnv* env, jclass cls) {
         len = std::sqrt(len);
         if (gc.valid && gc.frame == g_frames && len > 1e-6f && std::isfinite(len)) {
             for (float& v : fwd) v /= len;
-            if (g_cine_last_valid) {
-                float moved = 0, c = 0;
+            if (!g_cine_last_valid) {
+                g_cine_dolly = {};
+            } else {
+                float step[3], moved = 0, c = 0;
                 for (int i = 0; i < 3; i++) {
-                    moved += (gc.pos[i] - g_cine_last_pos[i]) * (gc.pos[i] - g_cine_last_pos[i]);
+                    step[i] = (gc.pos[i] - g_cine_last_pos[i]) / std::max(1e-3f, g_settings.world_scale);
+                    moved += step[i]*step[i];
                     c += fwd[i] * g_cine_last_fwd[i];
                 }
-                moved = std::sqrt(moved) / std::max(1e-3f, g_settings.world_scale);
-                if (moved > kCineCutMetres || c < kCineCutCos) {
+                if (g_cine_dolly.cut(step, c)) {
+                    moved = std::sqrt(moved);
                     g_cine_cuts++;
                     g_cine_cuts_all++;
                     g_anchor_serial++;
@@ -4468,6 +8411,8 @@ void j_step(JNIEnv* env, jclass cls) {
             std::copy(gc.pos, gc.pos + 3, g_cine_last_pos);
             std::copy(fwd, fwd + 3, g_cine_last_fwd);
             g_cine_last_valid = true;
+        } else {
+            g_cine_dolly = {};
         }
         static bool s_told = false;
         if (!s_told && g_frame_owned) {
@@ -4510,7 +8455,25 @@ void j_step(JNIEnv* env, jclass cls) {
     const CivilianEvents cev = civilians_frame(civ_input(now));
     crash::set_phase("gl: the frame's end (the right eye's replay)");
     const glx::FrameResult res = glx::end_frame();
+    g_gl_frame_open = false;  // 0.6.9 (selfie_live)
+    // 0.6.6: the camera of this frame (the depth copies' and the pictures'), and the plan it was made from (EarlyLens: a
+    // frame from the selfie lens leaves the last one, as glx::camera() does; a step with no plan of the hook's: none)
+    const glx::Camera seen = glx::camera();
+    // 0.6.10 (menu_guard.h MenuCard): is there still a menu of the game's on its picture? (its play flag read again: the
+    // step may have ended it; only where that step drew the world too: a loading's picture goes on)
+    const bool card_menu = !three_d && !g_big_screen && (phone || play_menu);
+    const bool card_play = card_menu && seen.valid && (!cam.valid || seen.frame != cam.frame) &&
+                           static_bool(env, g_gl_activity, g_fid_action, false);
+    const MenuCardShow card = g_menu_card.step(card_menu, card_play, res.flat_ui_draws, now);
+    if (seen.valid && (!cam.valid || seen.frame != cam.frame)) g_lens_seen = three_d ? g_planned_lens : LensPlan{};
+    // 0.6.5 a frame from the selfie lens: its picture to the phone, the eyes' left picture back
+    const bool selfie_frame = g_selfie_now;
+    if (selfie_frame) selfie_frame_end(env);
+    selfie_live_end(now);  // 0.6.9 (selfie_live: the lens's live picture to the Camera's)
+    g_selfie_live = g_selfie_seed = false;
+    g_selfie_now = false;
     g_t_end += (now_seconds() - t_step1) * 1000.0;
+    if (g_t_ms.size() < 4096) g_t_ms.push_back(static_cast<float>((now_seconds() - t_step0) * 1000.0));  // 0.6.9
     crash::set_phase("vr: haptics and comfort");
     if (res.replayed && res.replay_errors > 0) {
         if (++g_replay_error_frames >= 90) {
@@ -4529,22 +8492,27 @@ void j_step(JNIEnv* env, jclass cls) {
         g_gc.sense += ev.spider_sense;
         g_gc.landings += ev.landings;
         g_gc.swing_webs += ev.swing_webs;
+        g_ps.sound_left_out += ev.web_sounds_left_out;  // 0.6.10
         g_gc.shots[0] += ev.shots[0];
         g_gc.shots[1] += ev.shots[1];
         g_gc.heavy += ev.heavy_punches;
         g_gc.counters += ev.counters;
         g_gc.steps += ev.steps;
         if (ev.aimed_id >= 0 && ev.aimed_hand >= 0 && ev.aimed_hand < 2) g_gc.aimed[ev.aimed_hand]++;
-        if (ev.hits_given > 0 && g_gc_strike_at >= 0 && now - g_gc_strike_at <= 1.0) {
-            const double ms = (now - g_gc_strike_at) * 1000.0;
+        // (0.6.5: this frame's strikes first: the game's step ran after them, and with combat_speed the blow may land
+        // in that very step)
+        for (int h = 0; h < 2; h++) {
+            if (mev.punched[h] || mev.thwipped[h]) {
+                g_gc.strikes++;
+                g_gc_strikes.push(now);
+            }
+        }
+        g_gc_strikes.drop_before(now - 1.0);
+        if (ev.hits_given > 0 && g_gc_strikes.n > 0) {
+            const double ms = (now - g_gc_strikes.pop()) * 1000.0;
             g_gc.strikes_landed++;
             g_gc.land_ms_sum += ms;
             g_gc.land_ms_most = std::max(g_gc.land_ms_most, ms);
-            g_gc_strike_at = -1;
-        }
-        if (mev.punched[0] || mev.punched[1] || mev.thwipped[0] || mev.thwipped[1]) {
-            g_gc.strikes++;
-            g_gc_strike_at = now;
         }
     }
     // his animation events (game_events.cpp 0x2f1f38): felt as they happen in the animation
@@ -4566,14 +8534,25 @@ void j_step(JNIEnv* env, jclass cls) {
         if (ev.swing_webs > 0) {  // the swing's web leaves his hand: the hand that holds the swing
             const int h = mev.swing_hand >= 0 ? mev.swing_hand : g_last_swing_hand;
             if (h >= 0) clip(h, now, 0.7f, 0.04f, 0.06f, kFeelSwing);
+            thwip_shown(h, now);  // 0.6.5 (seen from the next frame's poses)
         }
         // the web shot leaves his hand: felt in the hand the player thwipped with (within 0.6 s), else the player's hand
         // that is his shooting one (the world's mirror swaps them)
         const bool mirrored = g_up_sign * g_yaw_sign < 0;
         for (int k = 0; k < 2; k++) {
             if (ev.shots[k] <= 0) continue;
-            const int h = s_thwip_hand >= 0 && now - s_thwip_at < 0.6 ? s_thwip_hand : mirrored ? 1 - k : k;
-            clip(h, now, 0.5f, 0.03f, 0.05f);
+            // (0.6.9, inputs O: a fight's web ball leaves the hand that tapped: felt there, a short kick each)
+            const int side = mirrored ? 1 - k : k;
+            const int h = ev.web_balls[side] > 0 ? side : s_thwip_hand >= 0 && now - s_thwip_at < 0.6 ? s_thwip_hand : side;
+            if (ev.web_balls[side] > 0) {
+                clip(h, now, 0.6f, 0.02f, 0.05f);
+                g_web_balls_felt[h] += ev.web_balls[side];
+            } else {
+                clip(h, now, 0.5f, 0.03f, 0.05f);
+            }
+            // 0.6.5 the thwip on the hand the web leaves (his own: engine_camera_web_hook starts it at that palm), from
+            // the next frame's poses: a web shot, a web ball (combatshoot*, combatsealballshoot*)
+            thwip_shown(mirrored ? 1 - k : k, now);
         }
         if (ev.heavy_punches > 0 && g_strike_hand >= 0 && now - g_strike_time < 1.5)
             clip(g_strike_hand, now, 1.0f, 0.10f, 0.20f);  // a finisher's heavy blow
@@ -4594,6 +8573,24 @@ void j_step(JNIEnv* env, jclass cls) {
             s_strike_peak = mev.punched[h] ? mev.punch_peak[h] : 0.0f;
         }
     }
+    // 0.6.5 a punch that went to the game as it counted (punch_early) is still speeding up: its stroke's peak so far
+    if (g_strike_hand >= 0 && g_strike_hand < 2 && mev.stroke_peak[g_strike_hand] > s_strike_peak) {
+        s_strike_peak = mev.stroke_peak[g_strike_hand];
+    }
+    // 0.6.5 the hit-stop (option hit_stop): a punch felt hard in the hand, as it lands, freezes the world for a split second
+    // (hit_stop.h; once a punch; the game's next step does it)
+    {
+        static HitStopPunches s_stops;
+        PunchNow p;
+        p.on = g_settings.hit_stop && play_3d && !g_opts_shown;
+        p.landed = ev.hits_given > 0;
+        p.hand = g_strike_hand;
+        p.thrown = g_strike_time;
+        p.peak = s_strike_peak;
+        if (s_stops.frame(p, now)) {
+            hit_stop_ask();
+        }
+    }
     // a fight: from a blow given or taken, or the spider-sense warning, for 8 s after the last
     if (ev.hits_given > 0 || ev.hits_taken > 0 || ev.spider_sense > 0) {
         g_combat_until = now + 8.0;
@@ -4601,37 +8598,99 @@ void j_step(JNIEnv* env, jclass cls) {
     // (each at most so often: a hook the game calls many times for one blow, or every frame in a hazard, is one
     // clip, not a buzz)
     static double s_given_at = -1, s_taken_at = -1;
+    // 0.6.5 a blow that landed while its fist was still speeding up (punch_early): felt hard once the stroke's peak gets
+    // to a hard blow's, within 0.15 s (the stronger clip takes over the one playing)
+    static double s_soft_at = -1;
+    static int s_soft_hand = -1;
+    if (s_soft_at >= 0 && (now - s_soft_at > 0.15 || s_soft_hand != g_strike_hand)) s_soft_at = -1;
+    if (s_soft_at >= 0 && s_strike_peak >= 3.2f) {
+        clip(s_soft_hand, now, 1.0f, 0.14f, 0.22f);
+        s_soft_at = -1;
+    }
     if (ev.hits_given > 0 && now - s_given_at > 0.09) {
         if (s_given_at < 0) LOGI("vr: a blow of his landed (the hit hook works)");
         s_given_at = now;
         // the blow landing (game_events: his attack hit something): in the hand that struck it, a moment after the
         // throw; a hard punch (3.2 m/s or more) harder and longer; a blow from the buttons alone in both hands
         if (g_strike_hand >= 0 && now - g_strike_time < 0.8) {
-            if (s_strike_peak >= 3.2f) clip(g_strike_hand, now, 1.0f, 0.14f, 0.22f);
-            else clip(g_strike_hand, now, 0.85f, 0.09f, 0.10f);
+            if (s_strike_peak >= 3.2f) {
+                clip(g_strike_hand, now, 1.0f, 0.14f, 0.22f);
+                s_soft_at = -1;
+            } else {
+                clip(g_strike_hand, now, 0.85f, 0.09f, 0.10f);
+                s_soft_at = now;
+                s_soft_hand = g_strike_hand;
+            }
         } else {
             clip(0, now, 0.6f, 0.06f, 0.08f);
             clip(1, now, 0.6f, 0.06f, 0.08f);
         }
+    }
+    // 0.6.5 (option haptic_direction; threat_feel.h): in first person the warning and the blows he takes are felt in the
+    // hand on the side they come from, against where his head faces now; from behind, two quick pulses in both. Without a
+    // direction (the option off, third person, a warning of nobody's): both hands, as below.
+    static SecondPulse s_behind;
+    const bool ways = g_settings.haptic_direction && g_first_person && g_own_yaw_set && !g_cine_3d && !g_at_game_cam;
+    const auto threat = [&](bool known, const float from[3], float base) {
+        if (!ways || !known) return ThreatFeel{};
+        const WorldMap m = world_map(g_motion.own_yaw());
+        ThreatAxes a;
+        std::copy(m.f, m.f + 3, a.f);
+        std::copy(m.r, m.r + 3, a.r);
+        std::copy(m.u, m.u + 3, a.u);
+        const Vec3 face = quest::rotate(g_frame_rel[0].orientation, Vec3{0, 0, -1});
+        return threat_feel(a, from, face.x, face.z, base);
+    };
+    const auto threat_clips = [&](const ThreatFeel& t, float hold, float fade) {
+        for (int h = 0; h < 2; h++) clip(h, now, t.amp[h], t.behind ? kBehindHold : hold, t.behind ? kBehindFade : fade);
+        if (t.behind) g_gc.behind++;
+        else g_gc.sided++;
+        g_teach.sided = true;
+    };
+    if (const float second = s_behind.take(now, ways); second > 0) {
+        clip(0, now, second, kBehindHold2, kBehindFade2);
+        clip(1, now, second, kBehindHold2, kBehindFade2);
     }
     // the spider-sense: a light tingle in both hands as the game flashes it (a blow is coming: counter now)
     static double s_sense_at = -1;
     if (ev.spider_sense > 0 && now - s_sense_at > 0.25) {
         if (s_sense_at < 0) LOGI("vr: spider-sense (the spider-sense hook works)");
         s_sense_at = now;
-        clip(0, now, 0.55f, 0.04f, 0.18f);
-        clip(1, now, 0.55f, 0.04f, 0.18f);
+        const ThreatFeel from = threat(ev.sense_way, ev.sense_from, 0.55f);
+        if (from.valid) {
+            threat_clips(from, 0.04f, 0.18f);
+        } else {
+            clip(0, now, 0.55f, 0.04f, 0.18f);
+            clip(1, now, 0.55f, 0.04f, 0.18f);
+        }
+        s_behind.set(from.behind, now, from.amp[0]);
     }
     if (ev.hits_taken > 0 && now - s_taken_at > 0.30) {
         if (s_taken_at < 0) LOGI("vr: Spider-Man took a blow (the hurt hook works)");
         s_taken_at = now;
-        clip(0, now, 1.0f, 0.16f, 0.22f);
-        clip(1, now, 1.0f, 0.16f, 0.22f);
+        const ThreatFeel from = threat(ev.taken_way, ev.taken_from, 1.0f);
+        if (from.valid) {
+            threat_clips(from, 0.16f, 0.22f);
+        } else {
+            clip(0, now, 1.0f, 0.16f, 0.22f);
+            clip(1, now, 1.0f, 0.16f, 0.22f);
+        }
+        s_behind.set(from.behind, now, from.amp[0]);
     }
     for (int h = 0; h < 2; h++) {
         if (mev.punched[h]) clip(h, now, 0.45f, 0.03f, 0.04f);    // the fist stopping (the throw)
         if (mev.thwipped[h]) clip(h, now, 0.4f, 0.02f, 0.04f);    // the web leaving the wrist
         if (mev.countered[h]) clip(h, now, 0.55f, 0.05f, 0.10f);  // the palm's push
+    }
+    // 0.6.5 (reach_prompts.h): a button a gesture answers comes up (a faint tick in both hands), the reach presses it (a firm
+    // one in the hand or hands that did), the slingshot: taken hold of, its tension, let go
+    for (int h = 0; h < 2; h++) {
+        const ReachOut& r = mev.reach;
+        if (r.told >= 0) clip(h, now, 0.15f, 0.02f, 0.03f, kFeelMenu);
+        if (r.reached[h]) clip(h, now, 0.50f, 0.04f, 0.08f, kFeelMenu);
+        if (r.sling_aimed) clip(h, now, 0.25f, 0.02f, 0.03f, kFeelSwing);
+        if (r.sling_pull > 0) clip(h, now, 0.15f + 0.35f * r.sling_pull, 0.03f, 0.04f, kFeelSwing);
+        if (r.slung) clip(h, now, 0.80f, 0.05f, 0.12f, kFeelSwing);
     }
     if (mev.dodged) {
         clip(0, now, 0.40f, 0.03f, 0.08f);
@@ -4639,17 +8698,20 @@ void j_step(JNIEnv* env, jclass cls) {
     }
     if (play_3d && mev.swing_started && mev.swing_hand >= 0) {
         clip(mev.swing_hand, now, 0.35f, 0.015f, 0.02f, kFeelSwing);  // the shooter pressed
+        g_teach.swings++;
         if (g_physics_on) {
-            g_menu.hint("hint_swing_064", "Hold on and let the swing carry you, then let go of the trigger on the way up. Yank a "
-                        "web hard to zip to it.", now);
+            // (0.6.8: the zip is a burst of speed along the swing, on a hard, fast yank only)
+            g_menu.hint("hint_swing_068", "Hold on and let the swing carry you, then let go of the trigger on the way up. For a "
+                        "web zip, yank the web hand hard and fast toward you: a burst of speed along your swing.", now);
         } else {
             g_menu.hint("hint_swing", "Let go of the trigger to fly off the web. Tap it again to jump.", now);
         }
     }
-    phys_webs_frame(fi, mev, play_3d && g_first_person && g_frame_owned && !g_cine_3d, now, dt);  // 0.6.4
-    phys_web_hands(fi, play_3d && g_first_person && g_frame_owned && !g_cine_3d, now, dt);
+    phys_webs_frame(fi, mev, play_3d && g_first_person && g_frame_owned && !g_at_game_cam, now, dt);  // 0.6.4
+    phys_web_hands(fi, play_3d && g_first_person && g_frame_owned && !g_at_game_cam, now, dt);
     web_haptics(fi, mev, play_3d, now, dt);
     move_haptics(mev, play_3d, now);
+    climb_after_step(play_3d, now);  // 0.6.5: what climbing did in the step, felt
     // 0.6.3: the game's big sounds felt in both hands (sound_feel.h): an explosion, a crash, a heavy blow, in play and in
     // a cutscene alike. Music with a beat wears off (each blow within a few seconds makes the next weaker).
     {
@@ -4667,6 +8729,47 @@ void j_step(JNIEnv* env, jclass cls) {
             clip(1, now, a, 0.03f + 0.05f * blow, 0.06f + 0.16f * blow, kFeelSound);
             s_many += 1.0f;
             g_sound_blows++;
+        }
+    }
+    // 0.6.5 the game's own events (option haptic_events; event_feel.h), first person: a pay phone ringing for him
+    // trills in his phone hand, a quick-time event won is a firm tick and lost a double buzz, an interaction a light
+    // tick, the alarm and a mission failed a long low buzz, a super combo a surge, a blast near him a jolt on its side
+    // (no side known: both hands). Each kind's own haptics option still rules (Menus and phone; Combat; Explosions).
+    {
+        const EventFeelSeen es = take_event_feel();  // (every frame: what came while it was off is never felt later)
+        const bool on = g_settings.haptic_events && g_settings.haptics && g_first_person;
+        g_ev_runs += es.runs;
+        g_ev_placed += es.blasts_placed;
+        if (!on) g_ev_player.clear();
+        if (g_phone_held) g_ev_player.stop_ring();  // his phone out: the ring is answered
+        ThreatFeel side;
+        if (on && es.blasts_placed > 0 && g_own_yaw_set && !g_cine_3d && !g_at_game_cam) {
+            const WorldMap m = world_map(g_motion.own_yaw());
+            ThreatAxes a;
+            std::copy(m.f, m.f + 3, a.f);
+            std::copy(m.r, m.r + 3, a.r);
+            std::copy(m.u, m.u + 3, a.u);
+            const Vec3 face = quest::rotate(g_frame_rel[0].orientation, Vec3{0, 0, -1});
+            side = threat_feel(a, es.blast_way, face.x, face.z, 1.0f);
+        }
+        for (int i = 0; i < kEventFeelNames; i++) {
+            if (es.seen[i] <= 0) continue;
+            const EventFeelKind k = kEventFeel[i].kind;
+            g_ev_seen[k] += es.seen[i];
+            const float dist = k == kEvBlast && es.blasts_placed > 0 ? es.blast_dist : -1.0f;
+            if (on && g_ev_player.start(k, g_phone_hand, &side, dist, now) == kEvStarted) {  // (the first one felt)
+                g_menu.hint("hint_events_065", "Game events (VR options, Hands and haptics): a trill in the hand you take "
+                            "your phone with is a pay phone ringing for you; a quick-time event, the alarm and blasts "
+                            "near you are felt too.", now);
+            }
+        }
+        EvClip due[kEvQueueMost];
+        const int n = g_ev_player.due(now, due);
+        for (int j = 0; j < n; j++) {
+            const EventFeelGroup g = due[j].group;
+            clip(due[j].hand, now, due[j].amp, due[j].hold, due[j].fade,
+                 g == kEvGroupCombat ? kFeelCombat : g == kEvGroupSound ? kFeelSound : kFeelMenu);
+            g_ev_felt++;
         }
     }
     // the city's people: a light tick as a raised hand greets someone, another as he greets back, a firm clap for a
@@ -4783,6 +8886,8 @@ void j_step(JNIEnv* env, jclass cls) {
                 g_hand_err_n[h]++;
             }
         }
+        if (three_d && g_first_person && !selfie_frame) meter_body(fi, ik, dt);  // (g_selfie_now is cleared by now)
+        else g_meter.gap();
         static bool s_told = false;
         if (!s_told && three_d && g_first_person && (ik.posed[0] || ik.posed[1])) {
             s_told = true;
@@ -4792,28 +8897,60 @@ void j_step(JNIEnv* env, jclass cls) {
     ov.touch = g_settings.hand_touch && play_3d;
     if (ov.touch) ov.body_count = overlay_body(ov.body, kBodyCapsuleMax);
     if (ov.touch) ov.world = overlay_world();
-    const bool webs_drawn = three_d && g_first_person && g_frame_owned && !g_cine_3d && g_settings.eye_test != 4;
+    const bool webs_drawn = three_d && g_first_person && g_frame_owned && !g_at_game_cam && g_settings.eye_test != 4;
+    engine_camera_hide_web_lines(webs_drawn && play_3d);  // 0.6.5: one web, the port's (the game's line runs unseen)
+    ov.silk_rgb = guest::silk_rgb();
+    {  // 0.6.11 (v68): until the game tells the suit's web this run (its first web), the last run's colour, never a white flash
+        WebColourHold::Event ev;
+        ov.silk_rgb = g_web_colour.step(guest::silk_known(), ov.silk_rgb, g_settings.data_folder, &ev);
+        if (ev == WebColourHold::Event::kHeld) {
+            LOGI("vr: 0.6.11 the suit's web colour: the last run's (#%06x) until the game tells this run's at its first web",
+                 ov.silk_rgb);
+        } else if (ev == WebColourHold::Event::kWritten || ev == WebColourHold::Event::kWriteFailed) {
+            LOGI("vr: 0.6.11 the suit's web colour #%06x %s for the next run's first web", ov.silk_rgb,
+                 ev == WebColourHold::Event::kWritten ? "kept" : "could NOT be kept (vr_web_colour.txt)");
+        }
+    }
     web_strands(ov.web, webs_drawn, now);
     if (webs_drawn) phys_web_strands(ov, now, dt);  // 0.6.4: his own webs over the game's lines
     ov.vignette = three_d ? g_vignette : 0.0f;
     ov.blink = three_d ? g_blink : 0.0f;
-    if (three_d && (res.drew || !g_drawn_valid)) eyes_drawn_views(fi, cam);  // (0.6.4: before the webs and the touch)
-    if (three_d && res.drew) eyes_count(res);
-    if (three_d && cam.valid && g_projy_known) {  // (the flip below is not a guess)
+    if (three_d && g_eyes_frustum.ok) {  // 0.6.6: the vignette's ring as wide as 0.6.4's picture, the same in both eyes
+        const glx::EyesFrustum ring = glx::eyes_frustum(g_eye_corners, 10.0f, 10.0f);
+        if (ring.ok) ov.vignette_reach[0] = ring.tan_h, ov.vignette_reach[1] = ring.tan_v;
+    }
+    if (three_d && !selfie_frame && (res.drew || !g_drawn_valid)) eyes_drawn_views(fi, seen);  // (0.6.4: before the webs and the touch)
+    if (three_d && !selfie_frame && res.drew) eyes_count(res);
+    // 0.6.6: the camera the depth copies are of: this frame's (`seen`; a frame the game drew nothing, or the phone's lens:
+    // the last one's, as the copies are). `cam` is from before the step: its near plane is last frame's (4, 8 or 12 cm as
+    // he climbs, runs or flies), and for the frame it changed in, everything was read up to three times too far or too near.
+    if (three_d && seen.valid && g_projy_known) {  // (the flip below is not a guess)
         ov.depth.valid = true;
         ov.depth.flip_y = g_proj_y < 0;
-        ov.depth.flip_x = -cam.forward * g_proj_y < 0;
+        ov.depth.flip_x = -seen.forward * g_proj_y < 0;
         ov.depth.eye = g_drawn_valid ? g_drawn_pose[0] : fi.eye[0];  // (0.6.4: the left picture's own view)
         std::copy(g_drawn_valid ? g_drawn_fov[0] : fi.fov[0], (g_drawn_valid ? g_drawn_fov[0] : fi.fov[0]) + 4,
                   ov.depth.fov);
-        ov.depth.p22 = cam.projection.at(2, 2);
-        ov.depth.p23 = cam.projection.at(2, 3);
-        ov.depth.p32 = cam.projection.at(3, 2);
-        ov.depth.p33 = cam.projection.at(3, 3);
-        ov.depth.forward = cam.forward;
+        ov.depth.p22 = seen.projection.at(2, 2);
+        ov.depth.p23 = seen.projection.at(2, 3);
+        ov.depth.p32 = seen.projection.at(3, 2);
+        ov.depth.p33 = seen.projection.at(3, 3);
+        ov.depth.forward = seen.forward;
         ov.depth.scale = g_settings.world_scale;
         ov.depth.depth_texture = glx::target_depth(glx::kLeft);
         for (int e = 0; e < 2; e++) ov.eye_depth[e] = glx::target_depth(e == 0 ? glx::kLeft : glx::kRight);
+    }
+    if (play_3d && !selfie_frame && g_settings.hand_touch && fi.should_render) {  // (0.6.10 collide67: the proof in his log)
+        const bool given = ov.depth.valid && ov.depth.depth_texture != 0;
+        g_touch_depth_frames[0]++;
+        g_touch_depth_frames[1] += given ? 1 : 0;
+        g_touch_dry = given ? 0 : g_touch_dry + 1;
+        if (!given) g_touch_dry_why = !ov.depth.valid ? "the camera not known then" : glx::depth_missing(glx::kLeft);
+        if (g_touch_dry == 144 && now - g_touch_dry_told > 60.0) {
+            g_touch_dry_told = now;
+            LOGW("vr: the hands' touch has had no scene depth for 2 s of play (%s): the hands touch nothing and climbing "
+                 "by hand finds no wall until it comes", g_touch_dry_why);
+        }
     }
     quest::MinimapLayer minimap_layer;  // 0.6.1 the minimap on his wrist (not shown: none)
     if (fi.should_render) {
@@ -4821,30 +8958,78 @@ void j_step(JNIEnv* env, jclass cls) {
             const OverlayTouch tch = g_overlay.prepare(ov, now);
             for (int h = 0; h < 2; h++) {
                 if (tch.started[h]) clip(h, now, 0.22f, 0.02f, 0.03f, kFeelTouch);  // the tick as it meets one (next frame)
+                if (tch.touching[h]) g_climb_touch_at[h] = now;  // 0.6.5: the touch's word that it is at a surface
             }
+            unsigned eye_tex[2] = {0, 0};
+            int eye_w[2] = {0, 0}, eye_h[2] = {0, 0};
             for (int e = 0; e < 2; e++) {
                 int w = 0, h = 0;
                 g_headset->target_size(e == 0 ? quest::kTargetLeftEye : quest::kTargetRightEye, w, h);
                 const unsigned tex = g_headset->acquire(e == 0 ? quest::kTargetLeftEye : quest::kTargetRightEye);
                 const int src = g_settings.eye_test == 1 ? 0 : g_settings.eye_test == 3 ? 1 : e;
-                blit_to(glx::target_framebuffer(src == 0 ? glx::kLeft : glx::kRight), glx::target_width(glx::kLeft),
-                        glx::target_height(glx::kLeft), tex, w, h);
-                g_overlay.draw_eye(ov, tex, w, h, g_drawn_pose[e], g_drawn_fov[e], e);  // (0.6.4: its picture's view)
+                blit_eye(src, e, tex, w, h);
+                eye_tex[e] = tex, eye_w[e] = w, eye_h[e] = h;
+            }
+            // 0.6.10 (vis67, vr/dark_cover.h): 3D begun after a frame of the calm place alone (the loading, a cutscene's wait):
+            // its picture covered until a count says it is drawn (counted at once), never a black first frame
+            const bool dark_allowed = g_settings.dark_stage && g_headset->backdrop_ready();
+            if (!g_prev_3d) g_dark.opens();  // 0.6.11 (v68): a scene's opening: no picture of it shown yet
+            if (dark_allowed && !g_prev_3d && g_prev_stage_only) {
+                g_dark.assume(now);
+                g_dark_from = g_frames;
+                g_dots_next = now;
+                // (0.6.10 rev67b: the calm place stays where the frame before showed it; assume() turns the cover on before
+                // dark_was is read below, so the head's yaw would never be taken and an old turn would show: a jump round)
+                g_dark_yaw = g_stage_yaw;
+            }
+            // 0.6.6: the eyes' pictures as the headset gets them, counted and watched (before the port draws on them)
+            eyes_dots(eye_tex, eye_w, eye_h, res.drew && !selfie_frame ? static_cast<int>(res.corrected_draws) : -1, now);
+            const bool dark_was = g_dark.on;
+            DarkCover::Event dark_stale = DarkCover::Event::kNone;
+            const float dark_a = g_dark.step(dark_allowed, res.drew && !selfie_frame, now, dt, &dark_stale);
+            if (g_dark.on && !dark_was) g_dark_yaw = quest::tracking_yaw(fi.head.orientation);
+            if (dark_stale == DarkCover::Event::kStale && ++g_dark_lines <= 80) {
+                LOGW("vr: the calm place under the eyes' pictures given back: no count of them for %.1f s (option dark_stage)",
+                     DarkCover::kStale);
+            }
+            for (int e = 0; e < 2; e++) {  // (0.6.4: in its picture's view)
+                g_overlay.draw_eye(ov, eye_tex[e], eye_w[e], eye_h[e], g_drawn_pose[e], g_drawn_fov[e], e);
             }
             g_overlay.probe(ov);
             // (0.6.2: behind every menu in play; 0.6.4: each frame once the phone asked for the game's menu, till it comes)
-            if (!g_snap_valid || ++g_snap_tick % 8 == 0 || g_phone_state == kPhoneGame) keep_snapshot(fi);
+            // (0.6.10 vis67: never of a picture counted black or covered: the last good one stays)
+            // (0.6.11 v68: nor of a film's cut to black, shown as it is)
+            if (!g_dark.on && g_dark.black_run == 0 &&
+                (!g_snap_valid || ++g_snap_tick % 8 == 0 || g_phone_state == kPhoneGame)) keep_snapshot(fi);
             // the eyes' pictures are from the views they were drawn with (a frame the game sent none: the last;
             // eyes_drawn_views above)
             g_headset->drawn_views(g_drawn_pose, g_drawn_fov);
             eyes = true;
+            {  // 0.6.10 (vis67): the lens's view now past the picture given? (the worse eye, each side)
+                EdgeShort worst;
+                for (int e = 0; e < 2; e++) {
+                    const EdgeShort es = edge_short(fi.eye[e].orientation, fi.fov[e], g_drawn_pose[e].orientation, g_drawn_fov[e]);
+                    for (int k = 0; k < 4; k++) worst.side[k] = std::max(worst.side[k], es.side[k]);
+                }
+                g_edge.add(worst);
+            }
             if (phone_live && g_phone_held) {
                 // 0.6.4: the phone in his hand, seen from the views the eyes' pictures are from; in first person hidden
                 // where his own fingers (the game's drawing, by the eye's depth) are nearer
-                if (g_phone_camera && g_frames % 2 == 0) {
-                    g_phone_gl.set_camera(glx::target_framebuffer(glx::kLeft), glx::target_width(glx::kLeft),
-                                          glx::target_height(glx::kLeft));
+                if (g_phone_camera && !g_phone_selfie) {
+                    // 0.6.5 the back lens: the part of the left eye's picture the phone's back points at (9:16, upright,
+                    // of that eye's own columns), every other frame; the shutter's photo of it at once
+                    const int sw = glx::target_width(glx::kLeft);
+                    int x0 = g_drawn_dots[0][0], x1 = g_drawn_dots[0][1];
+                    if (x1 <= x0 || x1 > sw || x0 < 0) x0 = 0, x1 = sw;
+                    const PhoneCrop crop = phone_camera_crop(
+                        g_drawn_pose[0], g_drawn_fov[0], x0, x1, glx::target_height(glx::kLeft),
+                        quest::rotate(phone_at.orientation, Vec3{0, 0, -1}), static_cast<float>(std::max(1, g_phone_zoom)));
+                    if (g_frames % 2 == 0 || g_phone_shot) g_phone_gl.set_camera(glx::target_framebuffer(glx::kLeft), crop);
+                    if (g_phone_shot && crop.valid) phone_photo(env, glx::target_framebuffer(glx::kLeft), crop, false);
+                    g_phone_shot = false;
                 }
+                selfie_schedule(fi, phone_at, phone_spec_here, now);  // (the selfie lens: a frame of its own next)
                 if (g_phone_upload && !g_phone_java.empty()) {
                     g_phone_gl.set_screen(g_phone_java.data(), kPhonePicW, kPhonePicH);
                     g_phone_upload = false;
@@ -4852,11 +9037,11 @@ void j_step(JNIEnv* env, jclass cls) {
                 PhoneRenderer::Draw pd;
                 pd.pose = phone_at;
                 pd.spec = phone_spec_here;
-                pd.left = phone_hand == 0;
                 pd.screen = 1;
                 pd.camera = g_phone_camera;
+                pd.mirror = g_phone_selfie;  // (a selfie shown as in a mirror, as a phone shows it; its photo is not)
                 pd.glow = g_phone_state == kPhoneLocked ? 0.8f : 1.0f;
-                pd.hide = g_first_person && ov.depth.valid && (g_settings.eye_test == 0 || g_settings.eye_test == 5);
+                pd.hide = g_first_person && !g_at_game_cam && ov.depth.valid && (g_settings.eye_test == 0 || g_settings.eye_test == 5);
                 pd.rows[0] = ov.depth.p22, pd.rows[1] = ov.depth.p23, pd.rows[2] = ov.depth.p32, pd.rows[3] = ov.depth.p33;
                 pd.forward = ov.depth.forward;
                 pd.scale = ov.depth.scale;
@@ -4868,15 +9053,58 @@ void j_step(JNIEnv* env, jclass cls) {
                     const quest::Target t = e == 0 ? quest::kTargetLeftEye : quest::kTargetRightEye;
                     g_headset->target_size(t, w, h);
                     pd.depth = ov.eye_depth[e];
+                    pd.eye = e;
+                    pd.ask = g_frames % 24 == 0;  // 0.6.10: is his hand before it? (counted for the log)
+                    if (pd.hide && pd.depth == 0) g_phone_no_depth++;
                     drawn += g_phone_gl.draw_eye(pd, g_headset->acquire(t), w, h, g_drawn_pose[e], g_drawn_fov[e]) ? 1 : 0;
                 }
                 g_phone_live_frames += drawn == 2 ? 1 : 0;
             }
+            // 0.6.10 (vis67, vr/dark_cover_gl.h): the picture weighted over the calm place (rgb and alpha times dark_a), the
+            // calm place under it, the eyes' layer laid over it by its alpha; the smoother motion off meanwhile (a black or
+            // fading picture: nothing to move)
+            if (g_dark.on) {
+                int passed = 0;
+                for (int e = 0; e < 2; e++) passed += g_dark_gl.pass(eye_tex[e], eye_w[e], eye_h[e], dark_a) ? 1 : 0;
+                static bool s_dark_told = false;
+                if (!s_dark_told) {
+                    s_dark_told = true;
+                    LOGI("vr: the calm place under the eyes' pictures (option dark_stage): %s, %d of 2 eyes weighted",
+                         g_dark_gl.failed ? "its program not built: the pictures' coverage alone set (a drawn picture adds its "
+                                            "light over the calm place while it fades)"
+                                          : "the pictures cross-faded (colour and coverage)", passed);
+                }
+                quest::BackdropLayer bd;
+                bd.shown = true;
+                bd.yaw = g_dark_yaw;
+                g_headset->show_backdrop(bd, passed == 2);
+            }
             // smoother motion: both eyes' motion and depth from this frame's camera and the last
-            if (g_warp_on) {
+            if (g_warp_on && !g_dark.on) {
                 const unsigned depth[2] = {glx::target_depth(glx::kLeft), glx::target_depth(glx::kRight)};
                 crash::set_phase("vr: smoother motion's images");
-                g_warp.frame(*g_headset, warp_view(glx::camera()), warp_body(), depth, res.drew);
+                // 0.6.8 his webs in the motion too (space_warp.h WarpWebs): the strands the overlay drew above, from the
+                // eyes it drew them from, hidden by its depth rows
+                WarpWebs webs;
+                webs.valid = g_drawn_valid;
+                webs.drawn = g_overlay.draws_webs();
+                for (int k = 0; k < 2; k++) {
+                    webs.web[k] = ov.web[k];
+                    webs.eye[k] = g_drawn_pose[k];
+                    std::copy(g_drawn_fov[k], g_drawn_fov[k] + 4, webs.fov[k]);
+                }
+                webs.depth.valid = ov.depth.valid;
+                webs.depth.p22 = ov.depth.p22, webs.depth.p23 = ov.depth.p23;
+                webs.depth.p32 = ov.depth.p32, webs.depth.p33 = ov.depth.p33;
+                webs.depth.forward = ov.depth.forward;
+                webs.depth.scale = ov.depth.scale;
+                webs.depth.flip_x = ov.depth.flip_x;
+                webs.depth.flip_y = ov.depth.flip_y;
+                // 0.6.9 (warpobj): the game's draws of cars and people this frame (gl_layer object_frame); the option off:
+                // none (0.6.8's way)
+                const ObjFrame objs = glx::object_frame();
+                g_warp.frame(*g_headset, warp_view(glx::camera()), warp_body(), depth, res.drew, &webs,
+                             g_settings.warp_objects ? &objs : nullptr);
             } else {
                 g_warp.none();
             }
@@ -4897,6 +9125,10 @@ void j_step(JNIEnv* env, jclass cls) {
                 panel.height = g_hud_last_h;
             }
         } else {
+            // 0.6.9 (menus G, xr/stage.h): the calm place all round the game's 2D (never black: the headset draws it at the
+            // display's rate, a stall of the game's step included), its front where the screen is
+            const bool stage = g_settings.menu_room && g_headset->backdrop_ready();
+            int faded = 0;
             if ((phone || play_menu) && g_snap_valid) {
                 // the world as it was when the phone came out or the menu came up, dimmed behind it (still in the room)
                 OverlayFrame dim;
@@ -4918,12 +9150,18 @@ void j_step(JNIEnv* env, jclass cls) {
                     views[e] = turned ? fi.eye[e] : g_snap_pose[e];
                     std::copy(turned ? fi.fov[e] : g_snap_fov[e], (turned ? fi.fov[e] : g_snap_fov[e]) + 4, view_fov[e]);
                     g_overlay.draw_eye(dim, tex, w, h, views[e], view_fov[e]);
+                    // 0.6.9 (menus G): the snapshot (drawn from its own views) ends in the backdrop at its edges
+                    if (!turned && stage && snapshot_fade_pass(tex, w, h)) faded++;
                     if (turned) {
+                        if (e == 0 && g_phone_upload && !g_phone_java.empty()) {
+                            g_phone_gl.set_screen(g_phone_java.data(), kPhonePicW, kPhonePicH);
+                            g_phone_upload = false;
+                        }
                         PhoneRenderer::Draw pd;
                         pd.pose = phone_at;
                         pd.spec = phone_spec_here;
-                        pd.left = phone_hand == 0;
-                        pd.screen = 0;  // (the game's picture is the panel's layer on the glass)
+                        // (0.6.5: its glass the card under the game's menu, which stands over it as the panel's layer)
+                        pd.screen = phone_screen_works() ? 1 : 0;
                         bodies += g_phone_gl.draw_eye(pd, tex, w, h, views[e], view_fov[e]) ? 1 : 0;
                     }
                 }
@@ -4933,21 +9171,48 @@ void j_step(JNIEnv* env, jclass cls) {
             } else if (!phone && !play_menu) {
                 g_snap_valid = false;
             }
-            int pw = 0, ph = 0;
-            g_headset->target_size(quest::kTargetPanel, pw, ph);
-            blit_to(glx::target_framebuffer(glx::kLeft), gw, gh, g_headset->acquire(quest::kTargetPanel), pw, ph);
-            panel.visible = !cine.black && !cine_wait;  // (0.6.2: black while a cutscene waits to go round him)
+            if (g_settings.menu_room) {
+                quest::BackdropLayer bd;
+                bd.shown = true;
+                bd.yaw = quest::tracking_yaw(screen.orientation);
+                g_stage_yaw = bd.yaw;  // (0.6.10 rev67b: where the cover assumed as 3D begins keeps it)
+                g_headset->show_backdrop(bd, faded == 2);  // (asked even before it is ready: its faces are made then)
+                if (stage) g_stage_frames++;
+                if (faded == 2) g_stage_snap++;
+            }
+            // 0.6.10: no old view of the game's on the card as its menu goes (kept: the last picture of the menu; hidden: the
+            // world behind it or the backdrop stays, else kept: never black)
+            const bool card_hide = card == kCardHide && (eyes || stage);
+            const bool card_keep = !card_hide && card != kCardShow;
+            if (card == kCardShow) {
+                int pw = 0, ph = 0;
+                g_headset->target_size(quest::kTargetPanel, pw, ph);
+                blit_to(glx::target_framebuffer(glx::kLeft), gw, gh, g_headset->acquire(quest::kTargetPanel), pw, ph);
+            }
+            panel.keep = card_keep;
+            panel.visible = !cine.black && !cine_wait && !card_hide;  // (0.6.2: black while a cutscene waits to go round him)
+            if (card_hide) layers = quest::PointerLayers{};  // (no beam to a card that is gone)
+            if (card_hide) g_card_hidden++;
+            if (card_keep) g_card_kept++;
+            if (card == kCardHide && ++g_card_lines <= 40) {
+                LOGI("vr: the game's menu goes (its interface drew %d things a frame at most, %d now): its card %s, the game's own "
+                     "view not shown on it; so far %ld hidden, %ld kept at the menu's last picture", g_menu_card.most(),
+                     res.flat_ui_draws, card_hide ? "gone" : "kept at its last picture", g_card_hidden, g_card_kept);
+            }
             if (phone && phone_body) {
-                // 0.6.4: the menu's layer on the phone's glass, not seen through its back
-                const Vec3 n = quest::rotate(phone_glass.orientation, Vec3{0, 0, 1});
-                if (dot(n, fi.head.position - phone_glass.position) <= 0.0f) panel.visible = false;
+                // 0.6.4: the menu's layer, not seen through its back (0.6.5: over the phone, phone_game_pose)
+                const Vec3 n = quest::rotate(phone_menu_at.orientation, Vec3{0, 0, 1});
+                if (dot(n, fi.head.position - phone_menu_at.position) <= 0.0f) panel.visible = false;
             } else if (phone) {
                 g_phone_flat_frames++;
             }
+            if (cine.screen && !g_skip_lit) skip_button_lit(now);  // 1.0.0 (hud74)
             panel.blend = false;
             panel.pose = screen;
             panel.width = screen_w;
             panel.height = screen_h;
+            panel.curve = g_curve_now.on ? g_curve_now.radius : 0.0f;  // 0.6.9 (menus G): as the pointer meets it
+            if (g_curve_now.on && panel.visible) g_stage_curved++;
         }
     }
     g_headset->show_minimap(minimap_layer);
@@ -4984,7 +9249,15 @@ void j_step(JNIEnv* env, jclass cls) {
         }
     }
     if (!eyes) g_warp.none();
-    // the profiler (option, on): the game's thread sampled for its first five minutes of 3D play
+    // the profiler (option, 0.6.11: off by default, it costs ~3% of the game's CPU): the game's thread sampled for its first
+    // five minutes of 3D play once it is on; turned off, the timer stops at once (what it gathered so far reported)
+    if (!g_settings.profile && g_profile_since >= 0) {
+        if (profile::running()) profile::report(static_cast<int>(g_profile_frames));
+        profile::stop();
+        g_profile_since = -1;
+        g_profile_frames = 0;
+        LOGI("profile: sampling off (Performance > Frame time in the log)");
+    }
     if (g_settings.profile && three_d && g_profile_since < 0) {
         g_profile_since = now;
         profile::start();
@@ -5001,6 +9274,11 @@ void j_step(JNIEnv* env, jclass cls) {
     const double t_fin0 = now_seconds();
     g_headset->finish_frame(eyes, false, panel);
     g_eyes_last = eyes && three_d;
+    if (fi.should_render) {  // 0.6.10 (vis67): what this frame showed, for the next one's calm place (vr/dark_cover.h)
+        g_prev_3d = three_d && eyes;
+        g_prev_stage_only = !eyes && g_settings.menu_room && g_headset->backdrop_ready();
+    }
+    if (!three_d || !fi.should_render) g_dark.step(false, false, now, 0.0f);  // (out of 3D: never left on)
     g_t_finish += (now_seconds() - t_fin0) * 1000.0;
     mark("gl: the game's state back");
     glx::restore_game_state();
@@ -5021,12 +9299,66 @@ void j_step(JNIEnv* env, jclass cls) {
              cam.valid ? "seen" : "not seen", cam_h, cam_v, three_d ? g_fov_level : 0,
              player_head_seen() ? "found" : "not found yet");
         eyes_report();
+        {  // 0.6.10 (vis67, gl/his_shadow.h): his shadow whole? (render64: 0.6.9's vanishing body left the torso out of it)
+            const glx::HisShadow hs = glx::his_shadow_take();
+            if (hs.frames > 0) {
+                LOGI("vr: his shadow these 10 s (option body_always %s, shadows %d): in %ld frames his body was drawn for the "
+                     "eyes (%d..%d pieces of him), the light's pass had %d pieces of him at most, %d at least; %ld frames with "
+                     "fewer, %ld with none%s", g_settings.body_always ? "on" : "off", g_settings.shadows, hs.frames,
+                     hs.eyes_min, hs.eyes_most, hs.light_most, hs.light_least, hs.fewer, hs.none,
+                     hs.light_most == 0 ? ": no shadow of his drawn (the game's shadows off, or none of him cast)"
+                     : hs.fewer == 0 ? ": his shadow whole in every frame"
+                     : g_settings.shadows == 2 ? ": none of him in some frames (0.6.11: Shadows \"Off while swinging\": the "
+                                                 "game drops every shadow while he swings)"
+                                               : ": SOME OF HIM LEFT OUT OF HIS SHADOW");
+            }
+        }
+        if (g_edge.frames > 0) {  // 0.6.10 (vis67, vr/view_edge.h): the owner's point 7, a black edge or not
+            LOGI("vr: the view past the eyes' pictures these 10 s: %ld of %ld 3D frames the lens saw past the picture given "
+                 "(black there): left %ld (the most %.1f deg), right %ld (%.1f), top %ld (%.1f), bottom %ld (%.1f); the "
+                 "pictures drawn %.1f deg to spare across, %.1f down%s", g_edge.short_frames, g_edge.frames,
+                 g_edge.side_frames[0], g_edge.side_most[0], g_edge.side_frames[1], g_edge.side_most[1], g_edge.side_frames[2],
+                 g_edge.side_most[2], g_edge.side_frames[3], g_edge.side_most[3], g_spare.across, g_spare.down,
+                 g_edge.short_frames == 0 ? ": never short" : "");
+            g_edge.told();
+        }
+        log_picture_now("these 10 s");  // 0.6.8 (perf44)
+        log_multiview_now("these 10 s");  // 0.6.9 (multiview R2)
+        // 0.6.9 (menus G): the game's 2D in its place (the backdrop's cube layer, the curved screen, the pause snapshot faded)
+        if (g_stage_frames > 0 || g_stage_curved > 0 || !three_d) {
+            LOGI("vr: the menus' stage these 10 s: the backdrop round the screen in %ld frames (option %s, %s), the screen curved "
+                 "in %ld (option %s, %s), the pause's world faded into it in %ld", g_stage_frames,
+                 g_settings.menu_room ? "on" : "off", g_headset->backdrop_ready() ? "ready" : "not made (black round it, 0.6.8's)",
+                 g_stage_curved, g_settings.screen_curve ? "on" : "off",
+                 g_headset->curves_screen() ? "cylinder layers" : "no cylinder layers: flat", g_stage_snap);
+            g_stage_frames = g_stage_curved = g_stage_snap = 0;
+        }
+        // 0.6.10 (vis67): the calm place under the game's black pictures (vr/dark_cover.h, option dark_stage)
+        if (g_dark.frames > 0 || g_dark.covers > 0 || g_dark.assumes > 0 || g_dark.stales > 0 || g_dark.cuts > 0) {
+            LOGI("vr: the game's black pictures these 10 s (option dark_stage %s): the calm place behind them %ld times counted "
+                 "black, %ld as 3D began after it, on in %ld frames (the longest %.1f s), %ld given back for want of counts; "
+                 "0.6.11 %ld cuts to black after a picture left as the film's own (under %.2f s); "
+                 "%s", g_settings.dark_stage ? "on" : "off", g_dark.covers, g_dark.assumes, g_dark.frames, g_dark.longest,
+                 g_dark.stales, g_dark.cuts, static_cast<double>(DarkCover::kFilm), g_dark.on ? "on now" : "off now");
+            g_dark.told();
+        }
+        ui_search_report(g_settings.game_code_fast, g_t_frames);  // 0.6.10 (opt65): Faster game code, its gain
         if (g_t_frames > 0) {
             const double n = static_cast<double>(g_t_frames);
             LOGI("vr: CPU a frame: the game's step %.1f ms (the longest %.1f, %ld over 20 ms, %ld over 50), the right eye "
                  "and the port's work %.1f ms, the frame to the headset %.1f ms; the HUD %s", g_t_step / n, g_step_most,
                  g_steps_over20, g_steps_over50, g_t_end / n, g_t_finish / n,
                  g_hud_empty_frames >= 10 ? "hidden (the game draws nothing on it)" : "shown");
+            if (!g_t_ms.empty()) {  // 0.6.9 (multiview R2): the frames as they are spread, not only their mean
+                std::sort(g_t_ms.begin(), g_t_ms.end());
+                const auto at = [&](double q) {
+                    return static_cast<double>(g_t_ms[std::min(g_t_ms.size() - 1, static_cast<size_t>(q * static_cast<double>(g_t_ms.size())))]);
+                };
+                LOGI("vr: CPU a frame, the game's step and both eyes' work (%zu frames, both eyes at once %s): p50 %.1f ms, p90 "
+                     "%.1f, p99 %.1f, the longest %.1f (the GPU's: the [vr-perf] line)", g_t_ms.size(),
+                     g_settings.multiview ? "On" : "Off", at(0.50), at(0.90), at(0.99), static_cast<double>(g_t_ms.back()));
+                g_t_ms.clear();
+            }
             g_t_step = g_t_end = g_t_finish = 0;
             g_step_most = 0;
             g_steps_over20 = g_steps_over50 = 0;
@@ -5044,10 +9376,15 @@ void j_step(JNIEnv* env, jclass cls) {
                 };
                 LOGI("vr: the hand touch over 10 s: %ld answers (the depth %.0f cm to %.0f m); left: %ld points asked, %ld "
                      "at the hand, %ld nothing drawn, %ld past its reach, %ld his own; %ld fits (%ld edges, %ld implied, "
-                     "%ld corners), %ld free; touching %ld of %ld frames, held out %.0f mm on average (%.0f at most)",
+                     "%ld corners), %ld free; touching %ld of %ld frames, held out %.0f mm on average (%.0f at most); the "
+                     "scene's depth handed to it in %ld of %ld frames of play%s%s%s",
                      ts.answers, ts.depth_near * 100.0f, ts.depth_far, ts.asked[0], ts.seen[0], ts.nothing[0], ts.far[0],
                      ts.own[0], ts.fits[0], ts.edges[0], ts.implied[0], ts.corners[0], ts.none[0], ts.touching[0],
-                     ts.frames[0], avg_mm(0), ts.push_most[0] * 1000.0f);
+                     ts.frames[0], avg_mm(0), ts.push_most[0] * 1000.0f, g_touch_depth_frames[1], g_touch_depth_frames[0],
+                     g_touch_depth_frames[1] < g_touch_depth_frames[0] ? " (the last without it: " : "",
+                     g_touch_depth_frames[1] < g_touch_depth_frames[0] ? g_touch_dry_why : "",
+                     g_touch_depth_frames[1] < g_touch_depth_frames[0] ? ")" : "");
+                g_touch_depth_frames[0] = g_touch_depth_frames[1] = 0;
                 LOGI("vr: the hand touch over 10 s: right: %ld points asked, %ld at the hand, %ld nothing drawn, %ld past "
                      "its reach, %ld his own; %ld fits (%ld edges, %ld implied, %ld corners), %ld free; touching %ld of %ld "
                      "frames, held out %.0f mm on average (%.0f at most); the surfaces carried with the world in %ld "
@@ -5056,6 +9393,30 @@ void j_step(JNIEnv* env, jclass cls) {
                      ts.implied[1], ts.corners[1], ts.none[1], ts.touching[1], ts.frames[1], avg_mm(1),
                      ts.push_most[1] * 1000.0f, ts.carried, ts.carried_most, ts.cuts, ts.body_given);
             }
+            if (g_meter.frames > 0) {
+                const BodyMeter& bm = g_meter;
+                const auto eased_ms = [&](int h) {
+                    return ts.eased_done[h] > 0 ? ts.eased_sum[h] / static_cast<double>(ts.eased_done[h]) * 1000.0 : 0.0;
+                };
+                LOGI("vr: how smoothly he is drawn over 10 s (%ld frames, his body not found in %ld): the hands' jerk left %.0f "
+                     "m/s3 (the controller's own %.0f), right %.0f (%.0f); behind the controllers %.1f/%.1f ms (%ld/%ld "
+                     "frames on the move); jumps: hands %ld/%ld (%.0f/%.0f cm at most), elbows %ld/%ld (%.0f/%.0f), knees "
+                     "%ld/%ld (%.0f/%.0f); his targets made again at his first draw in %ld frames (the eye %.1f cm on since, "
+                     "%.1f at most), moved along with his head in %ld (%.1f cm at most)",
+                     bm.frames, bm.missed, bm.hand[0].rms(true), bm.hand[0].rms(false), bm.hand[1].rms(true),
+                     bm.hand[1].rms(false), bm.hand[0].lag_ms(), bm.hand[1].lag_ms(), bm.hand[0].lag_n, bm.hand[1].lag_n,
+                     bm.hand[0].offset.pops, bm.hand[1].offset.pops, bm.hand[0].offset.most * 100.0f,
+                     bm.hand[1].offset.most * 100.0f, bm.elbow[0].pops, bm.elbow[1].pops, bm.elbow[0].most * 100.0f,
+                     bm.elbow[1].most * 100.0f, bm.knee[0].pops, bm.knee[1].pops, bm.knee[0].most * 100.0f,
+                     bm.knee[1].most * 100.0f, bm.made, bm.made > 0 ? bm.made_sum / bm.made * 100.0 : 0.0,
+                     bm.made_most * 100.0f, bm.moved, bm.moved_most * 100.0f);
+                LOGI("vr: the hand touch without jumps over 10 s: surfaces that changed under a hand %ld/%ld (%.0f/%.0f mm at "
+                     "most, let go in %.0f/%.0f ms), deep ones seen once and not taken %ld/%ld, answers without the surface "
+                     "ridden out %ld/%ld",
+                     ts.eased[0], ts.eased[1], ts.eased_most[0] * 1000.0f, ts.eased_most[1] * 1000.0f, eased_ms(0),
+                     eased_ms(1), ts.unsure[0], ts.unsure[1], ts.ridden[0], ts.ridden[1]);
+            }
+            g_meter.start();
             g_overlay.clear_stats();
         }
         if (g_cutscenes > 0 || g_action_shot_frames > 0) {
@@ -5076,38 +9437,93 @@ void j_step(JNIEnv* env, jclass cls) {
         {
             float moved_m = 0, moved_deg = 0;
             const long moved = g_warp.moved_frames(moved_m, moved_deg);
-            LOGI("vr: smoother motion %s: %ld frames given with motion, %ld of them cuts; the head's movement in the "
+            int body_parts = 0;
+            long body_eyes = 0;
+            const long body_frames = g_warp.body_frames(body_parts, body_eyes);
+            const long lens = g_warp.lens_changes();
+            long web_moved = 0, web_still = 0;  // (0.6.8)
+            const long web_frames = g_warp.web_frames(web_moved, web_still);
+            const WarpObjStats os = g_warp.object_stats();  // (0.6.9 warpobj)
+            LOGI("vr: smoother motion %s: %ld frames given with motion, %ld of them cuts (%ld for the wider or narrower view "
+                 "of a turning head); the head's movement in the "
                  "motion, the room's movement through the world given in %ld frames (%.2f m and %.1f deg in a frame at "
-                 "most)", g_settings.space_warp == 0 ? "off" : !g_headset->makes_frames() ? "not available"
-                 : g_warp_on ? "on now" : "standing by", g_warp.frames(), g_warp.cuts(), moved, moved_m, moved_deg);
+                 "most); his body's own motion in %ld frames (%d parts; %ld part-frames moved with the eyes: no last "
+                 "frame or a leap); his webs' own motion in %ld frames (%ld strands in an eye moved on from the last "
+                 "frame's, %ld new: still in the room); cars and people %s: own motion in %ld frames (draws %ld seen, "
+                 "%ld matched to last frame's, %ld moved, %ld drawn again, %ld alike too near, %ld new or leapt, %ld past "
+                 "the caps; left out: %ld of buffers written lately, %ld of another camera, %ld past the layer's caps)",
+                 g_settings.space_warp == 0 ? "off" : !g_headset->makes_frames() ? "not available"
+                 : g_warp_on ? "on now" : phone_live ? "standing by (the phone is out)" : "standing by",
+                 g_warp.frames(), g_warp.cuts(), lens, moved, moved_m, moved_deg, body_frames, body_parts, body_eyes,
+                 web_frames, web_moved, web_still,
+                 os.failed ? "failed (0.6.8's way)" : g_settings.warp_objects ? "on" : "off (0.6.8's way)", os.frames,
+                 os.seen, os.matched, os.moved, os.drawn, os.ambiguous, os.unmatched, os.capped, os.left_written,
+                 os.left_other, os.left_many);
         }
         const CamStats cs = engine_camera_stats();
         if (three_d) {
-            LOGI("vr: controls over 10 s: A as the jump %ld, finishers by a punch %ld, the game's A prompts shown %ld "
+            LOGI("vr: controls over 10 s: A as the jump %ld, A kept from the game (with nothing to take it: no pause by "
+                 "accident) %ld (%ld so far), finishers by a punch %ld, the game's A prompts shown %ld "
                  "frames (the finisher's %ld), in the air %ld frames, flips %ld so far; swing webs put in the hand that "
                  "holds the trigger %ld; the web from his posed hand: %ld line updates, %ld moved; left alone: not first "
                  "person %ld, not him %ld, unread %ld, no posed hand %ld, its start not his hand joint %ld (0x%08x; his "
                  "joints 0x%08x 0x%08x), the node's box flag %ld",
-                 g_ctl.a_jumps, g_ctl.finisher_punches, g_ctl.a_prompt_frames, g_ctl.finisher_frames, g_ctl.air_frames,
+                 g_ctl.a_jumps, g_ctl.a_kept_off, g_a_kept_off_total, g_ctl.finisher_punches, g_ctl.a_prompt_frames,
+                 g_ctl.finisher_frames, g_ctl.air_frames,
                  g_flip.count, swing_hands_set(), cs.web_calls, cs.web_moves, cs.web_skip[0], cs.web_skip[1],
                  cs.web_skip[2], cs.web_skip[3], cs.web_skip[4], cs.web_start_seen, cs.web_hand_node[0],
                  cs.web_hand_node[1], cs.web_skip[5]);
-            LOGI("vr: web pulls over 10 s: %ld gestures, %ld pulls up the game gave; in the game's combat states %ld frames "
+            LOGI("vr: web pulls over 10 s: %ld gestures, %ld pulls up the game gave; in a fight %ld frames "
                  "(the triggers fists only)", g_ctl.pull_gestures, web_pulls_given(), g_ctl.fight_frames);
+            if (g_settings.reach_prompts || g_settings.slingshot) {
+                LOGI("vr: reaching for the game's buttons over 10 s (option %d): one hand %ld, both %ld (a button for one hand "
+                     "there %ld frames, for both %ld); a hand held out that did not count: its height %ld, aside %ld, its aim "
+                     "%ld, moving %ld, out before the button %ld, the other hand %ld; the slingshot (option %d): taken hold of "
+                     "%ld, drawn %ld, launched %ld (the launch button there %ld frames)",
+                     g_settings.reach_prompts ? 1 : 0, g_ctl.reach_one, g_ctl.reach_two, g_ctl.reach_frames[0],
+                     g_ctl.reach_frames[1], g_ctl.reach_why[0], g_ctl.reach_why[1], g_ctl.reach_why[2], g_ctl.reach_why[3],
+                     g_ctl.reach_why[4], g_ctl.reach_why[5], g_settings.slingshot ? 1 : 0, g_ctl.sling_aimed,
+                     g_ctl.sling_drawn, g_ctl.slung, g_ctl.reach_frames[2]);
+            }
             LOGI("vr: the phone so far: taken from behind the hip %ld times, grips pressed elsewhere %ld (option %d); "
                  "menus placed before him in play %ld", g_phone_grabs, g_phone_grips_elsewhere,
                  g_settings.phone_menus ? 1 : 0, g_menus_placed);
             if (g_phone_grabs > 0) {
                 // 0.6.4: the phone drawn in both eyes, how it woke and went away, and what its screen says of itself
                 LOGI("vr: the phone drawn: %ld frames in his hand in play, %ld under the game's menu, %ld flat%s (%.0f cm "
-                     "long); woke by a look %ld, a tap %ld, the game's menu %ld; the Game app %ld times, %ld finger taps; put "
+                     "long); woke by a look %ld, a tap %ld, the game's menu %ld; the Game app %ld times, %ld finger taps (0.6.9: %ld caught "
+                     "by the sweep, %ld refused to a curled finger, %ld frames the finger stopped on the glass); put "
                      "away by the grip %ld, behind the hip %ld, B %ld, a fight %ld, else %ld; now %s",
                      g_phone_live_frames, g_phone_menu_frames, g_phone_flat_frames,
                      g_phone_gl.usable() ? "" : " (ITS SHADERS FAILED)", g_settings.phone_width * 100.0f, g_phone_woke_look,
-                     g_phone_woke_tap, g_phone_woke_menu, g_phone_games, g_phone_touches, g_phone_away_grip,
+                     g_phone_woke_tap, g_phone_woke_menu, g_phone_games, g_phone_touches, g_phone_swept, g_phone_curled,
+                     g_phone_stopped_frames, g_phone_away_grip,
                      g_phone_away_hip, g_phone_away_b, g_phone_away_fight, g_phone_away_other,
                      g_phone_state == kPhoneAway ? "away" : g_phone_state == kPhoneLocked ? "locked in his hand"
                      : g_phone_state == kPhoneUi ? "its screen on" : "the game's menu on it");
+                {  // 0.6.10 (the owner: "the phone is drawn over my hand")
+                    const PhoneRenderer::Hidden& hid = g_phone_gl.hidden();
+                    LOGI("vr: his hand before the phone (first person): the left eye: a part of it hidden in %ld of %ld looks (all "
+                         "of it in %ld), the right: %ld of %ld (%ld); drawn with no depth of its frame, over his fingers: %ld "
+                         "eye pictures", hid.part_hidden[0], hid.looks[0], hid.all_hidden[0], hid.part_hidden[1],
+                         hid.looks[1], hid.all_hidden[1], g_phone_no_depth);
+                }
+                // 0.6.5: the swing kept, the Camera
+                LOGI("vr: the phone 0.6.5: refused to the hand on a web %ld times; photos %ld (%ld with the selfie lens, "
+                     "%ld could not be read); selfie frames %ld; the Camera's lens now %s, zoom %d",
+                     g_phone_refused, g_phone_photos, g_selfie_photos, g_phone_photo_fails, g_selfie_frames,
+                     g_phone_selfie ? "the selfie one" : "the back one", g_phone_zoom);
+                {  // 0.6.9 (selfie_live)
+                    const glx::LensPicture lp = glx::lens_picture();
+                    LOGI("vr: 0.6.9 the selfie lens %s: %ld live frames, %ld seeds of the world behind him, 0.6.8's way for a "
+                         "while %ld times (no picture of him); since the start the layer's lens picture made in %ld frames, %ld "
+                         "of his draws kept, %ld could not be kept%s",
+                         !g_settings.selfie_live ? "as in 0.6.8 (option selfie_live off)"
+                         : selfie_live_way(now) ? "live (option selfie_live on)" : "in 0.6.8's way now (selfie_live on)",
+                         g_selfie_live_frames, g_selfie_seeds, g_selfie_fallbacks, lp.frames, lp.kept, lp.skipped,
+                         lp.failed ? " (FAILED: 0.6.8's way)" : g_phone_gl.compose_usable() ? "" : " (ITS SHADER FAILED)");
+                    g_selfie_live_frames = g_selfie_seeds = g_selfie_fallbacks = 0;
+                }
                 if (!g_phone_broken && g_phone_cls != nullptr && g_ph_summary != nullptr) {
                     auto s = static_cast<jstring>(env->CallStaticObjectMethod(g_phone_cls, g_ph_summary));
                     if (java_ok(env, "the phone's summary", g_phone_broken) && s != nullptr) {
@@ -5189,8 +9605,55 @@ void j_step(JNIEnv* env, jclass cls) {
                  ik.state == glx::skin::kOff ? "off" : "not found yet",
                  g_ik_posed_frames[0], g_ik_posed_frames[1], g_ik_frames, g_ik_head_hidden, g_gest.punches,
                  g_gest.thwips, g_gest.counters, g_gest.dodges, g_gest.swings, g_gest.fist_frames,
-                 g_gest.frames, g_gest.punches > 0 ? g_gest.peak_sum / g_gest.punches : 0.0, g_gest.peak_least,
+                 g_gest.frames, g_gest.peaks > 0 ? g_gest.peak_sum / g_gest.peaks : 0.0, g_gest.peak_least,
                  g_gest.peak_most, static_cast<double>(g_settings.punch_speed));
+            {  // 0.6.10 (body64): his arms the player's in every frame; his model never culled by the game
+                static long s_fast = 0, s_held = 0, s_restarts = 0;
+                LOGI("vr: 0.6.10 his arms %s: his body known only by its speed in a fast move %ld frames, an arm held where "
+                     "its hand was lost (past 0.10 s) %ld arm-frames, his body back after frames without it %ld times (his "
+                     "arms on the hands at once); his model %s",
+                     g_settings.arms_always ? "always the player's (arms_always on)" : "as 0.6.9 (arms_always off)",
+                     ik.fast_known - s_fast, ik.held_long - s_held, ik.restarts - s_restarts, player_culling_text());
+                s_fast = ik.fast_known, s_held = ik.held_long, s_restarts = ik.restarts;
+            }
+            {  // 0.6.9 (fix15): his mask's lens frames (gl_layer set_lens_ball)
+                const long draws = glx::lens_ball_draws();
+                LOGI("vr: 0.6.9 his mask's lens frames %s: left out round the game's head joint in %ld frames, %ld of their "
+                     "outline's draws (the left eye's); the game's head joint %.0f cm from the eyes on average, %.0f at most",
+                     g_settings.lens_outline ? "hidden (lens_outline on)" : "as 0.6.8 (lens_outline off)", g_lens_frames,
+                     draws - g_lens_draws_seen,
+                     g_lens_frames > 0 ? 100.0 * g_lens_off_sum / g_lens_frames / g_settings.world_scale : 0.0,
+                     100.0 * g_lens_off_most / g_settings.world_scale);
+                g_lens_draws_seen = draws;
+                g_lens_frames = 0;
+                g_lens_off_sum = g_lens_off_most = 0;
+                // 0.6.11 (v68): the white triangle (a piece of his lens past the ball): his lens left out whole
+                static glx::LensWholeStats s_lw;
+                const glx::LensWholeStats lw = glx::lens_whole_stats();
+                LOGI("vr: 0.6.11 his mask's lens in first person: %ld draws left out of the eyes whole (%ld of them with a "
+                     "point past the 32 cm ball, a piece the ball alone would have shown: its farthest %.0f cm from the game's "
+                     "head joint; %ld nearer the frame before's head joint); %ld of a lens's size not near his head (drawn), %ld "
+                     "not read (the ball alone)",
+                     lw.out - s_lw.out, lw.past_ball - s_lw.past_ball, 32.0 * lw.farthest, lw.older_head - s_lw.older_head,
+                     lw.not_near - s_lw.not_near, lw.unread - s_lw.unread);
+                s_lw = lw;
+                LOGI("vr: 0.6.9 his legs' fade near the eyes %s: on in %ld frames, off for want of his legs in %ld",
+                     g_settings.low_fade ? "(low_fade on)" : "off (low_fade off: 0.6.8's)", g_low_frames, g_low_none);
+                g_low_frames = g_low_none = 0;
+                LOGI("vr: 0.6.10 his body near the eyes %s: the dither fade on in %ld frames (each eye its own place in %ld; "
+                     "gone %.1f cm from an eye), his legs part-faded at his head in %ld frames",
+                     g_settings.near_fade ? "(near_fade on)" : "off (near_fade off: 0.6.9's hard cuts)", g_near_frames,
+                     g_near_eyes, static_cast<double>(g_near_gone_cm), g_legs_faded);
+                g_near_frames = g_near_eyes = g_legs_faded = 0;
+                // 1.0.0 (r73): what of him the eyes see now (a change in the VR menu shows here) and his collar
+                LOGI("vr: 1.0.0 his body shown: %s (body_parts %d); his collar %s: closed in %ld frames, not posed yet in %ld",
+                     glx::skin::parts_name(g_settings.body_parts), g_settings.body_parts,
+                     !g_settings.neck_closed ? "open (neck_closed off: 0.6.10's head cut)"
+                     : !(g_settings.body_fade && g_settings.near_fade) ? "open (it needs body_fade and near_fade on)"
+                                                                       : "closed (neck_closed on)",
+                     g_lid_frames, g_lid_waits);
+                g_lid_frames = g_lid_waits = 0;
+            }
             const CombatStats cbs = combat_stats();
             LOGI("vr: the target by hand: SelectTarget %ld runs, aimed %ld (the setter called %ld), lines with no eye %ld, "
                  "with no enemy on them %ld, enemy set unreadable %ld; %d enemies near at the last line; %ld animation "
@@ -5203,7 +9666,66 @@ void j_step(JNIEnv* env, jclass cls) {
                  g_gc.strikes_landed, g_gc.strikes_landed > 0 ? g_gc.land_ms_sum / g_gc.strikes_landed : 0.0,
                  g_gc.land_ms_most, g_gc.aimed[0], g_gc.aimed[1], g_gc.landings, g_gc.swing_webs, g_gc.shots[0],
                  g_gc.shots[1], g_gc.heavy, g_gc.counters, g_gc.steps);
+            {
+                // 0.6.5 where the warning and the blows come from, and the hit-stop (nothing while their options are off)
+                const ThreatStats th = threat_stats();
+                if (g_settings.haptic_direction) {
+                    LOGI("vr: felt on their side over 10 s: warnings by an enemy %ld (%ld with his place known), blows taken %ld "
+                         "(from the attacker %ld, the blow's own way %ld, the enemy that warned %ld, nobody known %ld; the first "
+                         "two both known %ld times, agreeing %ld); felt on a side or ahead %ld, behind %ld",
+                         th.warnings, th.warned, th.blows, th.from[kBlowAttacker], th.from[kBlowWay], th.from[kBlowWarned],
+                         th.from[kBlowNobody], th.both, th.agree, g_gc.sided, g_gc.behind);
+                }
+                const HitStopCount hsc = hit_stop_stats();
+                if (g_settings.hit_stop) {
+                    LOGI("vr: hit-stop over 10 s: hard punches landed %ld, the world frozen %ld times (%ld ended early); left out: "
+                         "another slow motion %ld, too soon after the last %ld, too old %ld, no call made %ld",
+                         hsc.asked, hsc.frozen, hsc.ended, hsc.busy, hsc.rest, hsc.late, hsc.blocked);
+                }
+                // 0.6.5 the game's own events felt (haptic_events: first person)
+                const EvCount evc = g_ev_player.count;
+                if (g_settings.haptic_events) {
+                    LOGI("vr: game events over 10 s: the game's sounds looked at %ld; seen: a ring %ld, hung up %ld, "
+                         "qte good %ld, bad %ld, interaction %ld, alarm or mission failed %ld, super combo %ld, blasts "
+                         "%ld (%ld placed); felt: %ld events, %ld clips; left out: too soon %ld, nothing to feel (a "
+                         "blast far off or not placed) %ld, no room %ld, too late %ld; ring trills stopped %ld",
+                         g_ev_runs, g_ev_seen[kEvRing], g_ev_seen[kEvRingStop], g_ev_seen[kEvGood], g_ev_seen[kEvBad],
+                         g_ev_seen[kEvTick], g_ev_seen[kEvLong], g_ev_seen[kEvSurge], g_ev_seen[kEvBlast], g_ev_placed,
+                         evc.started, g_ev_felt, evc.too_soon, evc.nothing, evc.full, evc.late, evc.ring_stopped);
+                }
+                g_ev_player.count = EvCount{};
+                std::fill(g_ev_seen, g_ev_seen + kEvKinds, 0L);
+                g_ev_placed = g_ev_felt = g_ev_runs = 0;
+            }
             g_gc = GameCount{};
+            // 0.6.5 how fast his blows land (combat_speed.h)
+            const CombatSpeedStats csp = take_combat_speed_stats();
+            LOGI("vr: how fast his blows land (%s): punches thrown %ld, taken by an attack %ld (%.0f ms from the throw on "
+                 "average), too old %ld (%ld the game free 0.4 s, %ld busy 0.7 s), a newer one in their place %ld; attacks begun by a throw "
+                 "%ld, by none %ld; the attack button answered for a waiting punch %ld, a tap "
+                 "of X the game still remembered refused %ld; blows landed %ld (%.0f ms from the attack's start on average); "
+                 "steps sped %ld (at most %.1fx the game's), left at the game's own %ld",
+                 g_settings.combat_speed == 2 ? "instant" : g_settings.combat_speed == 1 ? "fast" : "the game's own",
+                 csp.thrown, csp.taken, csp.taken > 0 ? csp.wait_ms / csp.taken : 0.0, csp.late, csp.late_ready, csp.late_busy, csp.newer, csp.begun, csp.begun_none, csp.answered,
+                 csp.echoes, csp.landed, csp.landed > 0 ? csp.to_hit_ms / csp.landed : 0.0, csp.steps,
+                 static_cast<double>(csp.speed_most), csp.unknown);
+            // 0.6.9 (inputs O) webs from the triggers in a fight (web_taps.h)
+            {
+                const WebTapStats w = take_web_tap_stats();
+                const long took = w.shots + w.combos + w.seconds;
+                LOGI("vr: webs in fights over 10 s (%s): %ld taps (left %ld, right %ld): %ld web shots begun, %ld by a shot's second "
+                     "ball, %ld web combos; %ld kept for the game (%.0f ms on average, %.0f at most); no web: %ld one waited already, "
+                     "%ld held (the seal), %ld no enemy the game would take, %ld he was busy all along, %ld the fight over; not taps: %ld in a "
+                     "fist, %ld the screen's; balls out left %ld, right %ld (%ld from the other hand than the game's clip); fights "
+                     "begun %ld, ended %ld, now %s; %ld frames between blows kept in them",
+                     g_settings.web_taps ? "every tap" : "the game's own", w.taps[0] + w.taps[1], w.taps[0], w.taps[1], w.shots, w.seconds,
+                     w.combos, w.kept, took > 0 ? w.wait_ms / took : 0.0, w.wait_most_ms, w.refused[web_taps::kOne],
+                     w.refused[web_taps::kHeld], w.refused[web_taps::kUnasked], w.refused[web_taps::kBusy], w.refused[web_taps::kEnded],
+                     w.refused[web_taps::kFist], w.refused[web_taps::kScreen], g_web_balls_felt[0], g_web_balls_felt[1], w.swapped,
+                     g_fight.begins, g_fight.ends, g_fight.on ? "in one" : "in none", g_fight.bridged - g_fight_bridged);
+                g_web_balls_felt[0] = g_web_balls_felt[1] = 0;
+                g_fight_bridged = g_fight.bridged;
+            }
             LOGI("vr: his body's state over 10 s (the game's own state machine, %ld steps its word): standing %ld, "
                  "running %ld, in the air %ld, on a wall %ld, swinging %ld, not known %ld steps (now %s, type %d; %.1f "
                  "m/s level, %.1f m/s up; the fastest fall %.1f m/s); his model's up off the world's %.0f deg on a wall "
@@ -5260,12 +9782,62 @@ void j_step(JNIEnv* env, jclass cls) {
                      q.answers, q.fine, q.unseen, q.enters, q.pivots, q.rope, q.haul_most, q.anchor_frames, q.anchor_no,
                      q.refused, q.lines, q.strand_frames[0], q.strand_frames[1]);
                 const DriveStats ds = swing_drive_stats();
+                const WebHideStats hs = engine_camera_web_hide_stats();
+                LOGI("vr: 0.6.5 webs over 10 s (weight x%.1f, speed x%.1f, zip x%.1f): held by the world's own ray %ld, by "
+                     "its aim's help round the shot %ld, by the picture %ld, nothing %ld (the world unable %ld); the world's "
+                     "rays: %ld shots asked, %ld rays, %ld met on the line, %ld by a ring, %ld nothing, %ld could not; "
+                     "launches off a building %ld (%.1f m/s at most), let go as he passed it %ld; the game's own swing "
+                     "line hidden %ld updates (%ld lines%s), left out of %ld pictures (%ld lines from the step they were shot in)",
+                     g_settings.swing_weight, g_settings.swing_speed, g_settings.zip_strength, q.by_world, q.by_help,
+                     q.by_depth, q.by_nothing, q.world_cannot, ds.web_asks, ds.web_rays, ds.web_hits, ds.web_helped,
+                     ds.web_nothing, ds.web_cannot, q.launches, q.launch_most, q.launch_let_go, hs.hidden, hs.lines,
+                     hs.blocked ? ", OFF this run: the last run crashed in it" : "", hs.pictures, hs.fresh);
                 LOGI("vr: 0.6.4 his speed on the webs over 10 s: %ld rides, %ld steps (%ld in the game's Swing), fastest %.1f "
                      "m/s, %.1f m risen at most, %ld zips asked (%.1f m/s at most) and %ld given, the web taken by the other "
                      "hand %ld/%ld, let go %ld (the last at %.1f m/s), flown on %ld, stopped by the world %ld steps, skimmed %ld, "
                      "the ground looked for %ld times and seen %ld",
                      ds.rides, ds.steps, ds.kept, ds.fastest, ds.highest, q.zips, q.zip_most, ds.zips, q.taken[0], q.taken[1],
                      ds.releases, ds.let_go_at, ds.flights, ds.blocked, ds.skims, ds.rays, ds.ray_hits);
+                if (q.boosts + q.zip_unknown + q.yanks_067 > 0) {
+                    LOGI("vr: 0.6.8 web zips over 10 s: %ld along his swing in the air (%ld with no way known), %ld launches; "
+                         "the 0.6.7 yank would have zipped %ld times (all past the zips now: gentle pulls, an arm moved "
+                         "across the web, the head, a hold's first moment, a second zip on one web); 0.6.9 grown with the "
+                         "pull %ld times (%.1f m/s at most); 0.6.10 zips 0.6.9 would have cut or delayed (in a web's first "
+                         "0.25 s) %ld, refused (a new web within 0.8 s) %ld, %.0f%% of each air zip at once",
+                         q.boosts, q.zip_unknown, q.launches, q.yanks_067, g_zip_grown, g_zip_grown_most, q.yank_early,
+                         q.yank_chain, 100.0f * kZipKick);
+                    g_zip_grown = 0;
+                    g_zip_grown_most = 0;
+                }
+                if (q.look_asked + q.look_fist > 0) {
+                    const float n = static_cast<float>(std::max(1L, q.look_seen));
+                    LOGI("vr: 0.6.11 web zips where he looks over 10 s (option %d): %ld yanks with trigger and then grip, %ld given; "
+                         "none: not in the air %ld, a wall held %ld, looking into the wall he was at %ld, no way known %ld; %ld yanks "
+                         "with a grip closed before the trigger (the zip along the swing); on average %.1f m/s before, %.1f m/s %.1f s "
+                         "after, %.0f deg off his look (%.0f at most)", g_settings.look_zip ? 1 : 0, q.look_asked, q.look_given,
+                         q.look_no[kLookNoAir], q.look_no[kLookNoHold], q.look_no[kLookNoWall], q.look_no[kLookNoWorld], q.look_fist,
+                         q.look_before / n, q.look_after / n, kLookSeen, q.look_off / n, q.look_off_most);
+                }
+                if (q.held_far > 0 || q.left_behind[0] + q.left_behind[1] > 0) {
+                    // (0.6.9 fix15: and those let go as left far behind: 0.6.8 let every web caught past 65 m go at once)
+                    LOGI("vr: 0.6.8 the webs' reach over 10 s (%.0f m): %ld held past the 0.6.7 reach of 50 m, the farthest "
+                         "%.1f m from the hand; 0.6.9 let go as left far behind (%.0f m past the catch, %.0f at least) %ld / %ld",
+                         kWebReach, q.held_far, q.held_farthest, kLeftBehindPast, kLeftBehindLeast, q.left_behind[0],
+                         q.left_behind[1]);
+                }
+                if (q.shots[0] + q.shots[1] + q.sound_left_out > 0) {
+                    LOGI("vr: 0.6.10 the web sound over 10 s: %ld of %ld shots sounded as the web left his hand, the game's "
+                         "copy at its swing start left out %ld times", q.sounded, q.shots[0] + q.shots[1], q.sound_left_out);
+                }
+                if (q.looks[0] + q.looks[1] + q.looks[2] + q.looks[3] > 0) {
+                    LOGI("vr: 0.6.8 the webs' looks over 10 s: twirl %ld, straight %ld, wide %ld, whip %ld",
+                         q.looks[kWebSetTwirl], q.looks[kWebSetStraight], q.looks[kWebSetWide], q.looks[kWebSetWhip]);
+                }
+                if (q.air_yanks > 0) {
+                    LOGI("vr: 0.6.6 Web Lift over 10 s (the game's skill, level %d of 3: up x%.3f): %ld yanks in the air, %ld "
+                         "thrown up faster (%.1f m/s up at most), the skill not read %ld times",
+                         q.lift_level, web_lift_rise(q.lift_level), q.air_yanks, q.lifted, q.lift_most, q.lift_unread);
+                }
                 g_ps = PhysStats{};
                 const SpideyStats ss = spidey_stats();
                 LOGI("vr: 0.6.4 Spider-Sense over 10 s (%s, %.0f s between): asked %ld times, began %ld, refused by the game's "
@@ -5273,6 +9845,47 @@ void j_step(JNIEnv* env, jclass cls) {
                      "motion update ran %ld times; the game's clock at %.0f%%",
                      g_settings.spidey_sense ? "on" : "off", g_settings.spidey_sense_cooldown, ss.asked, ss.started,
                      ss.refused, ss.not_ready, ss.sounds, ss.hook_runs, spidey_game_time_scale() * 100.0f);
+                LOGI("vr: 0.6.6 Spider-Sense with %s, lasts %d s (0: until he ends it): the stick clicked %ld times, held (the "
+                     "serums) %ld, refused by a guard %ld (0.6.8: the stick pushed %ld, a button %ld, a quick-time event, the phone "
+                     "or a hold %ld); begun again after the game's own %ld, ended by him or with play %ld (by his click %ld, "
+                     "its seconds kept); 0.6.9 counted that 0.6.8 refused: held 0.2-0.4 s %ld, the stick held out %ld (the "
+                     "stick refuses only when driven out with the click)",
+                     g_settings.spidey_sense_with == kSenseClick ? "the stick's click"
+                     : g_settings.spidey_sense_with == kSenseTemple ? "a hand at the temple" : "the thumb rest layer",
+                     g_settings.spidey_sense_length, ss.clicks, ss.click_held, ss.click_guarded, ss.guard_stick, ss.guard_button,
+                     ss.guard_blocked, ss.again, ss.ended, ss.ended_by_him, ss.click_slow_ok, ss.click_out_ok);
+                // 0.6.5 climbing by hand and wall runs: the lead's side (the holds) and climb.h's (the game moved)
+                const ClimbLog& cl = g_cl;
+                LOGI("vr: climbing over 10 s (climbing %s, wall runs %s, launch x%.1f%s): the tick %ld/%ld, holds taken "
+                     "%ld/%ld (%ld/%ld a moment after the press, %ld/%ld near the wall), let go %ld/%ld (%ld throws, the arm at %.1f m/s at most), "
+                     "lost %ld/%ld (slipped %ld/%ld, nothing in the world there %ld/%ld); all let go: his place jumped %ld, "
+                     "a state of the game's own %ld, out of play %ld, recentred %ld; presses at a surface that took no "
+                     "hold: a fight %ld, a web %ld, the phone %ld, the floor he stands on %ld, before the touch said so "
+                     "%ld, climbing off %ld; A off the wall %ld, webs pulled off it %ld; held %ld frames (the arm %.0f cm "
+                     "from its hold at most); the game's OnWall entered %ld times (%ld with the hands or a run); run "
+                     "steps felt %ld, walls met %ld",
+                     g_settings.climbing ? "on" : "off", g_settings.wall_run ? "on" : "off", g_settings.climb_launch,
+                     g_physics_on ? "" : ", not here: Physics swinging in first person only", cl.ready[0], cl.ready[1],
+                     cl.taken[0], cl.taken[1], cl.late[0], cl.late[1], cl.taken_near[0], cl.taken_near[1], cl.let_go[0],
+                     cl.let_go[1], cl.throws,
+                     cl.arm_most, cl.lost[0], cl.lost[1], cl.slips[0], cl.slips[1], cl.nothing[0], cl.nothing[1],
+                     cl.dropped_place, cl.dropped_state, cl.dropped_play, cl.dropped_recentre, cl.no_fight, cl.no_web,
+                     cl.no_phone, cl.no_floor, cl.no_touch, cl.no_off, cl.a_off, cl.webs_off, cl.held_frames,
+                     cl.held_most * 100.0f, cl.onwall_in, cl.onwall_in_ours, cl.run_steps, cl.wall_hits);
+                g_cl = ClimbLog{};
+                const ClimbDriveStats cs = climb_drive_stats();
+                const ClimbDriveState cst = climb_drive_state();
+                LOGI("vr: climbing in the game over 10 s%s: %ld steps (%ld in the air, %ld on a wall, %ld on his feet), "
+                     "its OnWall update wrapped %ld (fed %ld), R2 asked %ld; onto the wall asked %ld (yes %ld, no %ld), his "
+                     "height told %ld; climbed %.1f m by hand; throws %ld (%.1f m/s at most), pushes off the wall %ld, jumps %ld, clambers %ld (the "
+                     "game's own %ld); wall runs %ld (handed to the game's own %ld, over the top %ld, lost %ld; %.1f m run, %.1f "
+                     "m/s at most); holds refused %ld, the world's rays %ld, steps at a wall's open edge %ld",
+                     cst.works ? "" : " (OFF this run: the last run crashed in a call of it)", cs.steps, cs.air_steps,
+                     cs.wall_steps, cs.ground_steps, cs.wraps, cs.fed, cs.presses, cs.attach_asked, cs.attached,
+                     cs.attach_no, cs.distance_told, cs.climbed, cs.launches, cs.launch_most, cs.pushes, cs.jumps,
+                     cs.clambers,
+                     cs.game_clambers, cs.runs, cs.run_handed, cs.run_over, cs.run_lost, cs.run_metres, cs.run_fastest,
+                     cs.refused, cs.rays, cs.edges);
             }
             LOGI("vr: his hands against the controllers (the IK's reach), the frames each arm was settled: left %ld frames, "
                  "the wrist %.1f cm off on average (%.1f at most), its line %.0f deg (%.0f); right %ld frames, %.1f cm "
@@ -5363,6 +9976,8 @@ bool on_load(JavaVM* vm, JNIEnv* env) {
         g_opts_input = method("input", "(FFZZI)I");
         g_opts_render = method("render", "(Ljava/nio/ByteBuffer;)Z");
         g_opts_note = method("renderNote", "(Ljava/lang/String;Ljava/nio/ByteBuffer;)Z");
+        g_opts_setup = method("openSetup", "()Z");                              // 0.6.9 (menus K)
+        g_opts_calib = method("calibration", "(IFFFLjava/lang/String;)V");      // 0.6.9 (menus F)
     }
     // 0.6.4 the phone's screen and the port's own sounds
     g_phone_cls = global_class(env, "io/github/moistman42069/tasm2revr/vr/PhoneUi");
@@ -5386,6 +10001,10 @@ bool on_load(JavaVM* vm, JNIEnv* env) {
         g_ph_summary = find(g_phone_cls, "summary", "()Ljava/lang/String;");
         g_ph_input = find(g_phone_cls, "input", "(FFZZI)I");
         g_ph_render = find(g_phone_cls, "render", "(Ljava/nio/ByteBuffer;)Z");
+        g_ph_game_opened = find(g_phone_cls, "gameOpened", "()V");
+        g_ph_selfie = find(g_phone_cls, "selfie", "()Z");
+        g_ph_zoom = find(g_phone_cls, "zoom", "()I");
+        g_ph_photo = find(g_phone_cls, "photo", "(Ljava/nio/ByteBuffer;IIZ)V");
         g_sound_play = find(g_sound_cls, "play", "(Ljava/lang/String;F)V");
         g_sound_hold = find(g_sound_cls, "hold", "(Z)V");
     }

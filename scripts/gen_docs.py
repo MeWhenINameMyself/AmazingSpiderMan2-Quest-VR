@@ -230,8 +230,8 @@ def changelog_md():
     text = src.read_text(encoding="utf8").replace("\r\n", "\n")
     out = [GENERATED.format(src="assets/whats_new.txt"),
            "# Changelog\n\n",
-           "What each version changed, as the launcher's **What's new** tells it (newest first). Every version so far is a "
-           "test build for the headset.\n"]
+           "What each version changed, as the launcher's **What's new** tells it (newest first). 1.0.0 is the "
+           "first release; the versions before it were test builds.\n"]
     for block in re.split(r"\n\s*\n", text.strip()):
         lines = [x.strip() for x in block.split("\n") if x.strip()]
         if not lines:

@@ -71,8 +71,19 @@ def main():
     exe = out / "gl_stereo_test.exe"
     cmd = [str(LLVM / "clang++.exe"), "-std=c++20", "-O1", "-g", "-Wall", "-Wno-unused-function", "-Wno-missing-braces",
            "-Wno-language-extension-token", "-D_CRT_SECURE_NO_WARNINGS", "-DNOMINMAX", "-DEGL_NO_PLATFORM_SPECIFIC_TYPES",
-           "-I", str(NATIVE), "-isystem", str(inc), str(ROOT / "tests/gl_stereo_test.cpp"),
-           str(NATIVE / "gl/skin_ik.cpp"), *map(str, libs), "-o", str(exe)]
+           "-I", str(NATIVE), "-I", str(NATIVE / "xr"), "-isystem", str(inc), str(ROOT / "tests/gl_stereo_test.cpp"),
+           str(NATIVE / "gl/skin_ik.cpp"), str(NATIVE / "vr/overlay.cpp"), *map(str, libs), "-o", str(exe)]
+    # (0.6.10 collide67: the hands' touch, vr/overlay.cpp with its GL, end to end against the layer's depth copies)
+    if "dots_begin" not in (NATIVE / "gl/gl_layer.h").read_text(encoding="utf-8"):  # (0.6.6's: an older layer has none)
+        cmd.insert(1, "-DTVR_NO_DOTS")
+    if "EarlyLens" not in (NATIVE / "vr/eye_frustum.h").read_text(encoding="utf-8"):  # (0.6.6's first draws: none older)
+        cmd.insert(1, "-DTVR_NO_EARLY")
+    if "set_head_follow" not in (NATIVE / "gl/gl_layer.h").read_text(encoding="utf-8"):  # (0.6.8's: none older)
+        cmd.insert(1, "-DTVR_NO_FOLLOW")
+    if "set_lens(" not in (NATIVE / "gl/gl_layer.h").read_text(encoding="utf-8"):  # (0.6.9 selfie_live: none older)
+        cmd.insert(1, "-DTVR_NO_SELFIE_LIVE")
+    if "kMvChipMs" in (NATIVE / "gl/gl_layer.cpp").read_text(encoding="utf-8"):  # (0.6.10: the depth's ways; 0.6.9's has none)
+        cmd.insert(1, "-DTVR_MV_DEPTH")
     if subprocess.run(cmd).returncode != 0:
         sys.exit("test_gl_stereo: the build failed")
     env = dict(os.environ)

@@ -29,6 +29,9 @@ public final class InGameOptions {
     static final int UP = 1, DOWN = 2, LEFT = 4, RIGHT = 8, ACTIVATE = 16, BACK = 32, PAGE_PREV = 64, PAGE_NEXT = 128;
     // input's answer
     static final int REDRAW = 1, SETTINGS_CHANGED = 2, CLOSE = 4, CLICK = 8;
+    // 0.6.9 (menus F): the VR setup's Body step wants the body measured this frame (tasm2vr.cpp: vr/body_calib.h, its
+    // answer through calibration())
+    static final int MEASURE = 16;
 
     private static final String TAG = "TASM2VR";
     private static final int ROW_H = 52, TOP = 72, TABS_H = 58, LIST_TOP = TOP + TABS_H + 10, HELP_H = 150,
@@ -48,7 +51,8 @@ public final class InGameOptions {
     /** One thing the pointer can hit, as the last picture placed it. */
     private static final class Hit {
         final RectF box;
-        final int kind;  // 0 tab, 1 row, 2 row's less, 3 row's more, 4 scroll up, 5 scroll down, 6 close
+        final int kind;  // 0 tab, 1 row, 2 row's less, 3 row's more, 4 scroll up, 5 scroll down, 6 close; 0.6.9 the
+                         // setup's: 10 next, 11 back, 12 a choice card (index: which)
         final int index;
 
         Hit(RectF box, int kind, int index) {
@@ -61,7 +65,8 @@ public final class InGameOptions {
     /** A row: an option, or one of the page's buttons. */
     private static final class Row {
         final Options.Option option;
-        final int button;  // 0 none, 1 recommended, 2 save logs
+        final int button;  // 0 none, 1 recommended, 2 save logs; 0.6.9 (setup): 3 the setup's comfort recommended, 4
+                           // measure again, 5 the body not measured, 6 run the VR setup
 
         Row(Options.Option option, int button) {
             this.option = option;
@@ -85,6 +90,41 @@ public final class InGameOptions {
     private static volatile boolean messageChanged;
     private static boolean messageShown;
     private static boolean changedSinceOpen;
+
+    // ---- 0.6.9 (menus K+F; the owner's items K, the Titanfall 2 VR-style first run, and F, body calibration): the VR
+    // setup. Opens by itself in the headset until done (setup_done; tasm2vr.cpp setup_auto_open), or from the Comfort
+    // page's Run the VR setup. Its steps, in order: comfort and safety, standing or seated, the comfort choices (as
+    // recommended, the best for VR), the dominant hand, the body measured (stand tall, arms out: vr/body_calib.h), the
+    // controls, a short practice. Every choice is an option of the launcher too (same keys). Closed at any step (the X):
+    // done, as it is then, and never shown by itself again.
+    private static final int S_WELCOME = 0, S_STANCE = 1, S_COMFORT = 2, S_HAND = 3, S_BODY = 4, S_CONTROLS = 5,
+        S_PRACTICE = 6, S_STEPS = 7;
+    private static final String[] SETUP_TITLES = {"Welcome to Spider-Man in VR", "How do you play?", "Comfort",
+        "Your dominant hand", "Your body", "The controls", "Try them"};
+    private static final Options.Option[] SETUP_COMFORT = {Options.CAMERA, Options.TURN, Options.SNAP,
+        Options.TURN_SPEED, Options.SNAP_BLINK, Options.VIGNETTE, Options.VIGNETTE_STRENGTH};
+    private static final String[][] PRIMER = {
+        {"Move, turn", "Left stick, right stick", "Right stick, left stick"},
+        {"Shoot a web, swing", "Pull a trigger with that hand open; keep it held to swing"},
+        {"Web zip", "In the air, yank the web hand back hard and fast"},
+        {"Zip where you look", "Hold the trigger (web), squeeze that grip too, then yank"},
+        {"Jump, flips", "A; in the air hold A and flick the stick", "X; in the air hold X and flick the stick"},
+        {"Punch", "Squeeze the grip (a fist) and throw it"},
+        {"Web shot in a fight", "Tap a trigger with that hand open"},
+        {"Dodge", "Lean or duck quickly, or push a palm at them"},
+        {"Spider-Sense", "A short click of the left stick", "A short click of the right stick"},
+        {"Climb", "A hand on a wall, close its grip, pull"},
+        {"The phone", "Squeeze a grip with that hand behind your hip"},
+        {"VR options, recentre", "Hold Menu 1 s; click both sticks"},
+    };
+    private static int setup = -1;          // the step shown; -1 the options
+    private static boolean measuring;       // the Body step measures (MEASURE)
+    private static int calState;            // vr/body_calib.h State: 0 waiting, 1 measuring, 2 done
+    private static float calProgress;
+    private static String calWhy = "";
+    private static boolean setupChanged;    // a value saved outside activate (the body measured): SETTINGS_CHANGED
+    private static boolean triedTrigger, triedGripL, triedGripR, triedA;
+    private static int hoverSetup = -1;     // the setup's button or card under the pointer (its Hit kind * 16 + index)
 
     /**
      * 0.6.4 (the owner: the launcher's Controls and a Hints section in the headset too, "in case people miss
@@ -140,6 +180,7 @@ public final class InGameOptions {
             } else {
                 config.reload();
             }
+            setup = -1;
             row = rows().isEmpty() ? -1 : 0;
             scroll = 0;
             hoverTab = hoverZone = -1;
@@ -150,6 +191,98 @@ public final class InGameOptions {
         } catch (Throwable e) {
             Log.e(TAG, "the VR options could not open", e);
             return false;
+        }
+    }
+
+    /** 0.6.9 (menus K): opened as the VR setup, at its first step. False: no context yet. */
+    public static boolean openSetup() {
+        if (!open()) {
+            return false;
+        }
+        setSetupStep(S_WELCOME);
+        Log.i(TAG, "vr setup: opened");
+        return true;
+    }
+
+    private static void setSetupStep(int step) {
+        setup = step;
+        row = -1;
+        scroll = 0;
+        hoverSetup = -1;
+        dirty = true;
+        if (step == S_BODY) {
+            // measured already: shown, Measure again redoes it; else measured at once
+            measuring = num(Options.BODY_SPAN) <= 0;
+            calState = 0;
+            calProgress = 0;
+            calWhy = "";
+        } else {
+            measuring = false;
+        }
+        if (step == S_PRACTICE) {
+            triedTrigger = triedGripL = triedGripR = triedA = false;
+        }
+    }
+
+    private static float num(Options.Option o) {
+        try {
+            return Float.parseFloat(config.get(o));
+        } catch (Throwable e) {
+            return 0;
+        }
+    }
+
+    /** The setup done (finished or closed): saved, never shown by itself again. */
+    private static int finishSetup(boolean finished) {
+        try {
+            config.set(Options.SETUP_DONE, "1");
+        } catch (Throwable e) {
+            Log.e(TAG, "vr setup: could not save that it is done", e);
+        }
+        Log.i(TAG, "vr setup: " + (finished ? "finished" : "closed at step " + (setup + 1) + " of " + S_STEPS)
+            + " (stance " + config.get(Options.PLAY_STANCE) + ", left-handed " + config.get(Options.LEFT_HANDED)
+            + ", eyes " + config.get(Options.BODY_EYE) + " m, span " + config.get(Options.BODY_SPAN) + " m)");
+        setup = -1;
+        measuring = false;
+        changedSinceOpen = true;
+        return CLOSE | SETTINGS_CHANGED;
+    }
+
+    /**
+     * 0.6.9 (menus F): each frame the Body step measures (MEASURE), what vr/body_calib.h has: its state (0 waiting for
+     * the pose, 1 measuring, 2 done), how far (0..1), the eyes' standing height over the floor and the wrists' span (m,
+     * when done; eye 0: the floor unknown) and, when it changed, why it waits (else null).
+     */
+    public static void calibration(int state, float progress, float eye, float span, String why) {
+        try {
+            if (setup != S_BODY || !measuring || config == null) {
+                return;
+            }
+            if (why != null && !why.equals(calWhy)) {
+                calWhy = why;
+                dirty = true;
+            }
+            if (state != calState || Math.abs(progress - calProgress) >= 0.04f) {
+                calState = state;
+                calProgress = progress;
+                dirty = true;
+            }
+            if (state == 2 && span > 0) {
+                measuring = false;
+                config.set(Options.BODY_SPAN, Config.format(span, 0.01f));
+                boolean seated = "1".equals(config.get(Options.PLAY_STANCE));
+                if (eye > 0 && !seated) {
+                    config.set(Options.BODY_EYE, Config.format(eye, 0.01f));
+                }
+                setupChanged = true;
+                changedSinceOpen = true;
+                Log.i(TAG, "vr setup: measured: eyes " + (eye > 0 ? Config.format(eye, 0.01f) + " m" : "unknown (no floor)")
+                    + (seated ? " (seated: not kept)" : "") + ", wrists " + Config.format(span, 0.01f) + " m apart");
+                dirty = true;
+            }
+        } catch (Throwable e) {
+            Log.e(TAG, "vr setup: the measurement could not be saved", e);
+            measuring = false;
         }
     }
 
@@ -168,6 +301,20 @@ public final class InGameOptions {
 
     private static List<Row> rows() {
         List<Row> out = new ArrayList<>();
+        if (setup >= 0) {
+            if (setup == S_COMFORT) {
+                for (Options.Option o : SETUP_COMFORT) {
+                    out.add(new Row(o, 0));
+                }
+                out.add(new Row(null, 3));
+            } else if (setup == S_BODY) {
+                out.add(new Row(Options.BODY_EYE, 0));
+                out.add(new Row(Options.BODY_SPAN, 0));
+                out.add(new Row(null, 4));
+                out.add(new Row(null, 5));
+            }
+            return out;
+        }
         if (onTextPage()) {
             return out;
         }
@@ -176,6 +323,9 @@ public final class InGameOptions {
             if (o.page.equals(name)) {
                 out.add(new Row(o, 0));
             }
+        }
+        if (Options.COMFORT.equals(name)) {
+            out.add(new Row(null, 6));  // 0.6.9 (menus K)
         }
         if (Options.SUPPORT.equals(name)) {
             out.add(new Row(null, 2));
@@ -202,6 +352,9 @@ public final class InGameOptions {
     private static int handle(float u, float v, boolean hover, boolean press, int nav) {
         if (config == null) {
             return CLOSE;
+        }
+        if (setup >= 0) {
+            return handleSetup(u, v, hover, press, nav);
         }
         int out = 0;
         List<Row> rows = rows();
@@ -371,6 +524,36 @@ public final class InGameOptions {
                 saveLogs();
                 return 0;
             }
+            if (r.button == 3) {
+                for (Options.Option o : SETUP_COMFORT) {
+                    config.set(o, o.fallback);
+                }
+                note("Comfort is back to the recommended settings.");
+                changedSinceOpen = true;
+                return SETTINGS_CHANGED;
+            }
+            if (r.button == 4) {
+                measuring = true;
+                calState = 0;
+                calProgress = 0;
+                calWhy = "";
+                dirty = true;
+                return 0;
+            }
+            if (r.button == 5) {
+                config.set(Options.BODY_EYE, "0.00");
+                config.set(Options.BODY_SPAN, "0.00");
+                measuring = false;
+                calState = 0;
+                note("Not measured: his arms learn your reach as you play.");
+                changedSinceOpen = true;
+                return SETTINGS_CHANGED;
+            }
+            if (r.button == 6) {
+                setSetupStep(S_WELCOME);
+                Log.i(TAG, "vr setup: opened from the Comfort page");
+                return 0;
+            }
             Options.Option o = r.option;
             if (o.kind == Options.Kind.NUMBER) {
                 config.step(o, dir);
@@ -387,6 +570,9 @@ public final class InGameOptions {
             }
             changedSinceOpen = true;
             Log.i(TAG, "vr options: " + o.key + " = " + config.get(o));
+            if (o == Options.RESOLUTION) {
+                note("The picture is made at " + config.get(o) + "% in a moment.");  // 0.6.7: at once
+            }
             return o.store == Options.Store.VR && !Options.nextStart(o) ? SETTINGS_CHANGED : 0;
         } catch (Throwable e) {
             note("Could not save that: " + e.getMessage());
@@ -524,6 +710,10 @@ public final class InGameOptions {
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(BG);
         c.drawRoundRect(new RectF(0, 0, WIDTH, HEIGHT), 28, 28, paint);
+        if (setup >= 0) {
+            drawSetup(c);
+            return;
+        }
 
         // the title
         paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
@@ -622,6 +812,9 @@ public final class InGameOptions {
             help = "Choose a page with the stick (left and right) or point at it. Down goes to its options.";
         } else if (chosen.button == 1) {
             help = "Every option on this page back to the one recommended for the Quest 3 (the launcher's defaults).";
+        } else if (chosen.button == 6) {
+            help = "The short VR setup again: comfort, standing or seated, turning, your dominant hand, your body's size "
+                + "(stand tall, arms out) and the controls.";
         } else if (chosen.button == 2) {
             help = "Everything to send when something goes wrong (the VR log, the last crash report and records) in one "
                 + "file: " + LogExport.where() + "/" + LogExport.ALL + ". The Files app, and a PC over USB, find it "
@@ -792,7 +985,12 @@ public final class InGameOptions {
         paint.setTextSize(25);
         float base = top + ROW_H / 2f + 9;
         if (r.button != 0) {
-            String text = r.button == 1 ? "Recommended settings for this page" : "Save the logs to Downloads";
+            String text = r.button == 1 ? "Recommended settings for this page"
+                : r.button == 2 ? "Save the logs to Downloads"
+                : r.button == 3 ? "Recommended (the best for VR)"
+                : r.button == 4 ? "Measure again"
+                : r.button == 5 ? "Not measured (learn my reach as I play)"
+                : "Run the VR setup";
             paint.setColor(chosen ? Color.WHITE : TEXT);
             paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
             c.drawText(text, (WIDTH - paint.measureText(text)) / 2f, base, paint);
@@ -831,6 +1029,8 @@ public final class InGameOptions {
         String value = shown(o);
         paint.setColor(chosen ? Color.WHITE : TEXT);
         paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        // (0.6.6: a long one a little smaller before it is cut short)
+        paint.setTextSize(Math.max(19, Math.min(25, 25 * (VALUE_W - 124) / Math.max(1, paint.measureText(value)))));
         value = ellipsize(value, VALUE_W - 124);
         c.drawText(value, (less.right + more.left) / 2f - paint.measureText(value) / 2f, base, paint);
         paint.setTypeface(Typeface.DEFAULT);
@@ -900,5 +1100,414 @@ public final class InGameOptions {
             y += step;
         }
         return y;
+    }
+    // ---- 0.6.9 (menus K+F): the VR setup's input and picture
+
+    private static int handleSetup(float u, float v, boolean hover, boolean press, int nav) {
+        int out = 0;
+        List<Row> rows = rows();
+        Hit over = null;
+        int hot = -1, zone = -1;
+        if (hover) {
+            float x = u * WIDTH, y = v * HEIGHT;
+            for (Hit h : hits) {
+                if (h.box.contains(x, y)) {
+                    over = h;
+                    if (h.kind >= 1 && h.kind <= 3 && h.index != row) {
+                        row = h.index;
+                        out |= REDRAW | CLICK;
+                    }
+                    if (h.kind == 2 || h.kind == 3 || h.kind == 6) {
+                        zone = h.kind;
+                    }
+                    if (h.kind >= 10) {
+                        hot = h.kind * 16 + h.index;
+                    }
+                    if (h.kind != 1) {
+                        break;
+                    }
+                }
+            }
+        }
+        if (hot != hoverSetup || zone != hoverZone) {
+            hoverSetup = hot;
+            hoverZone = zone;
+            out |= REDRAW;
+        }
+        if (press && !wasPress && setup == S_PRACTICE && !triedTrigger) {
+            triedTrigger = true;
+            out |= REDRAW;
+        }
+        if (press && !wasPress && over != null) {
+            out |= CLICK | REDRAW;
+            switch (over.kind) {
+                case 1:
+                case 3:
+                    out |= activate(rows, over.index, 1);
+                    break;
+                case 2:
+                    out |= activate(rows, over.index, -1);
+                    break;
+                case 6:
+                    wasPress = press;
+                    return out | finishSetup(false);
+                case 10:
+                    wasPress = press;
+                    return out | setupNext();
+                case 11:
+                    setupBack();
+                    break;
+                case 12:
+                    out |= choose(over.index);
+                    break;
+                default:
+                    break;
+            }
+        }
+        wasPress = press;
+        if (nav != 0) {
+            out |= REDRAW | CLICK;
+            if ((nav & BACK) != 0) {
+                if (setup == S_WELCOME) {
+                    return out | finishSetup(false);
+                }
+                setupBack();
+                return out;
+            }
+            if (setup == S_PRACTICE) {
+                if ((nav & PAGE_PREV) != 0) {
+                    triedGripL = true;
+                }
+                if ((nav & PAGE_NEXT) != 0) {
+                    triedGripR = true;
+                }
+                if ((nav & ACTIVATE) != 0) {
+                    if (triedA && triedGripL && triedGripR) {
+                        return out | setupNext();
+                    }
+                    triedA = true;
+                }
+            } else {
+                if ((nav & UP) != 0) {
+                    row = Math.max(-1, row - 1);
+                }
+                if ((nav & DOWN) != 0) {
+                    row = Math.min(rows.size() - 1, row + 1);
+                }
+                if ((nav & (LEFT | RIGHT)) != 0) {
+                    int dir = (nav & LEFT) != 0 ? -1 : 1;
+                    if (row >= 0 && row < rows.size() && rows.get(row).option != null) {
+                        out |= activate(rows, row, dir);
+                    } else if (setup == S_STANCE || setup == S_HAND) {
+                        out |= choose(1 - chosenCard());
+                    }
+                }
+                if ((nav & ACTIVATE) != 0) {
+                    if (row >= 0 && row < rows.size()) {
+                        out |= activate(rows, row, 1);
+                    } else {
+                        return out | setupNext();
+                    }
+                }
+            }
+        }
+        if (setupChanged) {
+            setupChanged = false;
+            out |= SETTINGS_CHANGED;
+        }
+        if (setup == S_BODY && measuring) {
+            out |= MEASURE;
+        }
+        boolean showing = System.currentTimeMillis() < messageUntil;
+        if (showing != messageShown || messageChanged) {
+            messageShown = showing;
+            messageChanged = false;
+            out |= REDRAW;
+        }
+        if (dirty) {
+            out |= REDRAW;
+        }
+        return out;
+    }
+
+    private static int setupNext() {
+        if (setup >= S_PRACTICE) {
+            return finishSetup(true);
+        }
+        setSetupStep(setup + 1);
+        return REDRAW;
+    }
+
+    private static void setupBack() {
+        if (setup > 0) {
+            setSetupStep(setup - 1);
+        }
+    }
+
+    /** The card chosen now on the stance or hand step: 0 the first (Standing, Right-handed), 1 the second. */
+    private static int chosenCard() {
+        Options.Option o = setup == S_STANCE ? Options.PLAY_STANCE : Options.LEFT_HANDED;
+        return "1".equals(config.get(o)) ? 1 : 0;
+    }
+
+    private static int choose(int which) {
+        if (setup != S_STANCE && setup != S_HAND) {
+            return 0;
+        }
+        Options.Option o = setup == S_STANCE ? Options.PLAY_STANCE : Options.LEFT_HANDED;
+        try {
+            config.set(o, which == 1 ? "1" : "0");
+            changedSinceOpen = true;
+            dirty = true;
+            Log.i(TAG, "vr setup: " + o.key + " = " + config.get(o));
+            return SETTINGS_CHANGED | REDRAW;
+        } catch (Throwable e) {
+            note("Could not save that: " + e.getMessage());
+            return REDRAW;
+        }
+    }
+
+    private static void drawSetup(Canvas c) {
+        Typeface bold = Typeface.create(Typeface.DEFAULT, Typeface.BOLD);
+        // the header: the step, its dots, the close box (skips the rest: done)
+        paint.setTypeface(bold);
+        paint.setTextSize(25);
+        paint.setColor(DIM);
+        c.drawText("VR setup \u00b7 step " + (setup + 1) + " of " + S_STEPS, PAD, 46, paint);
+        for (int i = 0; i < S_STEPS; i++) {
+            paint.setColor(i == setup ? ACCENT : i < setup ? TEXT : Color.rgb(60, 68, 84));
+            c.drawCircle(WIDTH / 2f - (S_STEPS - 1) * 15 + i * 30, 36, i == setup ? 9 : 7, paint);
+        }
+        RectF close = new RectF(WIDTH - PAD - 52, 12, WIDTH - PAD, 56);
+        paint.setColor(hoverZone == 6 ? ACCENT : Color.rgb(52, 60, 76));
+        c.drawRoundRect(close, 12, 12, paint);
+        paint.setColor(Color.WHITE);
+        paint.setStrokeWidth(4);
+        c.drawLine(close.left + 16, close.top + 12, close.right - 16, close.bottom - 12, paint);
+        c.drawLine(close.left + 16, close.bottom - 12, close.right - 16, close.top + 12, paint);
+        hits.add(new Hit(close, 6, 0));
+        paint.setColor(ACCENT);
+        c.drawRect(PAD, 62, WIDTH - PAD, 64, paint);
+        // the step's title
+        paint.setTextSize(44);
+        paint.setColor(TEXT);
+        c.drawText(SETUP_TITLES[setup], PAD, 124, paint);
+        paint.setTypeface(Typeface.DEFAULT);
+        float width = WIDTH - 2 * PAD;
+        float y;
+        switch (setup) {
+            case S_WELCOME:
+                paint.setTextSize(28);
+                paint.setColor(TEXT);
+                y = wrap(c, "Spider-Man moves fast: swinging, falling, flipping, fighting. If you feel unwell, dizzy or sick, "
+                    + "stop and rest at once, and take breaks. Play in a clear space (2 by 2 m at least, the Guardian on): "
+                    + "you punch, reach and climb for real.", PAD, 190, width, 40, 6);
+                paint.setColor(DIM);
+                wrap(c, "This minute-long setup picks how you play, your comfort, your dominant hand and your body's size, and "
+                    + "shows the controls. All of it is in the VR options too (hold Menu 1 s) and in the launcher.", PAD,
+                    y + 26, width, 40, 5);
+                break;
+            case S_STANCE:
+                drawCards(c, new String[] {"Standing", "Seated"}, new String[] {
+                    "Recommended. Crouch, lean and stand up for real; with your body measured (two steps on), standing tall "
+                        + "is always his full height.",
+                    "Your eyes at a recentre (both sticks clicked) are his full height. Your arms are still measured."});
+                paint.setTextSize(23);
+                paint.setColor(DIM);
+                c.drawText("Later: VR options > Comfort > You play.", PAD, 640, paint);
+                break;
+            case S_COMFORT: {
+                paint.setTextSize(25);
+                paint.setColor(DIM);
+                c.drawText(ellipsize("Set for the best VR experience. Change anything you like; Recommended puts them back.",
+                    width), PAD, 172, paint);
+                List<Row> rows = rows();
+                for (int i = 0; i < rows.size(); i++) {
+                    drawRow(c, rows.get(i), i, 192 + i * ROW_H);
+                }
+                Row chosen = row >= 0 && row < rows.size() ? rows.get(row) : null;
+                if (chosen != null && chosen.option != null && !chosen.option.help.isEmpty()) {
+                    paint.setTextSize(22);
+                    paint.setColor(TEXT);
+                    wrap(c, chosen.option.help, PAD + 8, 192 + rows.size() * ROW_H + 34, width - 16, 29, 2);
+                }
+                break;
+            }
+            case S_HAND:
+                drawCards(c, new String[] {"Right-handed", "Left-handed"}, new String[] {
+                    "The pointer and the right hand's actions on your right hand.",
+                    "The pointer and the right hand's actions on your left hand, and the sticks and face buttons swapped."});
+                paint.setTextSize(23);
+                paint.setColor(DIM);
+                c.drawText("Webs, punches and climbing work from either hand. Later: VR options > Controls > Left-handed.",
+                    PAD, 640, paint);
+                break;
+            case S_BODY:
+                drawBody(c);
+                break;
+            case S_CONTROLS:
+                y = 180;
+                for (String[] line : PRIMER) {
+                    paint.setTextSize(25);
+                    paint.setTypeface(bold);
+                    paint.setColor(TEXT);
+                    c.drawText(line[0], PAD + 8, y, paint);
+                    paint.setTypeface(Typeface.DEFAULT);
+                    paint.setColor(Color.rgb(205, 210, 220));
+                    c.drawText(ellipsize(line["1".equals(config.get(Options.LEFT_HANDED)) && line.length > 2 ? 2 : 1], width - 330), PAD + 330, y, paint);
+                    y += 42;  // 12 lines end where 11 of 46 did
+                }
+                paint.setTextSize(22);
+                paint.setColor(DIM);
+                c.drawText("Every control: VR options > All controls, and the launcher's Controls.", PAD + 8, y + 10, paint);
+                break;
+            default: {  // S_PRACTICE
+                String[] what = {"Pull a trigger", "Squeeze the left grip (in play: a fist)",
+                    "Squeeze the right grip (in play: a fist)", "1".equals(config.get(Options.LEFT_HANDED)) ? "Press X (in play: jump)" : "Press A (in play: jump)"};
+                boolean[] done = {triedTrigger, triedGripL, triedGripR, triedA};
+                for (int i = 0; i < what.length; i++) {
+                    float top = 170 + i * 82;
+                    RectF box = new RectF(PAD + 8, top, PAD + 60, top + 52);
+                    paint.setColor(done[i] ? Color.rgb(46, 160, 90) : PANEL);
+                    c.drawRoundRect(box, 10, 10, paint);
+                    if (done[i]) {
+                        paint.setColor(Color.WHITE);
+                        paint.setStrokeWidth(6);
+                        c.drawLine(box.left + 12, box.centerY() + 2, box.left + 23, box.bottom - 12, paint);
+                        c.drawLine(box.left + 23, box.bottom - 12, box.right - 10, box.top + 12, paint);
+                    } else {
+                        outline(c, box, 10, DIM);
+                    }
+                    paint.setTextSize(30);
+                    paint.setColor(done[i] ? TEXT : Color.rgb(205, 210, 220));
+                    c.drawText(what[i], PAD + 84, top + 37, paint);
+                }
+                paint.setTextSize(25);
+                paint.setColor(DIM);
+                wrap(c, "Recentre at any time: click both sticks. " + (triedTrigger && triedGripL && triedGripR && triedA
+                    ? "You are ready: Finish, and the game is yours." : "Finish whenever you like."), PAD + 8, 520, width - 16,
+                    34, 3);
+                break;
+            }
+        }
+        // Back and Next
+        float by = HEIGHT - FOOT_H - 92;
+        if (setup > 0) {
+            setupButton(c, new RectF(PAD, by, PAD + 220, by + 76), "Back", 11, false);
+        }
+        String next = setup == S_WELCOME ? "Start" : setup == S_PRACTICE ? "Finish" : "Next";
+        setupButton(c, new RectF(WIDTH - PAD - 260, by, WIDTH - PAD, by + 76), next, 10, true);
+        // the footer: a note, or how it works
+        paint.setTextSize(21);
+        boolean note = System.currentTimeMillis() < messageUntil && !message.isEmpty();
+        paint.setColor(note ? AMBER : DIM);
+        String foot = note ? message
+            : "Point and pull the trigger \u00b7 the stick and A work too \u00b7 B: back \u00b7 the close icon skips the rest "
+                + "(VR options > Comfort > Run the VR setup brings it back)";
+        c.drawText(ellipsize(foot, WIDTH - 2 * PAD), PAD, HEIGHT - 16, paint);
+    }
+
+    private static void setupButton(Canvas c, RectF box, String text, int kind, boolean primary) {
+        boolean hot = hoverSetup == kind * 16;
+        paint.setColor(hot ? BLUE : primary ? ACCENT : Color.rgb(52, 60, 76));
+        c.drawRoundRect(box, 16, 16, paint);
+        if (hot) {
+            outline(c, box, 16, Color.WHITE);
+        }
+        paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        paint.setTextSize(30);
+        paint.setColor(Color.WHITE);
+        c.drawText(text, box.centerX() - paint.measureText(text) / 2f, box.centerY() + 11, paint);
+        paint.setTypeface(Typeface.DEFAULT);
+        hits.add(new Hit(box, kind, 0));
+    }
+
+    /** Two choice cards side by side (kind 12, index 0 and 1), the one chosen now lit. */
+    private static void drawCards(Canvas c, String[] titles, String[] texts) {
+        int chosen = chosenCard();
+        float gap = 30, w = (WIDTH - 2 * PAD - gap) / 2f;
+        for (int i = 0; i < 2; i++) {
+            float left = PAD + i * (w + gap);
+            RectF box = new RectF(left, 170, left + w, 590);
+            boolean hot = hoverSetup == 12 * 16 + i;
+            paint.setColor(i == chosen ? Color.rgb(58, 30, 36) : hot ? Color.rgb(44, 52, 68) : PANEL);
+            c.drawRoundRect(box, 22, 22, paint);
+            if (i == chosen) {
+                outline(c, box, 22, ACCENT);
+            } else if (hot) {
+                outline(c, box, 22, BLUE);
+            }
+            paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+            paint.setTextSize(38);
+            paint.setColor(TEXT);
+            c.drawText(titles[i], left + 30, 236, paint);
+            paint.setTypeface(Typeface.DEFAULT);
+            if (i == chosen) {
+                paint.setTextSize(22);
+                paint.setColor(ACCENT);
+                c.drawText("\u2713 chosen", left + w - 30 - paint.measureText("\u2713 chosen"), 234, paint);
+            }
+            paint.setTextSize(26);
+            paint.setColor(Color.rgb(205, 210, 220));
+            wrap(c, texts[i], left + 30, 296, w - 60, 37, 7);
+            hits.add(new Hit(box, 12, i));
+        }
+    }
+
+    /** The Body step: a figure in a T, what to do, how far the measuring is or what was measured, the fine-tune rows. */
+    private static void drawBody(Canvas c) {
+        boolean seated = "1".equals(config.get(Options.PLAY_STANCE));
+        float span = num(Options.BODY_SPAN), eye = num(Options.BODY_EYE);
+        // the figure
+        float cx = PAD + 170;
+        int col = !measuring && span > 0 ? Color.rgb(70, 190, 110) : measuring && calState == 1 ? BLUE : TEXT;
+        paint.setColor(PANEL);
+        c.drawRoundRect(new RectF(PAD, 150, PAD + 340, 456), 20, 20, paint);
+        paint.setColor(col);
+        paint.setStrokeWidth(10);
+        paint.setStrokeCap(Paint.Cap.ROUND);
+        c.drawCircle(cx, 196, 24, paint);
+        c.drawLine(cx, 226, cx, 340, paint);
+        c.drawLine(cx - 140, 246, cx + 140, 246, paint);
+        c.drawLine(cx, 340, cx - 42, 436, paint);
+        c.drawLine(cx, 340, cx + 42, 436, paint);
+        paint.setStrokeCap(Paint.Cap.BUTT);
+        // what to do, and how far
+        float x = PAD + 370, w = WIDTH - PAD - x;
+        paint.setTextSize(27);
+        paint.setColor(TEXT);
+        float y = wrap(c, seated ? "Sit up and hold both arms straight out to your sides, controllers in your hands, still for "
+            + "a second." : "Stand up tall, look straight ahead and hold both arms straight out to your sides, controllers in "
+            + "your hands, still for a second.", x, 186, w, 37, 4);
+        if (measuring) {
+            RectF bar = new RectF(x, y + 8, x + w, y + 40);
+            paint.setColor(PANEL);
+            c.drawRoundRect(bar, 14, 14, paint);
+            paint.setColor(BLUE);
+            c.drawRoundRect(new RectF(bar.left, bar.top, bar.left + Math.max(28, bar.width() * calProgress), bar.bottom), 14,
+                14, paint);
+            paint.setTextSize(26);
+            paint.setColor(calState == 1 ? TEXT : AMBER);
+            String state = calState == 1 ? "Measuring\u2026 hold still"
+                : calWhy.isEmpty() ? "Waiting for the T pose" : Character.toUpperCase(calWhy.charAt(0)) + calWhy.substring(1);
+            c.drawText(ellipsize(state, w), x, y + 80, paint);
+        } else if (span > 0) {
+            paint.setTextSize(26);
+            paint.setColor(Color.rgb(120, 210, 150));
+            String what = (eye > 0 ? String.format(java.util.Locale.ROOT, "Eyes at %.2f m (about %.2f m tall), ", eye,
+                eye / 0.936f) : "") + String.format(java.util.Locale.ROOT, "wrists %.2f m apart.", span);
+            y = wrap(c, "Measured: " + what, x, y + 24, w, 35, 2);
+            paint.setColor(DIM);
+            wrap(c, "His arms are as long as yours; fine-tune below if a hand looks short or long.", x, y + 4, w, 33, 2);
+        } else {
+            paint.setTextSize(26);
+            paint.setColor(DIM);
+            wrap(c, "Not measured: his arms learn your reach as you play. Measure again to measure now.", x, y + 24, w, 35,
+                3);
+        }
+        List<Row> rows = rows();
+        for (int i = 0; i < rows.size(); i++) {
+            drawRow(c, rows.get(i), i, 476 + i * ROW_H);
+        }
     }
 }

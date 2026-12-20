@@ -290,6 +290,15 @@ constexpr float kFitOn = 0.015f;     // a point this near the first plane is on 
 constexpr int kPlaneKeep = 4;        // frames a plane is kept with no new answer
 constexpr float kPalmGap = 0.004f;   // metres: his palm's skin kept this far off a surface
 constexpr float kPushMost = 0.30f;   // a surface the palm would be moved farther than this out of is not the one at it
+// 0.6.5 (touch_ease.h: the surfaces' say without jumps)
+constexpr float kPushHeld = 0.55f;   // ... but one it has rested on for kHeldTime holds it this deep: no hand through a wall
+constexpr float kHeldTime = 0.15f;   // seconds (a still one: an enemy's body never holds his hand past kPushMost)
+constexpr float kStill = 0.02f;      // metres: a surface that came farther than this between two answers moves by itself
+constexpr float kDeepNew = 0.05f;    // a surface found with the hand this deep in it already is taken when two answers say so
+constexpr int kMissMost = 2;         // answers with no surface ridden out, for one kMissAfter answers in a row had
+constexpr int kMissAfter = 3;
+constexpr float kRestTime = 0.06f;   // seconds pushed by a surface without a break: the hand rests on it
+constexpr float kContactLinger = 0.10f;  // seconds a hand still near a surface is at it: no second tick
 // The fingers (Jak's): out of a surface fast and on to one slower (a share of the way a frame: a probe that misses a
 // frame never flicks them); the steps tried; how far past the controls' curl a finger over a surface the palm faces
 // curls on to rest on it; how far a finger straightens to lie on a surface; half a finger's thickness.
@@ -498,7 +507,7 @@ float finger_clear(const Solids& so, int k, Vec3 q) {
 // it out of the surface best (Alyx's hand, SH3's vr124/vr125): a hand poked at a wall stops at its fingertips; laid flat
 // on it, its palm rests there with the fingers flat; a fist stops at its knuckles. `clear_out`: how near it is.
 Vec3 palm_push(const Solids& so, const Mat4& base, const float want[5], float size, float back, bool use_shoulder,
-               Vec3 sh, int& face, float* clear_out) {
+               Vec3 sh, int& face, float* clear_out, float most = kPushMost, bool keep_face = false) {
     Vec3 pts[18];
     const int n = palm_points(size, pts);
     for (int i = 0; i < n; i++) pts[i] = apply(base, pts[i]);
@@ -547,9 +556,9 @@ Vec3 palm_push(const Solids& so, const Mat4& base, const float want[5], float si
                 }
                 if (!in) continue;
                 int j = face & 1;
-                if (need[1 - j] + 0.03f < need[j]) j = 1 - j;
+                if (!keep_face && need[1 - j] + 0.03f < need[j]) j = 1 - j;
                 face = j;
-                if (need[j] < kPushMost) push = push + so.p[j].n * need[j];
+                if (need[j] < most) push = push + so.p[j].n * need[j];
             } else {
                 float need = 0;
                 for (int i = 0; i < n; i++) need = std::max(need, kPalmGap - side_of(so.p[k], pts[i] + push));
@@ -563,7 +572,7 @@ Vec3 palm_push(const Solids& so, const Mat4& base, const float want[5], float si
                     }
                     need = std::max(need, best);
                 }
-                if (need > 0 && need < kPushMost) push = push + so.p[k].n * need;
+                if (need > 0 && need < most) push = push + so.p[k].n * need;
             }
         }
     if (clear_out) {
@@ -594,8 +603,10 @@ bool finger_meets(int f, float c, const Mat4& base, const Solids& so, float size
 // (`wrap`) it curls on until it rests on it (kFingerWrapMost at most); found in one (the hand moved), the nearest free
 // curl either way. `off` is the finger's own state (its curl off the controls'), eased: out of a surface at
 // kFingerStops, on to one at kFingerFollows. Returns the curl to draw (0..1).
+// (0.6.5: kFingerStops and kFingerFollows are a frame's share at 72 a second, taken as `dt` has it: at the 30 pictures a second
+// the headset often draws, the fingers took 2.4 times as long.)
 float world_finger(int f, float want, float& off, const Mat4& base, const Solids& so, bool wrap, float size, float back,
-                   bool& met) {
+                   bool& met, float dt) {
     if (!std::isfinite(off)) off = 0;
     const float cur = std::clamp(want + off, back, 1.0f);
     float goal = want;
@@ -642,7 +653,7 @@ float world_finger(int f, float want, float& off, const Mat4& base, const Solids
     }
     const float wanted = to - want;
     const float rate = in_it || wanted < off ? kFingerStops : kFingerFollows;
-    off += (wanted - off) * rate;
+    off += (wanted - off) * share_over(rate, dt);
     if (std::fabs(off) < 1e-4f) off = 0;
     const float out = std::clamp(want + off, back, 1.0f);
     return std::isfinite(out) ? out : std::clamp(want, 0.0f, 1.0f);
@@ -710,9 +721,11 @@ precision mediump float;
 in vec2 v_uv;
 uniform float u_amount;
 uniform float u_blink;
+uniform vec4 u_span;  // 0.6.6: the picture's tangents (left, right, down, up)
+uniform vec4 u_ring;  // the ring's middle (tangents) and reach (vr/overlay.h vignette_ring)
 out vec4 o;
 void main() {
-    vec2 d = (v_uv - 0.5) * 2.0;
+    vec2 d = (vec2(mix(u_span.x, u_span.y, v_uv.x), mix(u_span.z, u_span.w, v_uv.y)) - u_ring.xy) / u_ring.zw;
     float r = length(d);
     float inner = mix(1.25, 0.45, u_amount);
     float a = smoothstep(inner, inner + 0.35, r) * step(0.001, u_amount);
@@ -736,6 +749,7 @@ precision highp float;
 uniform highp sampler2D u_depth;
 uniform vec4 u_rows;    // p22, p23, p32, p33
 uniform vec4 u_view;    // forward, scale, 1 / width, 1 / height
+uniform vec3 u_silk;
 uniform int u_hide;
 uniform vec2 u_turn;    // 1: the depth copy lies the other way round in x, y (DepthSpace: the eye's picture is upright)
 in vec4 v_more;         // metres ahead, across, metres along, how solid
@@ -763,7 +777,7 @@ void main() {
     }
     lit = mix(lit, 0.95, fine);
     solid = mix(solid, smoothstep(1.0, 0.55, abs(v_more.y)), fine);
-    o = vec4(vec3(lit) * vec3(0.97, 0.98, 1.0), solid * v_more.w);
+    o = vec4(vec3(lit) * u_silk, solid * v_more.w);
 }
 )";
 
@@ -826,16 +840,11 @@ OverlayTouch Overlay::begin(const OverlayFrame& frame) {
         const Vec3 at = m_head_valid ? m_head.position : Vec3{0, 0, 0};
         bool cut = false;
         const float moved = world_moved(m_world, frame.world, at, cut);
+        m_world_step = cut ? 0.0f : moved;
         if (moved > 1e-5f || cut || norm3(carried_dir(m_world, frame.world, Vec3{1, 0, 0})).x < 0.99999f) {
             if (cut) m_stats.cuts++;
             else m_stats.carried++, m_stats.carried_most = std::max(m_stats.carried_most, moved);
-            for (int h = 0; h < 2; h++) {
-                Solids& so = m_kept[h].s;
-                if (so.n == 0) continue;
-                if (cut) {
-                    m_kept[h] = Kept{};
-                    continue;
-                }
+            const auto carry = [&](Solids& so) {
                 for (int i = 0; i < so.n; i++) {
                     Plane& p = so.p[i];
                     p.at = carried(m_world, frame.world, p.at);
@@ -843,8 +852,19 @@ OverlayTouch Overlay::begin(const OverlayFrame& frame) {
                     p.n = norm3(carried_dir(m_world, frame.world, p.n));
                     for (int k = 0; k < p.nsup; k++) p.sup[k] = carried(m_world, frame.world, p.sup[k]);
                 }
+            };
+            for (int h = 0; h < 2; h++) {
+                if (cut) {
+                    if (m_kept[h].s.n > 0) m_kept[h] = Kept{};
+                    m_touch[h] = Touched{};
+                    continue;
+                }
+                carry(m_kept[h].s);
+                carry(m_touch[h].s);
             }
         }
+    } else {
+        m_world_step = 0;
     }
     m_world = world_ok(frame.world) ? frame.world : WorldFromRoom{};
     m_stats.body_given = frame.body_count;
@@ -935,6 +955,12 @@ int Overlay::ask(int slot, const OverlayFrame& frame, float uv[][2]) {
         if (s.ncaps < kCapsMax) s.caps[s.ncaps++] = BodyCapsule{neck + down * 0.75f, neck + down * 1.55f, 0.15f};
     }
     // the rings round each hand's palm (as drawn), square to the eye's ray through it
+    // 0.6.5: beside a web's points (12 or 24 of the 64) each hand has its half of what is left, the middle and outer rings
+    // first (the inner one is mostly his own hand): the left hand took all it wanted and the right was left 9 points, so a
+    // right hand on a wall lost the wall while a web was out, sank in and was thrown out again ten times a second
+    const bool both = hand_ok[0] && frame.hand[0].valid && hand_ok[1] && frame.hand[1].valid;
+    const int share = s.web_n == 0 || !both ? kProbeMax : (kProbeMax - s.web_n) / 2;
+    const bool few = share < kHandProbes;
     for (int h = 0; h < 2; h++) {
         if (!hand_ok[h] || !frame.hand[h].valid) continue;
         const Vec3 centre = apply(hand_base(hand_pose[h], h == 0), palm_middle(m_size));
@@ -947,9 +973,9 @@ int Overlay::ask(int slot, const OverlayFrame& frame, float uv[][2]) {
         const Vec3 e2 = cross3(e1, dir);
         Vec3 pts[kHandProbes];
         int np = 0;
-        pts[np++] = centre;
-        for (int k = 0; k < kRings; k++)
-            for (int i = 0; i < kRingN[k] && np < kHandProbes; i++) {
+        if (!few) pts[np++] = centre;
+        for (int ring = 0; ring < kRings; ring++)
+            for (int i = 0, k = few ? (ring + 1) % kRings : ring; i < kRingN[k] && np < std::min(share, kHandProbes); i++) {
                 const float a = 6.2831853f * (static_cast<float>(i) + 0.5f * static_cast<float>(k)) / kRingN[k];
                 pts[np++] = centre + (e1 * std::cos(a) + e2 * std::sin(a)) * (kRingR[k] * m_size);
             }
@@ -1003,6 +1029,7 @@ void Overlay::take(int slot, const float* depth) {
             const float f = dist - p.eye_dist;
             if (f > 0) {
                 t0 = p.t, f0 = f;
+                a.clear_to = std::max(a.clear_to, p.t);  // 0.6.5: the picture shows it free this far along
             } else if (t0 < 0 && -f <= 3.0f) {  // the first point the picture had is behind it already: met before it
                 a.hit = true;
                 a.lo = 0, a.hi = p.t;
@@ -1075,8 +1102,16 @@ void Overlay::take(int slot, const float* depth) {
         Solids fit;
         Kept& k = m_kept[h];
         if (!fit_solids(pts[h], np[h], past[h], npast[h], eye, fit)) {
-            k = Kept{};  // an answer and no surface at the hand: free air
             m_stats.none[h]++;
+            // an answer and no surface at the hand: free air. 0.6.5: not yet, for a surface that answer after answer had (a
+            // few points too few on a ledge or a window's frame) and the hand rests on: it let the hand sink in and come out
+            // again. (Only then: a fast hand in free air can have its own picture of a frame ago for a surface.)
+            if (k.s.n > 0 && k.run >= kMissAfter && k.miss < kMissMost && m_touch[h].time >= kRestTime) {
+                k.miss++;
+                m_stats.ridden[h]++;
+            } else {
+                k = Kept{};
+            }
             continue;
         }
         m_stats.fits[h]++;
@@ -1096,6 +1131,9 @@ void Overlay::take(int slot, const float* depth) {
         }
         k.s = fit;
         k.age = 0;
+        k.run++;
+        k.miss = 0;
+        k.serial = ++m_fit_serial;
         if (m_answers < 100000 && !m_told_fit[h]) {
             m_told_fit[h] = true;
             LOGI("overlay: the touch found a surface at the %s hand: %d plane(s)%s, %d points within %.1f mm, %d of "
@@ -1108,32 +1146,94 @@ void Overlay::take(int slot, const float* depth) {
     }
 }
 
-void Overlay::touch_adjust(int h, HandInput& hand) {
+void Overlay::touch_adjust(int h, HandInput& hand, float dt, bool held) {
     if (h < 0 || h > 1) return;
+    dt = std::isfinite(dt) && dt > 0 ? std::min(dt, 0.1f) : 1.0f / 72.0f;
+    Touched& t = m_touch[h];
     if (!hand.valid || !finite_pose(hand.grip)) {
         m_shown_valid[h] = false;
         m_contact[h] = false;
         m_push[h] = Vec3{0, 0, 0};
+        t = Touched{};
         std::fill(m_finger_off[h], m_finger_off[h] + 5, 0.0f);
         return;
     }
     float want[5];
     for (int f = 0; f < 5; f++) want[f] = std::isfinite(hand.curl[f]) ? std::clamp(hand.curl[f], 0.0f, 1.0f) : 0.0f;
     static const Solids kNone{};
-    const Solids& so = m_on && m_kept[h].age <= kPlaneKeep ? m_kept[h].s : kNone;
+    const Solids* at = m_on && !held && m_kept[h].age <= kPlaneKeep ? &m_kept[h].s : &kNone;
     const bool left = h == 0;
     Pose pose = hand.grip;
+    const Mat4 tracked = hand_base(pose, left);
+    const Vec3 shoulder = m_head_valid ? shoulder_of(m_head, h) : Vec3{};
+    const float most = t.still >= kHeldTime ? kPushHeld : kPushMost;
+    const auto push_by = [&](const Solids& s, int& face, float* clear_out, bool keep_face) {
+        Vec3 p = palm_push(s, tracked, want, m_size, m_back, m_head_valid, shoulder, face, clear_out, most, keep_face);
+        if (!finite3(p) || quest::length(p) > 2.0f * kPushMost) {
+            p = Vec3{0, 0, 0};
+            if (clear_out) *clear_out = 1.0f;
+        }
+        return p;
+    };
     float clear = 1.0f;
-    if (so.n > 0) {
-        Vec3 push = palm_push(so, hand_base(pose, left), want, m_size, m_back, m_head_valid,
-                              m_head_valid ? shoulder_of(m_head, h) : Vec3{}, m_face[h], &clear);
-        if (!finite3(push) || quest::length(push) > 2.0f * kPushMost) push = Vec3{0, 0, 0}, clear = 1.0f;
-        m_push[h] = push;
-    } else {
-        // no surface known: eased back to the hand as tracked
-        m_push[h] = m_push[h] * 0.5f;
-        if (!finite3(m_push[h]) || quest::length(m_push[h]) < 1e-3f) m_push[h] = Vec3{0, 0, 0};
+    int face = m_face[h];
+    Vec3 push{0, 0, 0};
+    if (at->n > 0) push = push_by(*at, face, &clear, false);
+    // 0.6.5: a surface that is suddenly there with the hand deep in it (an enemy's arm passing the rings, a misfit: the owner's
+    // fights had the hand thrown up to 25 cm for a frame or two) counts when a second answer has it too
+    if (at->n > 0 && t.s.n == 0 && m_kept[h].run < 2 && quest::length(push) > kDeepNew) {
+        m_stats.unsure[h]++;
+        at = &kNone;
+        push = Vec3{0, 0, 0};
+        clear = 1.0f;
+        face = m_face[h];
     }
+    const Solids& so = *at;
+    // 0.6.5 their say without jumps (touch_ease.h): what the surfaces of the last frame ask of the hand where it is now,
+    // against what they ask now; and whatever else moved the push by more than the hand and the world moved (a push given up)
+    {
+        const long serial = so.n > 0 ? m_kept[h].serial : 0;
+        Vec3 jump{0, 0, 0};
+        if (serial != t.serial || face != m_face[h]) {
+            int was_face = m_face[h];
+            jump = (t.s.n > 0 ? push_by(t.s, was_face, nullptr, true) : Vec3{0, 0, 0}) - push;
+        }
+        const Vec3 step = push + jump - t.push;
+        const float by = quest::length(step);
+        // (the hand's own move; its turn, the fingertips about 20 cm from the wrist; the world's)
+        const Quat a = hand.grip.orientation, b = t.grip.orientation;
+        const float turned = 2.0f * std::acos(std::min(1.0f, std::fabs(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w)));
+        const float may = 1.5f * quest::length(hand.grip.position - t.grip.position) + 0.25f * turned + m_world_step + 0.015f;
+        if (by > may) jump = jump - step * (1.0f - may / by);
+        const float size = quest::length(jump);
+        if (finite3(jump)) t.ease.take(jump);
+        else t.ease.clear();
+        if (size > 0.01f) {
+            m_stats.eased[h]++;
+            m_stats.eased_most[h] = std::max(m_stats.eased_most[h], size);
+            t.jump = quest::length(t.ease.off());
+            t.jump_time = 0;
+        }
+        const bool came = serial != t.serial && quest::length(jump) > kStill;
+        if (serial != t.serial) t.s = so;
+        t.serial = serial;
+        t.push = push;
+        t.grip = hand.grip;
+        m_face[h] = face;
+        t.time = quest::length(push) > 0.002f ? t.time + dt : 0.0f;
+        t.still = t.time > 0 && !came ? t.still + dt : 0.0f;
+        const float left_over = quest::length(t.ease.step(m_on ? dt : 2.0f * dt));  // (the touch turned off: sooner)
+        if (t.jump > 0) {
+            t.jump_time += dt;
+            if (left_over < 0.1f * t.jump) {
+                m_stats.eased_done[h]++;
+                m_stats.eased_sum[h] += t.jump_time;
+                t.jump = 0;
+            }
+        }
+    }
+    m_push[h] = push + t.ease.off();
+    if (!finite3(m_push[h])) m_push[h] = Vec3{0, 0, 0}, t = Touched{};
     pose.position = pose.position + m_push[h];
     const Mat4 base = hand_base(pose, left);
     // the palm faces a surface it is near: the fingers curl on over it
@@ -1146,7 +1246,7 @@ void Overlay::touch_adjust(int h, HandInput& hand) {
     float curl[5];
     for (int f = 0; f < 5; f++) {
         bool m = false;
-        curl[f] = world_finger(f, want[f], m_finger_off[h][f], base, so, wrap, m_size, m_back, m);
+        curl[f] = world_finger(f, want[f], m_finger_off[h][f], base, so, wrap, m_size, m_back, m, dt);
         met = met || m;
     }
     if (!finite3(pose.position)) {  // never NaN: the hand as tracked
@@ -1155,7 +1255,10 @@ void Overlay::touch_adjust(int h, HandInput& hand) {
     }
     hand.grip.position = pose.position;
     std::copy(curl, curl + 5, hand.curl);
-    m_contact[h] = so.n > 0 && (clear < kPalmGap + 0.006f || met || quest::length(m_push[h]) > 0.002f);
+    const bool contact = so.n > 0 && (clear < kPalmGap + 0.006f || met || quest::length(push) > 0.002f);
+    // (0.6.5: a hand that rests on a surface by a millimetre, or whose surface is missing from an answer, is at it still)
+    t.off_time = contact ? 0.0f : t.off_time + dt;
+    m_contact[h] = contact || (m_contact[h] && !held && t.off_time < kContactLinger && (so.n == 0 || clear < 0.03f));
     m_stats.frames[h]++;
     if (m_contact[h]) {
         const float pushed = quest::length(m_push[h]);
@@ -1188,6 +1291,7 @@ void Overlay::reset() {
         m_sets[i].hand_asked[0] = m_sets[i].hand_asked[1] = false;
     }
     for (int h = 0; h < 2; h++) m_kept[h] = Kept{};
+    for (int h = 0; h < 2; h++) m_touch[h] = Touched{};
 }
 
 #ifndef TVR_OVERLAY_NO_GL
@@ -1287,6 +1391,9 @@ void Overlay::draw_eye(const OverlayFrame& frame, unsigned texture, int w, int h
         const DepthSpace& d = frame.depth;
         const unsigned depth = which >= 0 && which < 2 ? frame.eye_depth[which] : 0;
         glUseProgram(m_web_prog);
+        const unsigned rgb = frame.silk_rgb;
+        glUniform3f(uloc(m_web_prog, "u_silk"), (rgb >> 16) / 255.f,
+                    ((rgb >> 8) & 255) / 255.f, (rgb & 255) / 255.f);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, d.valid ? depth : 0);
         glUniform1i(uloc(m_web_prog, "u_depth"), 0);
@@ -1315,6 +1422,12 @@ void Overlay::draw_eye(const OverlayFrame& frame, unsigned texture, int w, int h
     glUseProgram(m_vig_prog);
     glUniform1f(uloc(m_vig_prog, "u_amount"), std::clamp(frame.vignette, 0.0f, 1.0f));
     glUniform1f(uloc(m_vig_prog, "u_blink"), std::clamp(frame.blink, 0.0f, 1.0f));
+    {
+        float span[4], ring[4];
+        vignette_ring(fov, frame.vignette_reach, span, ring);
+        glUniform4f(uloc(m_vig_prog, "u_span"), span[0], span[1], span[2], span[3]);
+        glUniform4f(uloc(m_vig_prog, "u_ring"), ring[0], ring[1], ring[2], ring[3]);
+    }
     glBindVertexArray(m_quad_vao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     glDisable(GL_BLEND);

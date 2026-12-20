@@ -127,6 +127,23 @@ int main() {
         }, true, true, true, q);
         CHECK(c.fire == 1, "his head turned: still his temple (%d)", c.fire);
     }
+    {   // session 35 (on by default now): both hands at the headset's sides, to set it right, and one staying a moment longer
+        SpideyGesture g;
+        double now = 10;
+        run(g, now, 0.5, rest);
+        const auto set_right = [&](double t, int h) {
+            const double on = h == 0 ? 0.2 : 0.35, off = h == 0 ? 2.0 : 2.8;  // (the hands neither come nor go together)
+            return t > on && t < off ? temple(h) : at(kSide[h]);
+        };
+        Counts c = run(g, now, 4.0, set_right);
+        CHECK(c.fire == 0 && c.not_ready == 0, "both hands set the headset right: no Spider-Sense (%d at %.2f s)", c.fire, c.fire_at);
+        run(g, now, 0.5, rest);
+        c = run(g, now, 1.0, [&](double, int k) { return k == 1 ? temple(1) : at(kSide[0]); });
+        CHECK(c.fire == 1, "... and one hand at its temple after it: yes (%d)", c.fire);
+        run(g, now, 21.0, rest);
+        c = run(g, now, 1.0, [&](double, int k) { return k == 1 ? temple(1) : at(kHead + Vec3{-0.12f, -0.12f, -0.25f}, 1); });
+        CHECK(c.fire == 1, "... the other fist up before his face (a guard): yes (%d)", c.fire);
+    }
     struct Case {
         const char* what;
         std::function<SenseHand(double, int)> hand;
@@ -156,6 +173,12 @@ int main() {
         for (float t = 0; t < 3; t += 0.01f) most = std::max({most, sense_tingle(t, h), sense_not_ready(t), sense_touch(t), sense_back(t)});
     }
     CHECK(most <= 1.0f, "never over full");
+    // over the game's own slow motion: never, the bosses' open-ended ones (-1) included; a hit-stop gives way
+    CHECK(spidey_may_start(0, 0, false), "nothing runs: it starts");
+    CHECK(!spidey_may_start(1500, 0, false), "over a timed slow motion: no");
+    CHECK(!spidey_may_start(-1, 0, false), "over one until ended (Rhino, Goblin): no");
+    CHECK(!spidey_may_start(0, 2, false), "over the three-frame one: no");
+    CHECK(spidey_may_start(40, 0, true), "over a hit-stop: yes");
     std::printf("spidey_test: %s\n", g_bad == 0 ? "all cases hold" : "FAILED");
     return g_bad != 0;
 }

@@ -37,6 +37,13 @@ bool host_open(const char* library, char* why, int why_size) {
     g_host.natives = static_cast<NativeMethod*>(dlsym(g_host.handle, "kNativeMethods"));
     auto* count = static_cast<unsigned long*>(dlsym(g_host.handle, "kNativeMethodCount"));
     g_host.game_hooks_install = dlsym(g_host.handle, "_ZN10game_hooks7installEPFvbES1_");
+    // Revived 1.10's lock on the game (host.h EngineGuard): both or neither
+    g_host.engine_lock = reinterpret_cast<void (*)(void*)>(dlsym(g_host.handle, "_ZN10EngineLockC1Ev"));
+    g_host.engine_unlock = reinterpret_cast<void (*)(void*)>(dlsym(g_host.handle, "_ZN10EngineLockD1Ev"));
+    if (g_host.engine_lock == nullptr || g_host.engine_unlock == nullptr) {
+        g_host.engine_lock = nullptr;
+        g_host.engine_unlock = nullptr;
+    }
     if (g_host.jni_onload == nullptr || g_host.natives == nullptr || count == nullptr) {
         std::snprintf(why, why_size, "%s lacks JNI_OnLoad or its native table", library);
         return false;
@@ -62,7 +69,8 @@ bool host_open(const char* library, char* why, int why_size) {
                                                                                             "Cpu::call");
     g_host.cpu_current = checked<Cpu* (*)()>(cpu_current, cpu_current_head, "Cpu::current");
     g_host.cpu_has_current = checked<bool (*)()>(cpu_has_current, cpu_has_current_head, "Cpu::has_current");
-    LOGI("host: %s at %p, %ld natives", g_host.lib.path, reinterpret_cast<void*>(g_host.lib.base), g_host.native_count);
+    LOGI("host: %s at %p, %ld natives; its lock on the game (EngineLock): %s", g_host.lib.path,
+         reinterpret_cast<void*>(g_host.lib.base), g_host.native_count, g_host.engine_lock != nullptr ? "yes" : "no");
     return true;
 }
 

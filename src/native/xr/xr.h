@@ -18,6 +18,41 @@ namespace quest {
 
 enum Hand { kLeft = 0, kRight = 1 };
 
+// 0.6.7 (res42: the sharpening changes at once in the headset's VR menu): what the eyes' layer asks of the headset this
+// frame for the option's level `level` (0 off, 1 normal, 2 quality) where the runtime offers it (`offered`): 0 nothing (no
+// settings on the layer), 1 normal sharpening, 2 quality sharpening. Read every frame: a change counts from the next one.
+inline int sharpening_now(bool offered, int level) { return offered && level > 0 ? (level >= 2 ? 2 : 1) : 0; }
+
+// 0.6.8 (perf44; the owner: crisp, never blurry, no grain, smooth): the eyes' layer's XR_FB_composition_layer_settings
+// flags this frame. `offered`: that extension; `auto_offered`: XR_META_automatic_layer_filter; `level`: the Sharpening
+// (0 off, 1 normal, 2 quality); `auto_on`: the option "Headset picks the filter". With the automatic filter: the chosen
+// sharpening and the quality super-sampling (its 4 taps, no pattern that alternates from frame to frame), each applied by
+// the headset only where it makes the picture better (the picture's dots a degree against its screen's, the GPU's
+// load), none of it while the GPU is short: never a dropped frame for it (Meta: "no operation with no performance
+// overhead" where not needed). Without it: the sharpening alone, as 0.6.7. 0: nothing on the layer (the automatic bit
+// is never alone).
+inline constexpr std::uint32_t kLayerNormalSuperSampling = 0x1, kLayerQualitySuperSampling = 0x2,
+                               kLayerNormalSharpening = 0x4, kLayerQualitySharpening = 0x8, kLayerAutoFilter = 0x20;
+inline std::uint32_t eye_layer_flags(bool offered, bool auto_offered, int level, bool auto_on) {
+    if (!offered) return 0;
+    const int sharp = sharpening_now(offered, level);
+    std::uint32_t f = sharp == 2 ? kLayerQualitySharpening : sharp == 1 ? kLayerNormalSharpening : 0;
+    if (auto_offered && auto_on) f |= kLayerQualitySuperSampling | kLayerAutoFilter;
+    return f;
+}
+// The flags in words, for the log.
+inline std::string layer_flag_words(std::uint32_t f) {
+    std::string s;
+    const auto add = [&s](const char* w) { s += (s.empty() ? "" : " + ") + std::string(w); };
+    if (f & kLayerQualitySharpening) add("quality sharpening (Quest Super Resolution)");
+    if (f & kLayerNormalSharpening) add("normal sharpening");
+    if (f & kLayerQualitySuperSampling) add("quality super-sampling");
+    if (f & kLayerNormalSuperSampling) add("normal super-sampling");
+    if (s.empty()) return "nothing (no filter on the eyes' layer)";
+    if (f & kLayerAutoFilter) s += ", each where it helps (the headset's automatic filter)";
+    return s;
+}
+
 // The swapchains: one for each eye and the panel the 2D goes on; TASM2 0.6.1: the minimap on the wrist (kMinimapPixels
 // square; acquire gives 0 where it could not be made).
 enum Target { kTargetLeftEye = 0, kTargetRightEye = 1, kTargetPanel = 2, kTargetMinimap = 3, kTargetCount = 4 };
@@ -27,6 +62,9 @@ struct XrSettings {
     float refresh_hz = 0;        // 0: the headset's own
     bool keep_refresh = true;    // stay at it where it is not held; false: back to 72 Hz after two slow 10 s spells
     float resolution = 1.0f;     // of the headset's recommended eye size
+    int resolution_percent = 100;  // 0.6.7: the option itself (the [vr-perf] counters' line names it)
+    // 0.6.5: the eyes' pictures' size, asked with the recommended one (`w`, `h` hold recommended * resolution)
+    void (*eye_size)(int recommended_w, int recommended_h, int& w, int& h) = nullptr;
     int panel_width = 1024;
     int panel_height = 768;
     // Smoother frames (Application SpaceWarp, XR_FB_space_warp, from 0.1.17): the game draws every other frame and the
@@ -45,6 +83,8 @@ struct XrSettings {
     // Sharpening (0.1.1, off to start): the headset sharpens the eyes' picture as it shows it
     // (XR_FB_composition_layer_settings, the Quest's). 0 off, 1 normal, 2 strong (its "quality" filter).
     int sharpen = 0;
+    // 0.6.8 (perf44): the headset picks the filter (XR_META_automatic_layer_filter, where offered): eye_layer_flags
+    bool layer_filter = true;
 };
 
 // Smoother frames: an eye's motion and depth images to draw this frame (GL textures of the game's context).
@@ -98,6 +138,18 @@ struct PanelLayer {
     Pose pose;                   // in tracking space, or the head's when follows_head
     float width = 1, height = 1; // metres
     bool blend = false;          // uses the picture's alpha
+    // 0.6.9 (menus G, xr/stage.h): the picture on a cylinder about the eyes, this radius (metres; the arc as long as
+    // `width`, its middle at `pose`); 0 or a headset without cylinder layers: the flat quad (0.6.8's)
+    float curve = 0;
+    // TASM2 0.6.10: no new picture this frame: the last one shown goes on (ignored when none was ever drawn)
+    bool keep = false;
+};
+
+// 0.6.9 (menus G, xr/stage.h): the calm lit place all round the game's 2D (a cube map layer under everything, drawn by
+// the headset at the display's rate: never black, never frozen while the game's step stalls). `yaw`: its front.
+struct BackdropLayer {
+    bool shown = false;
+    float yaw = 0;
 };
 
 // The menu pointer's beam from the hand and the dot where it lands, in tracking space; a second pair for the other hand.
@@ -201,6 +253,30 @@ public:
     virtual void target_size(Target target, int& width, int& height) const = 0;
     virtual unsigned acquire(Target target) = 0;
 
+    // 0.6.7 (the Resolution changed in the headset's VR menu, at once): between two frames (none begun), the eyes'
+    // pictures made again at the recommended size x `percent` / 100, never under it (as at the start: gl/scene_size.h
+    // eye_image_size). The new ones are made first: false (`why`) keeps the old ones as they were.
+    virtual bool resize_eyes(int percent, std::string& why) {
+        (void)percent;
+        why = "not offered here";
+        return false;
+    }
+    // The headset's recommended and largest size of an eye's picture (0: not known).
+    virtual void eye_limits(int& rec_w, int& rec_h, int& max_w, int& max_h) const { rec_w = rec_h = max_w = max_h = 0; }
+    // 0.6.7: the sharpening from now on (0 off, 1 normal, 2 quality); false where the headset has none.
+    // (The eyes' layer asks each frame for sharpening_now(offered, the level): quest::sharpening_now below.)
+    virtual bool set_sharpen(int level) {
+        (void)level;
+        return false;
+    }
+    // 0.6.8 (perf44): the headset picks the filter, from now on; false where the runtime has no automatic filter.
+    virtual bool set_layer_filter(bool on) {
+        (void)on;
+        return false;
+    }
+    // 0.6.8 (perf44): the flags the eyes' layer was given in the last frame (eye_layer_flags), for the log
+    virtual std::uint32_t eye_layer_flags_given() const { return 0; }
+
     // Ends the frame begin_frame began. `eyes`: the eyes were drawn (with the FrameInfo's poses).
     // `eyes_kept`: the eyes' pictures are the last drawn, not this frame's: shown from the poses they were drawn
     // from, so that the compositor holds the world still under the head.
@@ -284,6 +360,17 @@ public:
 
     // TASM2 0.3.0: the port's options (MenuLayer), over the game's pictures and under the pointer; shown = false hides it.
     virtual void show_menu(const MenuLayer& menu) { (void)menu; }
+
+    // 0.6.9 (menus G): the backdrop (BackdropLayer) for the next finish_frame, under every other layer; and whether the
+    // headset can show it (its cube layer made and its picture in it: false until then, or where it cannot) and curve
+    // a panel (PanelLayer::curve). `see_through`: the eyes' pictures of the next finish_frame are laid over it by their
+    // alpha (premultiplied; the pause snapshot's fading edges), not opaque.
+    virtual void show_backdrop(const BackdropLayer& backdrop, bool see_through) {
+        (void)backdrop;
+        (void)see_through;
+    }
+    virtual bool backdrop_ready() const { return false; }
+    virtual bool curves_screen() const { return false; }
 
     virtual void foveate(int eye, unsigned texture) {
         (void)eye;

@@ -73,6 +73,7 @@ struct Controls {
     bool left_first_touch = false, right_first_touch = false;
     bool left_thumb_touch = false, right_thumb_touch = false;
     bool left_rest_touch = false;  // the left thumb on its thumb rest, that sensor alone (the D-pad's "Left thumb rest")
+    bool right_rest_touch = false;  // TASM2 0.6.6: the right thumb on its thumb rest (vr/spidey_sense.h, left-handed)
     // Whether the left controller has that thumb rest sensor: a Quest's Touch does; on PC VR an Index, Vive wand or
     // Windows Mixed Reality controller does not, and the d-pad is then the left hand at the head.
     bool left_rest_sensed = true;

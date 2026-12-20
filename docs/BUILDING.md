@@ -10,7 +10,7 @@ them is ever committed here.
 | --- | --- | --- |
 | Windows 10 or 11 | (the script calls `.exe`/`.bat` tools and the NDK's `windows-x86_64` prebuilt) | |
 | Python | 3.10 or newer | `python` on PATH (run everything with `python -I`) |
-| TASM2 Revived APK by RedMemories | **v1.9.1** (1,541,695,661 bytes) | `TASM2_BASE_APK` environment variable (or the `BASE_APK` default at the top of build.py) |
+| TASM2 Revived APK by RedMemories | **v1.10** (1,541,703,853 bytes) | `TASM2_BASE_APK` environment variable (or the `BASE_APK` default at the top of build.py) |
 | JDK | 17 | `JDK` at the top of build.py |
 | Android SDK | build-tools **36.0.0**, platform **android-37.0** | `SDK` at the top of build.py |
 | Android NDK | **29.0.14206865** | `SDK/ndk/29.0.14206865` |
@@ -23,16 +23,16 @@ The paths at the top of `tools/build.py` (JDK, SDK, OPENXR) are the author's mac
 toolchain folders only.
 
 Get the TASM2 Revived APK from [RedMemories' releases](https://github.com/RedMemories/TheAmazingSpiderman2Revived/releases).
-The port is made for **v1.9.1**: the wrapper finds the runtime's internals by name and checks their first bytes as the
+The port is made for **v1.10**: the wrapper finds the runtime's internals by name and checks their first bytes as the
 game starts (a different runtime build turns the matching features off and says so in the log), and the guest hooks
-are checked against that build's game binary at build time. A newer TASM2 Revived (1.10 came out in December 2026)
+are checked against that build's game binary at build time. A newer TASM2 Revived
 needs `tools/gen_host.py` run on its runtime and every hook checked again before it can be used.
 
 ## Build
 
 ```
 set TASM2_BASE_APK=D:\path\to\TASM2Revived.apk
-python -I tools/build.py                 # the whole APK: dist/TASM2QuestVR-<VERSION>.apk
+python -I tools/build.py                 # both APKs: dist/TASM2QuestVR-<VERSION>.apk and -update.apk
 python -I tools/build.py --native-only   # only build/native-lib/libtasm2.so (quick compile check)
 ```
 

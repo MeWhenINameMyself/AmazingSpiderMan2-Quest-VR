@@ -19,4 +19,11 @@ bool option_bool_hook(Cpu& cpu);
 bool option_int_hook(Cpu& cpu);
 bool option_float_hook(Cpu& cpu);
 
+// 0.6.5 the max render distance (option max_distance; render_distance.h), applied LIVE: once after every step of the
+// game, on its thread inside EngineGuard (tasm2vr.cpp game_step). While on: the people's and the cars' spawn and kill
+// radii twice the game's, Culler_ClipDistance half as far again where first person does not draw (`first_person`: the
+// step's camera was the eyes', whose far reach CamPlan::far_reach gives); off: every value back to the game's own. Its
+// 10 s log line: the values in force, people and cars and the farthest of each, the step's time with it on and off.
+void render_distance_step(double now, bool first_person, double step_ms);
+
 }  // namespace tvr

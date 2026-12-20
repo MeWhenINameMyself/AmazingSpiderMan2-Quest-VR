@@ -40,8 +40,29 @@ inline constexpr const char* kPhaseSenseCall =
     "a game call from a hook: its slow motion 0x330f70 or a sound 0x4ddf00 (Spider-Sense, the webs' sounds; off the "
     "next start if it crashes)";
 inline constexpr const char* kPhaseSwingCall =
-    "a game call from a hook: the swing's update 0x2dae3c / 0x2cb8a4 or the world's ray (Physics swinging; off the next "
+    "a game call from a hook: the swing's update 0x2dae3c / 0x2cb8a4 or the world's ray (Physics swinging, its height and "
+    "its webs' shots; off the next start if it crashes)";
+// 0.6.5
+inline constexpr const char* kPhaseWebLineCall =
+    "a game call from a hook: the web line's update 0x2c313c, then its model shrunk (first person draws his web; off the "
+    "next start if it crashes)";
+inline constexpr const char* kPhaseClimbCall =
+    "a game call from a hook: the wall's update 0x2ce3d0 or the way onto it 0x28e090 (climbing by hand, wall runs; off the "
+    "next start if it crashes)";
+// 0.6.7: not a game call, the port's own: the eyes' pictures made again when the Resolution changes in the headset's VR
+// menu (off the next start if it crashes: the Resolution then counts from the start after, as 0.6.6's did)
+inline constexpr const char* kPhaseResolution =
+    "the Resolution changed in the headset: the eyes' pictures and the scene's made again (at once in the VR menu; off "
+    "the next start if it crashes)";
+// 0.6.10 (opt65, Faster game code): the port's own search of the game's UI tree (vr/ui_search.h) in its hook 0xf3d8c4, and
+// its check through the game's own code (off the next start if it crashes: the game's own search then, 0.6.9's way)
+inline constexpr const char* kPhaseUiSearch =
+    "the game's UI search 0xf3d8c4 done by the port (Faster game code), or its check by the game's own code (off the next "
     "start if it crashes)";
+// 1.0.0 (hud74): the spoken subtitles' and the Skip button's clips set through the game's own UI calls in its hook 0x56a848
+inline constexpr const char* kPhaseHudClips =
+    "a game call from a hook: a HUD clip shown, hidden or faded (subtitles, the cutscene's Skip button; as the game draws "
+    "them the next start if it crashes)";
 
 // The phase for a scope.
 struct Phase {

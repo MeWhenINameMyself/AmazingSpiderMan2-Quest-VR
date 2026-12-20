@@ -3,6 +3,9 @@ package io.github.moistman42069.tasm2revr.vr;
 
 import android.app.Activity;
 import android.content.Context;
+import android.content.Intent;
+import android.os.Process;
+import android.util.Log;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStreamWriter;
@@ -47,7 +50,76 @@ public final class GameHooks {
     private GameHooks() {
     }
 
+    /**
+     * 0.6.5 (a full and an update APK in each release): the game never starts on data that is not this APK's. Play sees
+     * to it first (GameData.prepare), so this is for a start past the launcher (the headset bringing the game back, a
+     * PC, RedMemories' settings): the launcher opens instead and says what to do.
+     */
+    private static void checkData(Activity activity) {
+        String wrong = GameData.notReady(activity);
+        if (wrong == null) {
+            return;
+        }
+        Log.w("TASM2QuestVR", "game data: " + wrong + ": the launcher opens, not the game");
+        activity.startActivity(new Intent(activity, LauncherActivity.class)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            .putExtra(LauncherActivity.DATA_NOT_READY, true));
+        activity.finishAndRemoveTask();
+        Process.killProcess(Process.myPid());  // before any of the game runs; a plain kill is no crash (CrashReport)
+    }
+
+    // Keep observers alive across activity recreation. Observe close/rename only,
+    // never open a game file, delay a save, or change the game's permissions.
+    private static final java.util.List<android.os.FileObserver> saves = new java.util.ArrayList<>();
+    private static synchronized void watchSaves(final File dir) {
+        if (dir == null || !dir.isDirectory()) return;
+        for (android.os.FileObserver watcher : saves) if (watcher.toString().equals(dir.getPath())) return;
+        android.os.FileObserver observer = new android.os.FileObserver(dir.getPath(),
+                android.os.FileObserver.CLOSE_WRITE | android.os.FileObserver.CLOSE_NOWRITE
+                | android.os.FileObserver.MOVED_TO | android.os.FileObserver.CREATE) {
+            @Override public String toString() { return dir.getPath(); }
+            @Override public void onEvent(int event, String path) {
+                try {
+                    if (path == null) return;
+                    File f = new File(dir, path);
+                    if (path.equals("freshsave") && dir.getName().equals("files")) {
+                        watchSaves(f);
+                        return;
+                    }
+                    if ((event & CREATE) != 0 || !isSaveName(path)) return;
+                    log("save: " + ((event & CLOSE_NOWRITE) != 0 ? "read " : "write ") + path
+                            + " " + f.length() + " bytes");
+                } catch (RuntimeException ignored) { }
+            }
+        };
+        observer.startWatching();
+        saves.add(observer);
+        if (dir.getName().equals("files")) watchSaves(new File(dir, "freshsave"));
+    }
+
+    static boolean isSaveName(String path) {
+        return path.endsWith(".sav") || path.endsWith(".dat") || path.equals("revived_costumes_bought")
+                || path.equals("revived_costumes_off");
+    }
+
+    // The launcher refuses a running game. Also cover a launch racing the
+    // process check: wait before any game I/O, retain this lock until exit.
+    private static java.nio.channels.FileLock saveGuard;
+
     public static void onCreate(Activity activity) {
+        if (saveGuard == null) {
+            try {
+                saveGuard = new java.io.RandomAccessFile(new File(activity.getFilesDir(), "save.guard"), "rw")
+                        .getChannel().lock();
+            } catch (java.io.IOException | RuntimeException e) {
+                Log.w("TASM2QuestVR", "Save guard unavailable", e);
+            }
+        }
+        try {
+            checkData(activity);
+        } catch (Throwable ignored) {
+            // the game starts, as it did before this check
+        }
         try {
             final Context app = activity.getApplicationContext();
             GameHooks.app = app;
@@ -57,6 +129,12 @@ public final class GameHooks {
             }
             installed = true;
             keepLogsCopied(activity, app);
+            try {
+                watchSaves(app.getFilesDir());
+                watchSaves(app.getExternalFilesDir(null));
+            } catch (RuntimeException ignored) {
+                log("save: file observation unavailable");
+            }
             watchStalls(activity);
             final Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
             Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {

@@ -64,6 +64,71 @@ inline bool game_frustum_correction(const Mat4& p, float forward, float proj_y, 
     return true;
 }
 
+// 0.6.6: the projection the camera is ABOUT to have, for the draws of a frame that come before any that shows its
+// view-projection (many of the game's materials have their own world-view-projection alone): last frame's (`p`, split as
+// decompose() does) with the half angles' tangents and the near plane (the game's units) the engine's camera is told for
+// this step, the far plane kept. An eye's matrix made from last frame's projection moves such a draw by near_now / near_then
+// and tan_then / tan_now of its right shift. False: `p` is no such projection (then: last frame's).
+inline bool planned_projection(const Mat4& p, float forward, float tan_h, float tan_v, float near_plane, Mat4& out) {
+    const double s = p.at(3, 2), a = p.at(2, 2), b = p.at(2, 3), f = forward < 0 ? -1.0 : 1.0, n = near_plane;
+    if (!(s * f > 1e-6) || !(tan_h > 0.01f) || !(tan_v > 0.01f) || !(n > 0) || p.at(3, 3) != 0.0f) return false;
+    const double df = a - s;                         // (z ndc = (a z + b) / (s z), z = f * distance: 1 at the far plane)
+    const double far_plane = -b / df / f;
+    if (!std::isfinite(far_plane) || !(far_plane > n * 2.0)) return false;
+    out = p;
+    out.at(0, 0) = static_cast<float>(s * f / tan_h);  // (decompose: above 0 both, the signs in the view's axes)
+    out.at(1, 1) = static_cast<float>(s * f / tan_v);
+    out.at(0, 2) = out.at(1, 2) = 0.0f;
+    out.at(2, 2) = static_cast<float>(s * (far_plane + n) / (far_plane - n));
+    out.at(2, 3) = static_cast<float>(-2.0 * s * f * far_plane * n / (far_plane - n));
+    for (float v : out.m) {
+        if (!std::isfinite(v)) return false;
+    }
+    return true;
+}
+
+// 0.6.6: the frustum and near plane a step's plan gives the engine's camera (tasm2vr.cpp plan_lens; the game's units).
+struct LensPlan {
+    bool ok = false;
+    float tan_h = 0, tan_v = 0, near_plane = 0;
+};
+inline bool same_plan(const LensPlan& a, const LensPlan& b) {
+    return a.ok && b.ok && a.tan_h == b.tan_h && a.tan_v == b.tan_v && a.near_plane == b.near_plane;
+}
+
+// Whether projection `seen` (split as decompose() does) is the one `plan` gives: the engine made it from what it was
+// told, up to its own rounding (a thousandth; a near plane of 8 against 12 cm is a half, 6 against 13 degrees to spare a
+// fifth).
+inline bool made_as_planned(const Mat4& seen, float forward, const LensPlan& plan) {
+    Mat4 want;
+    if (!plan.ok || !planned_projection(seen, forward, plan.tan_h, plan.tan_v, plan.near_plane, want)) return false;
+    const auto near_to = [](float a, float b) { return std::fabs(a - b) <= 1e-3f * std::max(1.0f, std::fabs(b)); };
+    const auto share = [](float a, float b) { return std::fabs(a - b) <= 1e-3f * std::fabs(b); };
+    return share(seen.at(0, 0), want.at(0, 0)) && share(seen.at(1, 1), want.at(1, 1)) && near_to(seen.at(0, 2), 0) &&
+           near_to(seen.at(1, 2), 0) && share(seen.at(2, 3), want.at(2, 3)) && near_to(seen.at(2, 2), want.at(2, 2));
+}
+
+// 0.6.6: the projection for the draws of a step that come before any that shows its camera (the game's people and shiny
+// things have a world-view-projection alone): the one this step's plan gives, made from the last camera seen. Taken only
+// while the engine is PROVEN to make its camera as planned: the last camera seen of a planned frame was that frame's plan
+// (a frame whose camera the game kept, or any other camera, proves it wrong: last frame's camera again, as until 0.6.5).
+// The plan unchanged since the frame the camera is from: that camera's own projection, bit for bit (no rounding of its
+// own). Pure: tests/gl_stereo_test.cpp early_draws.
+struct EarlyLens {
+    bool proven = false;
+    // `seen`, `forward`: the last camera seen; `seen_plan`: the plan of the frame it is from (not ok: none, or a selfie's);
+    // `now`: this step's. True: `out` is the projection this step's camera will have.
+    bool step(const Mat4& seen, float forward, const LensPlan& seen_plan, const LensPlan& now, Mat4& out) {
+        if (seen_plan.ok) proven = made_as_planned(seen, forward, seen_plan);
+        if (!proven || !now.ok) return false;
+        if (same_plan(seen_plan, now)) {
+            out = seen;
+            return true;
+        }
+        return planned_projection(seen, forward, now.tan_h, now.tan_v, now.near_plane, out);
+    }
+};
+
 // The camera's own frustum in tracking's convention (left, right, up, down; radians about its forward): what its picture
 // covers, the field of view the headset is given with it. A direction (X, Y, -1) of the camera is (sx X, sy Y, forward)
 // in its view space; its NDC x = (P00 sx X + P02 forward) / (P32 forward): NDC -1 and 1 at the X below (either order).

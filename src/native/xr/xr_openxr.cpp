@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "frame_metric.h"
 // Copyright (c) 2026 the Ratchet & Clank Quest VR and Jak and Daxter Quest VR contributors
 //
 // OpenXR on the Quest, with the game's OpenGL ES context. The sequence is the one proven on the
@@ -55,6 +56,7 @@
 #include <openxr/openxr_platform.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cctype>
 #include <cmath>
@@ -68,8 +70,10 @@
 #include <vector>
 
 #include "crosshair.h"
+#include "gl/scene_size.h"  // 0.6.7: eye_image_size (the Resolution)
 #include "wrist.h"
 #include "notice.h"
+#include "stage.h"  // 0.6.9 (menus G): the backdrop and the curved screen
 #include "xr.h"
 
 #if !defined(_WIN32)
@@ -112,6 +116,7 @@ constexpr GLenum GL_TEXTURE_BINDING_2D = 0x8069, GL_PIXEL_UNPACK_BUFFER = 0x88EC
 constexpr GLenum GL_PIXEL_UNPACK_BUFFER_BINDING = 0x88EF, GL_UNPACK_ALIGNMENT = 0x0CF5;
 constexpr GLenum GL_MAJOR_VERSION = 0x821B, GL_MINOR_VERSION = 0x821C;
 constexpr GLenum GL_PIXEL_PACK_BUFFER = 0x88EB, GL_PIXEL_PACK_BUFFER_BINDING = 0x88ED, GL_PACK_ALIGNMENT = 0x0D05;
+constexpr GLenum GL_TEXTURE_CUBE_MAP = 0x8513, GL_TEXTURE_BINDING_CUBE_MAP = 0x8514, GL_TEXTURE_CUBE_MAP_POSITIVE_X = 0x8515;
 
 struct GlCalls {
     void(__stdcall* Flush)() = nullptr;
@@ -224,6 +229,7 @@ struct Swapchain {
     bool acquired = false;
     uint32_t index = 0;
     bool seeded = false;  // 0.1.5: every image written once (fill_chain), before the headset has shown any of them
+    bool released = false;  // TASM2 0.6.10: a picture was handed over: a layer may show it again (PanelLayer::keep)
     long filled_frame = -1;  // session 22: the frame (m_frame_serial) it was last written in: once a frame at most
 };
 
@@ -322,6 +328,98 @@ public:
 
     unsigned acquire(Target target) override { return acquire_chain(m_targets[target]); }
 
+    // 0.6.7 the Resolution changed in the headset's VR menu: between frames, both eyes' pictures made again at the new
+    // size. The GL work on the old ones is finished first (the runtime may still show them: OpenXR lets it go on using a
+    // destroyed swapchain's images); the new ones are made before the old go, so a refusal leaves everything as it was.
+    bool resize_eyes(int percent, std::string& why) override {
+        const float resolution = std::max(1.0f, static_cast<float>(percent) / 100.0f);
+        if (m_frame_begun) {
+            why = "a frame is under way";
+            return false;
+        }
+        if (m_eye_rec_w[0] <= 0) {
+            why = "the eyes' sizes are not known";
+            return false;
+        }
+        for (int eye = 0; eye < 2; ++eye) {
+            if (m_targets[kTargetLeftEye + eye].acquired) {
+                why = "an eye's picture is still taken";
+                return false;
+            }
+        }
+        int width[2] = {}, height[2] = {};
+        for (int eye = 0; eye < 2; ++eye) {
+            tvr::glx::eye_image_size(m_eye_rec_w[eye], m_eye_rec_h[eye], m_eye_max_w[eye], m_eye_max_h[eye], resolution,
+                                     width[eye], height[eye]);
+        }
+        if (width[0] == m_targets[kTargetLeftEye].width && height[0] == m_targets[kTargetLeftEye].height &&
+            width[1] == m_targets[kTargetRightEye].width && height[1] == m_targets[kTargetRightEye].height) {
+            m_settings.resolution = resolution;  // (the same size: nothing to make; under 100% the scene alone changes)
+            m_settings.resolution_percent = percent;
+            return true;
+        }
+        glFinish();
+        Swapchain made[2];
+        for (int eye = 0; eye < 2; ++eye) {
+            if (!create_target(made[eye], width[eye], height[eye], why)) {
+                for (Swapchain& m : made) {
+                    if (m.handle != XR_NULL_HANDLE) xrDestroySwapchain(m.handle);
+                }
+                warn("[openxr] the eyes' pictures could not be made at " + std::to_string(width[eye]) + " x "
+                     + std::to_string(height[eye]) + ": " + why + " (the old ones kept)");
+                return false;
+            }
+        }
+        // (res42: the GPU's counters so far are of the old size: told with it, the next line's are of the new one)
+        const std::string measured = performance_report();
+        if (!measured.empty()) info("[vr-perf] the headset's own counters until now, " + picture_words() + ": " + measured);
+        for (int eye = 0; eye < 2; ++eye) {
+            Swapchain& old = m_targets[kTargetLeftEye + eye];
+            xrDestroySwapchain(old.handle);
+            old = std::move(made[eye]);
+            info("[openxr] eye " + std::to_string(eye) + " made again: " + std::to_string(width[eye]) + " x "
+                 + std::to_string(height[eye]) + " (recommended " + std::to_string(m_eye_rec_w[eye]) + " x "
+                 + std::to_string(m_eye_rec_h[eye]) + ", at most " + std::to_string(m_eye_max_w[eye]) + " x "
+                 + std::to_string(m_eye_max_h[eye]) + ")");
+        }
+        m_settings.resolution = resolution;
+        m_settings.resolution_percent = percent;
+        return true;
+    }
+
+    // 0.6.7 (res42): the size the GPU's counters are at, in the [vr-perf] lines
+    std::string picture_words() const {
+        return "Resolution " + std::to_string(m_settings.resolution_percent) + "%, each eye's picture "
+               + std::to_string(m_targets[kTargetLeftEye].width) + " x " + std::to_string(m_targets[kTargetLeftEye].height)
+               + ", sharpening "
+               + (!m_sharpen_extension          ? std::string("none (the runtime has none)")
+                  : m_settings.sharpen >= 2     ? std::string("quality")
+                  : m_settings.sharpen == 1     ? std::string("normal")
+                                                : std::string("off"))
+               // 0.6.8 (perf44): what the eyes' layer was given (the flags), and whether the headset picks
+               + "; the eyes' layer: " + layer_flag_words(m_layer_flags_given)
+               + (m_auto_filter_extension ? "" : " (the runtime has no automatic filter)");
+    }
+
+    void eye_limits(int& rec_w, int& rec_h, int& max_w, int& max_h) const override {
+        rec_w = m_eye_rec_w[0];
+        rec_h = m_eye_rec_h[0];
+        max_w = m_eye_max_w[0];
+        max_h = m_eye_max_h[0];
+    }
+
+    // 0.6.7: the headset's VR menu changes the sharpening at once (the extension is on wherever the runtime has it).
+    bool set_sharpen(int level) override {
+        m_settings.sharpen = std::clamp(level, 0, 2);
+        return m_sharpen_extension;
+    }
+    // 0.6.8 (perf44): the headset picks the filter, at once (read each frame by eye_layer_flags)
+    bool set_layer_filter(bool on) override {
+        m_settings.layer_filter = on;
+        return m_auto_filter_extension;
+    }
+    std::uint32_t eye_layer_flags_given() const override { return m_layer_flags_given; }
+
     bool motion_target(int eye, MotionTarget& out) override {
         if (!m_space_warp_ready || eye < 0 || eye > 1) {
             return false;
@@ -406,11 +504,28 @@ public:
         XrCompositionLayerQuad minimap{XR_TYPE_COMPOSITION_LAYER_QUAD};  // TASM2 0.6.1 the minimap on his wrist
         XrCompositionLayerQuad hold{XR_TYPE_COMPOSITION_LAYER_QUAD};   // 0.1.7 the break-free bar (owner message 128)
         XrCompositionLayerQuad menu{XR_TYPE_COMPOSITION_LAYER_QUAD};   // TASM2 0.3.0 the port's options
-        const XrCompositionLayerBaseHeader* layers[16];
+        XrCompositionLayerCubeKHR backdrop{XR_TYPE_COMPOSITION_LAYER_CUBE_KHR};         // 0.6.9 (menus G)
+        XrCompositionLayerCylinderKHR curved{XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};  // 0.6.9 (menus G)
+        const XrCompositionLayerBaseHeader* layers[20];
         uint32_t count = 0;
 
         const bool have_eyes = eyes && m_views_valid && m_targets[kTargetLeftEye].acquired
                                && m_targets[kTargetRightEye].acquired;
+        // 0.6.9 (menus G, stage.h): the backdrop under everything, where it was asked for this frame and its cube is made
+        upload_backdrop();
+        if (m_backdrop.shown && m_cube_ready) {
+            backdrop.layerFlags = 0;
+            backdrop.space = m_local;
+            backdrop.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            backdrop.swapchain = m_cube_chain.handle;
+            backdrop.imageArrayIndex = 0;
+            backdrop.orientation = xr_pose(Pose{{0, 0, 0}, yaw_quat(m_backdrop.yaw)}).orientation;
+            layers[count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&backdrop);
+            ++m_backdrop_frames;
+        }
+        const bool see_through = m_eyes_see_through && m_backdrop.shown && m_cube_ready && have_eyes;
+        m_eyes_see_through = false;  // (asked again each frame)
+        m_backdrop.shown = false;
         // Smoother frames: both eyes' motion and depth, drawn this frame from the last, beside their pictures. The app
         // space does not move under the motion (identity): the eyes' motion has the rig's movement in it already.
         // 0.1.1 (as the RDR1 Quest port does it): a cut or a frame with nothing drawn anew keeps the motion on the
@@ -469,11 +584,26 @@ public:
             if (warped) {
                 ++m_warp_frames;
             }
-            if (m_sharpen_extension) {
-                // the headset sharpens the eyes' picture as it shows it (never its super-sampling: that costs)
-                sharpen.layerFlags = m_settings.sharpen >= 2 ? XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB
-                                                             : XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SHARPENING_BIT_FB;
+            // (0.6.7: the option's level as it is this frame: the VR menu changes it at once, set_sharpen)
+            // 0.6.8 (perf44): with the headset's automatic filter (where offered, option layer_filter) the sharpening
+            // and the quality super-sampling, each only where it helps and never while the GPU is short; without it the
+            // sharpening alone, as 0.6.7 (quest::eye_layer_flags)
+            static_assert(kLayerQualitySharpening == XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB &&
+                          kLayerNormalSharpening == XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SHARPENING_BIT_FB &&
+                          kLayerQualitySuperSampling == XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB &&
+                          kLayerNormalSuperSampling == XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SUPER_SAMPLING_BIT_FB &&
+                          kLayerAutoFilter == XR_COMPOSITION_LAYER_SETTINGS_AUTO_LAYER_FILTER_BIT_META);
+            m_layer_flags_given = eye_layer_flags(m_sharpen_extension, m_auto_filter_extension, m_settings.sharpen,
+                                                  m_settings.layer_filter);
+            if (m_layer_flags_given != 0) {
+                // the headset sharpens the eyes' picture as it shows it
+                sharpen.layerFlags = m_layer_flags_given;
                 projection.next = &sharpen;
+            }
+            // 0.6.9 (menus G): over the backdrop by its alpha (the pause snapshot's fading edges; premultiplied)
+            if (see_through) {
+                projection.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                ++m_see_through_frames;
             }
             projection.space = m_local;
             projection.viewCount = 2;
@@ -563,7 +693,7 @@ public:
                  "(one space for the frame's layers)");
         }
 
-        if (panel.visible && m_targets[kTargetPanel].acquired) {
+        if (panel.visible && (m_targets[kTargetPanel].acquired || (panel.keep && m_targets[kTargetPanel].released))) {
             const Swapchain& chain = m_targets[kTargetPanel];
             quad.layerFlags = panel.blend ? XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT : 0;
             if (panel.follows_head) {
@@ -576,7 +706,33 @@ public:
             quad.subImage.swapchain = chain.handle;
             quad.subImage.imageRect.extent = {chain.width, chain.height};
             quad.size = {panel.width, panel.height};
-            layers[count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
+            // 0.6.9 (menus G, stage.h): the same picture on a cylinder about the eyes (the arc as long as the flat one
+            // was wide, its middle where the flat one's was), where the runtime has cylinder layers
+            const CurvedScreen cs = panel.curve > 0.0f && m_cylinder_extension && !panel.follows_head
+                                        ? curved_screen(panel.pose, panel.width, panel.height, panel.curve)
+                                        : CurvedScreen{};
+            if (cs.on) {
+                curved.layerFlags = quad.layerFlags;
+                curved.space = m_local;
+                curved.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                curved.subImage = quad.subImage;
+                curved.pose = xr_pose(cs.centre);
+                curved.radius = cs.radius;
+                curved.centralAngle = cs.angle;
+                curved.aspectRatio = cs.width / cs.height;
+                layers[count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&curved);
+                ++m_curved_frames;
+                if (!m_curved_told) {
+                    m_curved_told = true;
+                    char line[200];
+                    std::snprintf(line, sizeof line, "[openxr] the screen first sent curved: a cylinder of %.2f m radius, %.0f "
+                                  "degrees, %.2f m high (the menus, the intro and the loading)", cs.radius,
+                                  cs.angle * 57.29578f, cs.height);
+                    info(line);
+                }
+            } else {
+                layers[count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
+            }
             // 0.1.9 (LIST-0.1.9 item 25; a player on a Pimax Dream Air saw none of Jak 1's title menu or the VR menu,
             // which are on the HUD, and their log had no error from the runtime): where the HUD's layer is put, once a
             // session, so that a log tells whether it was sent and where
@@ -694,7 +850,15 @@ public:
         end.layerCount = count;
         end.layers = count > 0 ? layers : nullptr;
         const double end_from = now_seconds();
-        check(xrEndFrame(m_session, &end), "xrEndFrame");
+        const XrResult submitted = xrEndFrame(m_session, &end);
+        check(submitted, "xrEndFrame");
+        if (XR_FAILED(submitted) && (backdrop.swapchain != XR_NULL_HANDLE || curved.subImage.swapchain != XR_NULL_HANDLE)) {
+            m_cube_ready = false;
+            m_cube_failed = true;
+            m_eyes_see_through = false;
+            m_cylinder_extension = false;
+            warn("[openxr] menu layers rejected, returning to the flat screen next frame");
+        }
         frame_breakdown(end_from);
         sample_metrics();
     }
@@ -809,12 +973,148 @@ public:
         m_options.pixels = nullptr;  // (the copy above is the one drawn)
         m_options.shown = menu.shown && !m_menu_pixels.empty();
     }
+    // 0.6.9 (menus G)
+    void show_backdrop(const BackdropLayer& backdrop, bool see_through) override {
+        m_backdrop = backdrop;
+        m_eyes_see_through = see_through && backdrop.shown && m_cube_ready;
+        if (backdrop.shown) start_backdrop();
+    }
+    bool backdrop_ready() const override { return m_cube_ready; }
+    bool curves_screen() const override { return m_cylinder_extension; }
+
+    // The backdrop's six faces (stage.h), made on a thread of their own the first time it is asked for (no wait on the
+    // game's thread), then written into the cube's one image here once (a static image: never again).
+    void start_backdrop() {
+        if (m_cube_started || m_cube_failed || !m_cube_extension || m_session == XR_NULL_HANDLE) return;
+        m_cube_started = true;
+        m_cube_pixels.assign(static_cast<std::size_t>(kBackdropFace) * kBackdropFace * 4 * 6, 0);
+        m_cube_maker = std::thread([this] {
+            const double t0 = now_seconds();
+            for (int f = 0; f < 6; f++) {
+                backdrop_face(f, kBackdropFace,
+                              m_cube_pixels.data() + static_cast<std::size_t>(f) * kBackdropFace * kBackdropFace * 4);
+            }
+            m_cube_ms = (now_seconds() - t0) * 1000.0;
+            m_cube_made.store(true);
+        });
+    }
+
+    // On the game's thread, in a frame: the made faces into the cube's image (the first frame after they are made).
+    void upload_backdrop() {
+        if (m_cube_ready || m_cube_failed || !m_cube_made.load()) return;
+        if (m_cube_maker.joinable()) m_cube_maker.join();
+        const auto fail = [&](const std::string& why) {
+            m_cube_failed = true;
+            m_eyes_see_through = false;
+            if (m_cube_chain.handle != XR_NULL_HANDLE) xrDestroySwapchain(m_cube_chain.handle);
+            m_cube_chain = Swapchain{};
+            m_cube_pixels.clear();
+            m_cube_pixels.shrink_to_fit();
+            warn("[openxr] the menus' backdrop could not be made (black round the menus, as 0.6.8): " + why);
+        };
+        XrSwapchainCreateInfo create{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+        create.createFlags = XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT;
+        create.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+        create.format = m_format;
+        create.sampleCount = 1;
+        create.width = static_cast<uint32_t>(kBackdropFace);
+        create.height = static_cast<uint32_t>(kBackdropFace);
+        create.faceCount = 6;
+        create.arraySize = 1;
+        create.mipCount = 1;
+        if (xrCreateSwapchain(m_session, &create, &m_cube_chain.handle) != XR_SUCCESS) {
+            create.createFlags = 0;  // (a runtime without static images: an ordinary chain, written once)
+            m_cube_chain.handle = XR_NULL_HANDLE;
+            if (!check(xrCreateSwapchain(m_session, &create, &m_cube_chain.handle), "xrCreateSwapchain(backdrop)")) {
+                fail(m_last_error);
+                return;
+            }
+        }
+        m_cube_chain.width = m_cube_chain.height = kBackdropFace;
+        uint32_t count = 0;
+        xrEnumerateSwapchainImages(m_cube_chain.handle, 0, &count, nullptr);
+        m_cube_chain.images.assign(count, SwapchainImage{kSwapchainImageType});
+        if (count == 0 || !check(xrEnumerateSwapchainImages(m_cube_chain.handle, count, &count,
+                                                            reinterpret_cast<XrSwapchainImageBaseHeader*>(
+                                                                m_cube_chain.images.data())),
+                                 "xrEnumerateSwapchainImages(backdrop)")) {
+            fail("no image");
+            return;
+        }
+        XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        uint32_t index = 0;
+        if (!check(xrAcquireSwapchainImage(m_cube_chain.handle, &acquire, &index), "xrAcquireSwapchainImage(backdrop)") ||
+            index >= m_cube_chain.images.size()) {
+            fail(m_last_error);
+            return;
+        }
+        XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+        wait.timeout = XR_INFINITE_DURATION;
+        const XrResult waited = xrWaitSwapchainImage(m_cube_chain.handle, &wait);
+        if (waited != XR_SUCCESS) {
+            check(waited, "xrWaitSwapchainImage(backdrop)");
+            fail("no writable backdrop image");
+            return;
+        }
+        while (glGetError() != GL_NO_ERROR) {}
+        GLint row = 0, rows = 0, pixels = 0;
+        glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row);
+        glGetIntegerv(GL_UNPACK_SKIP_ROWS, &rows);
+        glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &pixels);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+        glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+        GLint texture = 0, unpack_buffer = 0, alignment = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_CUBE_MAP, &texture);
+        glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack_buffer);
+        glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glBindTexture(GL_TEXTURE_CUBE_MAP, m_cube_chain.images[index].image);
+        for (int f = 0; f < 6; f++) {
+            glTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + static_cast<GLenum>(f), 0, 0, 0, kBackdropFace, kBackdropFace,
+                            GL_RGBA, GL_UNSIGNED_BYTE,
+                            m_cube_pixels.data() + static_cast<std::size_t>(f) * kBackdropFace * kBackdropFace * 4);
+        }
+        glBindTexture(GL_TEXTURE_CUBE_MAP, static_cast<GLuint>(texture));
+        glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(unpack_buffer));
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, row);
+        glPixelStorei(GL_UNPACK_SKIP_ROWS, rows);
+        glPixelStorei(GL_UNPACK_SKIP_PIXELS, pixels);
+        const GLenum upload_error = glGetError();
+        XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        if (!check(xrReleaseSwapchainImage(m_cube_chain.handle, &release), "xrReleaseSwapchainImage(backdrop)")) {
+            fail(m_last_error);
+            return;
+        }
+        if (upload_error != GL_NO_ERROR) {
+            fail("GL rejected the backdrop upload");
+            return;
+        }
+        m_cube_ready = true;
+        m_cube_pixels.clear();
+        m_cube_pixels.shrink_to_fit();
+        char line[200];
+        std::snprintf(line, sizeof line, "[openxr] the menus' backdrop is ready: a cube layer, 6 faces of %d x %d (made in %.0f ms "
+                      "on its own thread)%s", kBackdropFace, kBackdropFace, m_cube_ms,
+                      create.createFlags != 0 ? ", a static image" : "");
+        info(line);
+    }
 
     bool wants_exit() const override { return m_exiting; }
 
     void stop() override {
+        if (m_cube_maker.joinable()) m_cube_maker.join();  // 0.6.9 (menus G): the backdrop's maker done first
         if (m_session != XR_NULL_HANDLE) {
             release_targets();
+            if (m_cube_chain.handle != XR_NULL_HANDLE) {
+                xrDestroySwapchain(m_cube_chain.handle);
+                m_cube_chain = Swapchain{};
+                m_cube_ready = false;
+                m_cube_started = false;
+                m_cube_made.store(false);
+            }
             if (m_running) {
                 xrEndSession(m_session);
                 m_running = false;
@@ -1180,14 +1480,38 @@ private:
         } else if (m_settings.space_warp) {
             info("[openxr] smoother frames: the runtime has no XR_FB_space_warp");
         }
-        // Sharpening (0.1.1), where the runtime has it and the VR menu's option is on.
-        m_sharpen_extension = m_settings.sharpen > 0 && has(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME);
+        // Sharpening (0.1.1), where the runtime has it. 0.6.7: the extension is on whatever the option says (it does
+        // nothing until a layer asks for it), so the headset's VR menu can turn the sharpening on and off at once.
+        m_sharpen_extension = has(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME);
         if (m_sharpen_extension) {
             extensions.push_back(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME);
-            info(m_settings.sharpen >= 2 ? "[openxr] sharpening: strong" : "[openxr] sharpening: normal");
-        } else if (m_settings.sharpen > 0) {
+            info(m_settings.sharpen >= 2   ? "[openxr] sharpening: quality"
+                 : m_settings.sharpen == 1 ? "[openxr] sharpening: normal"
+                                           : "[openxr] sharpening: off (the option; offered by the runtime)");
+        } else {
             info("[openxr] sharpening: the runtime has no XR_FB_composition_layer_settings");
         }
+        // 0.6.8 (perf44): the headset picks the filter (sharpening and super-sampling only where they help, none while
+        // the GPU is short), where the runtime has it; on whatever the option says (layer_filter is read every frame)
+        m_auto_filter_extension = m_sharpen_extension && has(XR_META_AUTOMATIC_LAYER_FILTER_EXTENSION_NAME);
+        if (m_auto_filter_extension) {
+            extensions.push_back(XR_META_AUTOMATIC_LAYER_FILTER_EXTENSION_NAME);
+            info(m_settings.layer_filter ? "[openxr] the headset's automatic filter: on (sharpening and quality super-sampling "
+                                           "where they help)"
+                                         : "[openxr] the headset's automatic filter: off (the option; offered by the runtime)");
+        } else {
+            info("[openxr] the headset's automatic filter: the runtime has no XR_META_automatic_layer_filter");
+        }
+        // 0.6.9 (menus G, stage.h): the backdrop all round the game's 2D (a cube layer) and its curved screen (cylinder
+        // layers), where the runtime has them; without either, that part stays as 0.6.8 had it (black round a flat quad)
+        m_cube_extension = has(XR_KHR_COMPOSITION_LAYER_CUBE_EXTENSION_NAME);
+        if (m_cube_extension) extensions.push_back(XR_KHR_COMPOSITION_LAYER_CUBE_EXTENSION_NAME);
+        m_cylinder_extension = has(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
+        if (m_cylinder_extension) extensions.push_back(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
+        info(std::string("[openxr] the menus' stage: the backdrop ") +
+             (m_cube_extension ? "can be shown (XR_KHR_composition_layer_cube)" : "cannot be shown (the runtime has no cube layer)") +
+             ", the curved screen " +
+             (m_cylinder_extension ? "can be shown (XR_KHR_composition_layer_cylinder)" : "cannot (no cylinder layer: the flat one)"));
 
         XrInstanceCreateInfoAndroidKHR android{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
         android.applicationVM = m_vm;
@@ -1530,19 +1854,27 @@ private:
             return false;
         }
         for (int eye = 0; eye < 2; ++eye) {
-            const auto size = [&](uint32_t recommended, uint32_t largest) {
-                const int scaled = static_cast<int>(static_cast<float>(recommended) * m_settings.resolution);
-                return std::clamp(scaled & ~1, 64, static_cast<int>(largest));
-            };
-            const int width = size(views[eye].recommendedImageRectWidth, views[eye].maxImageRectWidth);
-            const int height = size(views[eye].recommendedImageRectHeight, views[eye].maxImageRectHeight);
+            m_eye_rec_w[eye] = static_cast<int>(views[eye].recommendedImageRectWidth);
+            m_eye_rec_h[eye] = static_cast<int>(views[eye].recommendedImageRectHeight);
+            m_eye_max_w[eye] = static_cast<int>(views[eye].maxImageRectWidth);
+            m_eye_max_h[eye] = static_cast<int>(views[eye].maxImageRectHeight);
+            int width = 0, height = 0;
+            tvr::glx::eye_image_size(m_eye_rec_w[eye], m_eye_rec_h[eye], m_eye_max_w[eye], m_eye_max_h[eye],
+                                     m_settings.resolution, width, height);
+            if (m_settings.eye_size != nullptr) {
+                m_settings.eye_size(static_cast<int>(views[eye].recommendedImageRectWidth),
+                                    static_cast<int>(views[eye].recommendedImageRectHeight), width, height);
+                width = std::clamp(width, 64, static_cast<int>(views[eye].maxImageRectWidth));
+                height = std::clamp(height, 64, static_cast<int>(views[eye].maxImageRectHeight));
+            }
             if (!create_target(m_targets[kTargetLeftEye + eye], width, height, why)) {
                 return false;
             }
             info("[openxr] eye " + std::to_string(eye) + ": " + std::to_string(width) + " x "
                  + std::to_string(height) + " (recommended "
                  + std::to_string(views[eye].recommendedImageRectWidth) + " x "
-                 + std::to_string(views[eye].recommendedImageRectHeight) + ")");
+                 + std::to_string(views[eye].recommendedImageRectHeight) + ", at most "
+                 + std::to_string(views[eye].maxImageRectWidth) + " x " + std::to_string(views[eye].maxImageRectHeight) + ")");
         }
         if (!create_target(m_targets[kTargetPanel], m_settings.panel_width, m_settings.panel_height, why)) {
             return false;
@@ -1642,6 +1974,8 @@ private:
         m_thumb_left = make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "thumb_left", "Left thumb", false);
         m_thumb_right = make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "thumb_right", "Right thumb", false);
         m_rest_left = make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "rest_left", "Left thumb rest", false);
+        // TASM2 0.6.6: the right thumb rest alone too (the Spider-Sense's thumb rest layer, left-handed)
+        m_rest_right = make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "rest_right", "Right thumb rest", false);
         m_pad[kLeft] = make_action(XR_ACTION_TYPE_VECTOR2F_INPUT, "left_pad", "Left touchpad", false);
         m_pad[kRight] = make_action(XR_ACTION_TYPE_VECTOR2F_INPUT, "right_pad", "Right touchpad", false);
         m_haptic = make_action(XR_ACTION_TYPE_VIBRATION_OUTPUT, "haptic", "Vibration", true);
@@ -1681,6 +2015,7 @@ private:
             {m_thumb_right, path("/user/hand/right/input/thumbstick/touch")},
             {m_thumb_right, path("/user/hand/right/input/thumbrest/touch")},
             {m_rest_left, path("/user/hand/left/input/thumbrest/touch")},
+            {m_rest_right, path("/user/hand/right/input/thumbrest/touch")},
             {m_haptic, path("/user/hand/left/output/haptic")},
             {m_haptic, path("/user/hand/right/output/haptic")},
         };
@@ -1811,6 +2146,7 @@ private:
             {m_thumb_right, "/user/hand/right/input/thumbstick/touch"},
             {m_thumb_right, "/user/hand/right/input/thumbrest/touch"},
             {m_rest_left, "/user/hand/left/input/thumbrest/touch"},
+            {m_rest_right, "/user/hand/right/input/thumbrest/touch"},
         };
         // The Index: its a and b are A and B on the right, X and Y on the left; a firm squeeze of the left
         // touchpad is the menu button (recentre).
@@ -1853,6 +2189,7 @@ private:
             {m_thumb_left, "/user/hand/left/input/thumbrest/touch"},
             {m_thumb_right, "/user/hand/right/input/thumbrest/touch"},
             {m_rest_left, "/user/hand/left/input/thumbrest/touch"},
+            {m_rest_right, "/user/hand/right/input/thumbrest/touch"},
         });
         // Windows Mixed Reality and the Odyssey: sticks, and a touchpad for the buttons they lack. The left menu button
         // is Start (the pause, and held the view switch); the left touchpad's click is X, or Y on its upper half
@@ -2033,17 +2370,35 @@ private:
             } else {
                 continue;
             }
-            if (!std::isfinite(v)) continue;
+            if (!quest::valid_metric(i, v)) continue;
             m_metric_sum[i] += v;
             m_metric_most[i] = m_metric_n[i] ? std::max(m_metric_most[i], v) : v;
             m_metric_last[i] = v;
             m_metric_n[i]++;
+            if (i < 2 && m_metric_all[i].size() < 2048) m_metric_all[i].push_back(static_cast<float>(v));  // TASM2 0.6.9
         }
     }
 
     std::string performance_report() override {
         if (m_query_metric == nullptr) return {};
-        char b[512];
+        char b[640];
+        // TASM2 0.6.9 (multiview R2): how the app's GPU and CPU frame times are spread (p50 / p90 / p99 of the samples)
+        const auto spread = [&](int i, char* to, size_t n) {
+            std::vector<float>& a = m_metric_all[i];
+            if (a.empty()) {
+                std::snprintf(to, n, "-");
+                return;
+            }
+            std::sort(a.begin(), a.end());
+            const auto at = [&](double q) {
+                return static_cast<double>(a[std::min(a.size() - 1, static_cast<size_t>(q * static_cast<double>(a.size())))]);
+            };
+            std::snprintf(to, n, "%.1f / %.1f / %.1f", at(0.50), at(0.90), at(0.99));
+            a.clear();
+        };
+        char gpu_spread[48], cpu_spread[48];
+        spread(0, gpu_spread, sizeof gpu_spread);
+        spread(1, cpu_spread, sizeof cpu_spread);
         const auto mean = [&](int i) { return m_metric_n[i] ? m_metric_sum[i] / m_metric_n[i] : -1.0; };
         // 0.6.2: the compositor's dropped frames are the runtime's count since the session began (0.6.1's log read it
         // as one for the 10 s): the change since the last report
@@ -2054,9 +2409,10 @@ private:
         std::snprintf(b, sizeof b,
                       "the GPU on the game's frames %.1f ms on average (%.1f at most), the CPU's frame %.1f ms (%.1f), "
                       "the compositor's GPU %.1f ms; GPU busy %.0f%% (%.0f%% at most), CPU %.0f%%; frames the compositor "
-                      "dropped %.0f over these 10 s (%.0f since the start); motion to photon %.1f ms; SpaceWarp mode %.0f (%ld samples)",
+                      "dropped %.0f over these 10 s (%.0f since the start); motion to photon %.1f ms; SpaceWarp mode %.0f (%ld samples); "
+                      "p50 / p90 / p99: the GPU %s ms, the CPU %s ms",
                       mean(0), m_metric_most[0], mean(1), m_metric_most[1], mean(2), mean(3), m_metric_most[3], mean(4),
-                      dropped, dropped_total, mean(6), m_metric_last[7], m_metric_n[0]);
+                      dropped, dropped_total, mean(6), m_metric_last[7], m_metric_n[0], gpu_spread, cpu_spread);
         for (int i = 0; i < kMetrics; i++) {
             m_metric_sum[i] = 0;
             m_metric_most[i] = 0;
@@ -2091,9 +2447,12 @@ private:
         if (m_thread_extension) {
             auto set_thread = proc<PFN_xrSetAndroidApplicationThreadKHR>("xrSetAndroidApplicationThreadKHR");
             if (set_thread != nullptr) {
-                const XrResult result = set_thread(m_session, XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR,
-                                                   static_cast<uint32_t>(syscall(SYS_gettid)));
-                info(std::string("[openxr] the display's thread given to the headset as the renderer")
+                const auto tid = static_cast<uint32_t>(syscall(SYS_gettid));
+                const XrResult result = set_thread(m_session, XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR, tid);
+                // 0.6.10 (feel64): its id, to tell from the log whether it is the game's own (gl: "the game draws on
+                // thread N"): the game's step and its GL calls on the thread the headset runs first and fastest
+                info(std::string("[openxr] the display's thread (") + std::to_string(tid)
+                     + ") given to the headset as the renderer"
                      + (XR_SUCCEEDED(result) ? "" : ": refused " + std::to_string(result)));
             }
         }
@@ -2621,6 +2980,7 @@ private:
         c.left_thumb_touch = read_bool(m_thumb_left);
         c.right_thumb_touch = read_bool(m_thumb_right);
         c.left_rest_touch = read_bool(m_rest_left);
+        c.right_rest_touch = read_bool(m_rest_right);
 #if defined(_WIN32)
         if (!m_first_sensed[kLeft]) {
             c.left_first_touch = c.left_trigger > 0.05f;
@@ -3056,6 +3416,7 @@ private:
                 XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
                 check(xrReleaseSwapchainImage(chain.handle, &release), "xrReleaseSwapchainImage");
                 chain.acquired = false;
+                chain.released = true;
             }
         };
         for (Swapchain& chain : m_targets) {
@@ -3097,7 +3458,8 @@ private:
                                          : "");
         info(line);
         const std::string measured = performance_report();
-        if (!measured.empty()) info("[vr-perf] the headset's own counters: " + measured);
+        // 0.6.7 (the owner's Resolution up to 200%): the GPU's time with the size it was at, the Resolution and sharpening
+        if (!measured.empty()) info("[vr-perf] the headset's own counters (" + picture_words() + "): " + measured);
         m_work_seconds = 0;
         m_work_most = 0;
         m_work_over = 0;
@@ -3237,6 +3599,19 @@ private:
     long long m_hold_key = -1;
     std::vector<std::uint8_t> m_hold_pixels;
     bool m_hold_failed = false;
+    // 0.6.9 (menus G, stage.h): the backdrop's cube layer (its six faces made once on a thread of their own, then written
+    // into the cube's image once), the curved screen's cylinder layers, and what was shown (the log)
+    bool m_cube_extension = false, m_cylinder_extension = false;
+    BackdropLayer m_backdrop;
+    bool m_eyes_see_through = false;
+    Swapchain m_cube_chain;
+    std::vector<std::uint8_t> m_cube_pixels;
+    std::thread m_cube_maker;
+    std::atomic<bool> m_cube_made{false};
+    bool m_cube_started = false, m_cube_ready = false, m_cube_failed = false;
+    double m_cube_ms = 0;
+    bool m_curved_told = false;
+    long m_backdrop_frames = 0, m_curved_frames = 0, m_see_through_frames = 0;
 
     bool m_refresh_extension = false;
     bool m_performance_extension = false;
@@ -3245,6 +3620,7 @@ private:
     XrPath m_metric_path[kMetrics]{};
     double m_metric_sum[kMetrics]{}, m_metric_most[kMetrics]{}, m_metric_last[kMetrics]{};
     long m_metric_n[kMetrics]{};
+    std::vector<float> m_metric_all[2];  // TASM2 0.6.9: the app's GPU and CPU frame times since the last report (p50 / p90 / p99)
     long m_metric_tick = 0;
     bool m_thread_extension = false;
     // When frames are shown (next_display_in): the runtime's clock, and the last display times' steps.
@@ -3287,6 +3663,10 @@ private:
     bool m_motion_given = false;           // motion images were on a layer before: they can be shown again (kept)
     float m_warp_far = 0, m_warp_near = 0;  // the last drawn motion's depths, metres
     bool m_sharpen_extension = false;      // Sharpening (XR_FB_composition_layer_settings)
+    bool m_auto_filter_extension = false;  // 0.6.8 the headset picks the filter (XR_META_automatic_layer_filter)
+    std::uint32_t m_layer_flags_given = 0; // 0.6.8 the eyes' layer's flags in the last frame (the log)
+    // 0.6.7: each eye's recommended and largest picture (the runtime's), for the Resolution changed in the VR menu
+    int m_eye_rec_w[2] = {}, m_eye_rec_h[2] = {}, m_eye_max_w[2] = {}, m_eye_max_h[2] = {};
     long m_warp_frames = 0;  // frames given with motion since the last [vr-perf] line
 
     XrActionSet m_set = XR_NULL_HANDLE;
@@ -3298,6 +3678,7 @@ private:
     XrAction m_first_left = XR_NULL_HANDLE, m_first_right = XR_NULL_HANDLE;
     XrAction m_thumb_left = XR_NULL_HANDLE, m_thumb_right = XR_NULL_HANDLE;
     XrAction m_rest_left = XR_NULL_HANDLE;  // the left thumb rest's touch alone (the D-pad's "Left thumb rest")
+    XrAction m_rest_right = XR_NULL_HANDLE;  // TASM2 0.6.6: the right one's (the Spider-Sense's layer, left-handed)
     XrAction m_pad[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};  // a wand's or Windows Mixed Reality's touchpads (their split clicks)
     XrAction m_click_left = XR_NULL_HANDLE, m_click_right = XR_NULL_HANDLE;
     XrAction m_a = XR_NULL_HANDLE, m_b = XR_NULL_HANDLE, m_x = XR_NULL_HANDLE, m_y = XR_NULL_HANDLE;

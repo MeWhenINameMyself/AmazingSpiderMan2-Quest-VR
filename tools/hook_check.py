@@ -14,11 +14,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# RedMemories' own hooks (their game_hooks::install: the 24 hooks::install_at calls in libtasmr.so, read from its
-# disassembly in session 7). A port hook on one of them, or overlapping its moved pair, would move their jump.
+# RedMemories' own hooks (their game_hooks::install: the 25 hooks::install_at calls in libtasmr.so of Revived 1.10, read
+# from its disassembly at 0xae19c; 1.9.1 had the first 24, 1.10 adds 0x439850, the shop's item row for the Spider Points
+# prices, costumes::on_shop_item_row). A port hook on one of them, or overlapping its moved pair, would move their jump.
 RUNTIME_HOOKS = [0xA865E0, 0x3B1BAC, 0x3E9154, 0x626410, 0x330ED4, 0x61A08C, 0x61A094, 0x61A09C, 0x1B42F0, 0x1B656C,
                  0x1568BC, 0x1ABABC, 0xF83810, 0x13BFF8, 0x1D69D4, 0x5439A0, 0x1CCAB4, 0x20EA3C, 0x20E48C, 0x39AD64,
-                 0x43D758, 0x1CAD68, 0xF83DA8, 0xF83B88]
+                 0x43D758, 0x1CAD68, 0xF83DA8, 0xF83B88, 0x439850]
 
 
 def can_move(w):
@@ -227,10 +228,44 @@ def main():
         inside = f"inside the AOT function at 0x{entries[k]:x}" if k >= 0 else "not in the AOT's table"
         print(f"hook_check: {name} at 0x{addr:x} is {inside}, not an entry or an AOT hook point: the runtime would turn "
               "the whole AOT engine off (everything on the JIT). Hook a function's entry instead.")
+    # 0.6.5 (session 26's review of 0x276af4): the hook writes over the function's first two words. If the second is
+    # ANOTHER function's start (an AOT entry, or a word in the data segment pointing at it: a vtable's, stored unbiased,
+    # e.g. 0x12f7b80 holds 0x276af8; ARM or Thumb), that function would run the trampoline's words: a crash.
+    for addr, name, _, _ in hooks:
+        if addr + 4 in entry_set:
+            bad += 1
+            print(f"hook_check: {name} at 0x{addr:x}: 0x{addr + 4:x} right after it is another AOT function's entry")
+    second = {}
+    for addr, name, _, _ in hooks:
+        second[addr + 4] = (addr, name)
+        second[(addr + 4) | 1] = (addr, name)
+    for v, o, sz, flags in segs:
+        if flags & 1:
+            continue  # code: its words are instructions
+        words = struct.unpack_from(f"<{sz // 4}I", data, o)
+        for k, w in enumerate(words):
+            if w in second:
+                addr, name = second[w]
+                bad += 1
+                print(f"hook_check: {name} at 0x{addr:x}: the word at 0x{v + 4 * k:x} points at 0x{w:x}, "
+                      "inside the hook's moved pair (a function pointer or a vtable's)")
     into = branch_targets_into(data, segs, {a + 4 for a, _, _, _ in hooks})
     for src, target in into:
         bad += 1
         print(f"hook_check: a branch at 0x{src:x} lands on 0x{target:x}, inside a hook's moved pair")
+    # 0.6.5: guest.cpp has a trampoline for each of kMaxHooks; a hook past them is left out on the headset (its log says
+    # so, nothing else would). RedMemories' runtime itself has no count to keep to (its hooks::install_at takes 64 bytes
+    # of its static area and one of its 122880 import thunks for each: vis3's report, session 34).
+    most = re.search(r"constexpr int kMaxHooks = (\d+);", (ROOT / "src/native/game/guest.cpp").read_text(encoding="utf8"))
+    if not most:
+        bad += 1
+        print("hook_check: guest.cpp's kMaxHooks not found")
+    elif len(hooks) > int(most.group(1)):
+        bad += 1
+        print(f"hook_check: {len(hooks)} hooks in game_events.cpp, guest.cpp installs {most.group(1)} at most "
+              "(the rest would be left out)")
+    else:
+        print(f"hook_check: {len(hooks)} hooks of guest.cpp's {most.group(1)}")
     if bad:
         sys.exit(1)
     print(f"hook_check: {len(hooks)} hooks fit RedMemories' runtime ({guest.name})")

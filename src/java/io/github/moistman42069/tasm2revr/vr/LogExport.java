@@ -41,10 +41,14 @@ final class LogExport {
 
     /** Writes `text` to Download/TASM2 Quest VR/`name` (replacing a file of that name the app made). Null: failed. */
     static String save(Context context, String name, String text) {
-        byte[] data = text.getBytes(StandardCharsets.UTF_8);
+        return saveData(context, name, "text/plain", text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** 1.0.0: any file (the saves copy, a zip) to Download/TASM2 Quest VR/`name`. Null: failed. */
+    static String saveData(Context context, String name, String mime, byte[] data) {
         try {
             if (Build.VERSION.SDK_INT >= 29) {
-                return saveMediaStore(context, name, data) ? where() + "/" + name : null;
+                return saveMediaStore(context, name, mime, data) ? where() + "/" + name : null;
             }
             File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), FOLDER);
             if (!dir.isDirectory() && !dir.mkdirs()) {
@@ -59,7 +63,7 @@ final class LogExport {
         }
     }
 
-    private static boolean saveMediaStore(Context context, String name, byte[] data) throws IOException {
+    private static boolean saveMediaStore(Context context, String name, String mime, byte[] data) throws IOException {
         ContentResolver resolver = context.getContentResolver();
         Uri collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
         String relative = Environment.DIRECTORY_DOWNLOADS + "/" + FOLDER + "/";
@@ -78,7 +82,7 @@ final class LogExport {
         if (fresh) {
             ContentValues values = new ContentValues();
             values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
-            values.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+            values.put(MediaStore.MediaColumns.MIME_TYPE, mime);
             values.put(MediaStore.MediaColumns.RELATIVE_PATH, relative);
             values.put(MediaStore.MediaColumns.IS_PENDING, 1);
             target = resolver.insert(collection, values);

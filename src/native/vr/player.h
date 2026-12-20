@@ -19,6 +19,7 @@
 
 #include "core/host.h"
 #include "vr/body_state.h"
+#include "vr/model_cull.h"
 
 namespace tvr {
 
@@ -79,5 +80,18 @@ bool player_model_up(float out[3]);
 
 // Copies `n` bytes of the game's memory at guest `address` into `out`; false where it is not mapped.
 bool guest_read(std::uint32_t address, void* out, std::size_t n);
+
+// 0.6.10 (body64; the owner on 0.6.9: his body "vanish every now and then", option body_always): the game culls his model
+// by its OWN box (where its animation put him), not where skin_ik draws his body; with the eyes 42 to 52 cm ahead of the
+// game's head joint (a lean, a swing, a wall) that box lay behind the eyes and no draw of his came at all (logs 18 and 19:
+// 22 to 138 of ~350 frames; 0.6.8 too). The plain culler (0x50e438, node test 0x50daf0; notes/swarm/session13/
+// report_culling.md 3) reads each node's culling type at node+0xf4 & 7: 0 (and 3) always drawn, 1, 2 and 4 tested against
+// the frustum, 5 never. In first person every node under his model root (player+0x178) the culler would test (1, 2 or 4)
+// is given type 0, and given its own back as soon as first person ends (third person, a menu, a cutscene of the game's,
+// the option off); a type the game sets again is taken over again (counted). 5 (never: the game hiding him) is never
+// touched (vr/model_cull.h). On the game's thread before its step. `keep_drawn`: first person and the option on.
+void player_model_culling(bool keep_drawn, long frame);
+// For the log: what was done to his model's culling since the last call (a constant string's worth, kept until the next).
+const char* player_culling_text();
 
 }  // namespace tvr

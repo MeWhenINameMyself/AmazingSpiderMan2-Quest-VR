@@ -35,13 +35,40 @@ struct Host {
     void (*install_at)(uint32_t, const char*, GuestHook) = nullptr;   // hooks::install_at
     uint32_t* (*jit_regs)(void* jit) = nullptr;                       // Dynarmic::A32::Jit::Regs(): r0..r15
     uint32_t* (*jit_ext_regs)(void* jit) = nullptr;                   // ExtRegs(): s0..s63
-    uint32_t (*cpu_call)(uint32_t, const uint32_t*, unsigned long) = nullptr;  // Cpu::call (static: w0 the guest address, x1 the args, x2 their count: runtime 0xafe14..0xafe28)
+    // Cpu::call (static: w0 the guest address, x1 the args, x2 their count: Revived 1.10's on_flash_set_visible 0xb0b2c..0xb0b40)
+    uint32_t (*cpu_call)(uint32_t, const uint32_t*, unsigned long) = nullptr;
     Cpu* (*cpu_current)() = nullptr;                                   // aborts the game when there is none
     bool (*cpu_has_current)() = nullptr;                               // Cpu::has_current (never aborts)
     void* game_hooks_install = nullptr;                                // game_hooks::install (exported)
+    // Revived 1.10's EngineLock (exported; null on 1.9.1): its constructor and destructor, `this` an object of 1 byte
+    void (*engine_lock)(void*) = nullptr;                              // EngineLock::EngineLock() (C1)
+    void (*engine_unlock)(void*) = nullptr;                            // EngineLock::~EngineLock() (D1)
 };
 
 extern Host g_host;
+
+// Revived 1.10's one-thread-at-a-time lock on the game (their EngineLock: a timed mutex, recursive on one thread,
+// that never waits more than 500 ms: after that it goes on unlocked, with a warning in logcat, so it cannot hang).
+// Their natives for the step, the pause and the resume take it. The port takes it too around its own calls into the
+// game from the GL thread (the controllers, touches and keys, init, resize, and the step with what the port writes
+// into the game right after it), so the game's pause and resume, which come on Android's UI thread, never run at the
+// same moment. The step's own lock inside nests (same thread). Never held while waiting for the headset. A no-op on a
+// runtime without it (1.9.1).
+class EngineGuard {
+public:
+    EngineGuard() : held_(g_host.engine_lock != nullptr && g_host.engine_unlock != nullptr) {
+        if (held_) g_host.engine_lock(state_);
+    }
+    ~EngineGuard() {
+        if (held_) g_host.engine_unlock(state_);
+    }
+    EngineGuard(const EngineGuard&) = delete;
+    EngineGuard& operator=(const EngineGuard&) = delete;
+
+private:
+    alignas(8) unsigned char state_[8] = {};  // the EngineLock object (its constructor writes 1 byte: owned)
+    bool held_;
+};
 
 bool host_open(const char* library, char* why, int why_size);
 

@@ -732,6 +732,9 @@ def a4_case(rng, port, m, up, psx, psy, label):
 #  - every point either eye sees from 60 cm on inside the engine's frustum (no black sky where he looks).
 
 CINE_MARGIN = math.radians(10.0)
+# 0.6.6 (gl/scene_size.h SpareView): 6 degrees with the head still, up to 13 as it turns, each frame its own: every one of them
+CINE_MARGINS = (math.radians(10.0), math.radians(6.0), math.radians(13.0), math.radians(7.7))
+_margin_turn = [0]
 CINE_RNG = random.Random(62)
 CINE_REACH = 0.5
 CINE_STATS = {"n": 0, "vertical": 0, "clamped": 0, "level": 0, "whole": 0, "worst_eye": 0.0, "worst_tilt": 0.0}
@@ -798,6 +801,7 @@ def plan_eyes(fovs, rel_eyes, margin):  # tasm2vr.cpp plan_eyes (A4)
     pitch = 0.5 * (top + bottom)
     cam_q = qmul(head_q, qpitch(pitch))
     to_cam = qconj(qpitch(pitch))
+    # 0.6.6 (gl/scene_size.h eyes_frustum): `margin` every side (0.6.5 had 2.5 to 5 degrees, 0.6.4 always 10)
     hmax = 0.0
     for c in corners:
         cc = qrot(to_cam, c)
@@ -809,7 +813,8 @@ def plan_eyes(fovs, rel_eyes, margin):  # tasm2vr.cpp plan_eyes (A4)
 
 
 def plan_cutscene(fovs, rel_eyes, origin):  # tasm2vr.cpp plan_cutscene: room vectors from the start
-    head_q, cam_q, centre, fovy, aspect = plan_eyes(fovs, rel_eyes, CINE_MARGIN)
+    head_q, cam_q, centre, fovy, aspect = plan_eyes(fovs, rel_eyes, CINE_MARGINS[_margin_turn[0] % 4])
+    _margin_turn[0] += 1
     if origin is None:
         origin = (tracking_yaw(head_q), centre)
     to_start = qconj(yaw_q(origin[0]))

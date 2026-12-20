@@ -6,6 +6,7 @@ The launcher's updater reads this repository's **latest release**, so a release 
 | --- | --- |
 | Tag | `vX.Y.Z`, the same as `VERSION` |
 | Asset | `TASM2QuestVR-X.Y.Z.apk`, exactly that name, at most 2 GiB |
+| Asset | `TASM2QuestVR-X.Y.Z-update.apk`: the same app without the big data files, for headsets that have them |
 | Digest | GitHub's own `sha256` digest of the asset (it makes it itself on upload) |
 | Signature | the same signing key as every build before it, or the headset refuses the update |
 

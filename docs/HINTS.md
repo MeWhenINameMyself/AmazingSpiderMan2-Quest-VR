@@ -5,34 +5,79 @@ The hints the port shows in the headset (each once, when it first matters; Optio
 
 ## Getting started
 
+- To measure your reach again, hold Menu and choose Comfort > Run the VR setup.
 - Point and pull the trigger to tap. B goes back.
+- On a Touch prompt, L and R mark the hand. Click the stick when you see the down arrow.
 - Hold the Menu button for the VR options (the launcher's, here in the headset). A tap of Menu is the game's own pause.
 - Hold the Menu button for the VR options; tap it to pause the game.
+- The pause did not open: while you swing, climb, fly or fight, tap Menu with an open left hand, held still (a squeezed grip or a moving hand is no tap).
+- In a fight a quick tap of Menu does not pause (a brush of it mid-fight): hold Menu a moment, or tap it twice.
 - First person: the right stick turns. Click both sticks to recentre; the view is in the menu.
+- First person: his arms are always your arms and he is always there, even as you lean or swing. What comes up to your eyes fades out softly instead of cutting into the picture (VR options, View).
 - The VR menu has every control (All controls) and these hints (Hints) as pages of their own.
+- The game's own tutorial cards and the buttons it marks show the Quest buttons and the VR way: no hint pops up over a card, and the hints that would repeat one stay on this page only. What only VR has still pops up, once each, never in a fight.
+- Where the game shows a button like this, reach an open hand out in front of you and hold it there a moment: you talk, help or take a look. A does the same.
+- This one takes both hands: reach both open hands out in front of you and hold them there a moment to lift, pull, carry or disarm. A does the same.
+- The reach works on your feet, with nothing in your hands and no fight on, and once each time you reach out. To turn it off: Reach for prompts (VR options, Controls).
+- They go on talking when you press A, or point at the screen and pull the trigger. A tap of Menu skips it all.
+- Mail: push the right stick left or right for the one before and the next, or point at the arrows.
+- A photo: hold the left stick clicked and press Y, look at what belongs in the picture, and pull a trigger. B puts the camera away.
+- This takes a skill you do not have yet. Press A here to open your skills.
+- The tutorial waits for the jump or the swing: pull either trigger, aimed anywhere, or press A.
+- A tutorial card waits for its button: pull a trigger to answer it, or press A.
+- The map's card waits: pull a trigger to open the map, or press Menu.
 
 ## Swinging and moving
 
 - Pull a trigger with that hand open to shoot a web. Once it holds, pull that hand toward you to swing on it. A jumps.
-- Hold on and let the swing carry you, then let go of the trigger on the way up. Yank a web hard to zip to it.
-- That web met nothing to hold: with Webs attach on Buildings only, it must hit something (VR options, Swinging).
+- The web's sound plays as it leaves your wrist.
+- Hold on and let the swing carry you, then let go of the trigger on the way up. For a web zip, yank the web hand hard and fast toward you: a burst of speed along your swing.
+- A web zip where you look: in the air, hold the trigger (your web), then squeeze that hand's grip too, and yank it toward you. The trigger alone and a yank zips along your swing, as before.
+- That web met nothing to hold: aim at a building within 100 m. Webs attach (VR options, Swinging) on Anywhere holds in the air too.
+- Your web holds on the building. On your feet, pull that hand gently to swing on it, or fast to launch yourself up and over. In the air, just hold on and swing.
+- Your Web Fluid Upgrade (the game's Web Lift skill): a web above you pulls you up faster when you yank it in the air, more with each level.
+- A launch point: hold both fists out in front of you, close together, pull them back to your chest fast and open them, like a slingshot. A does the same.
+- A car to ride: look at it, point an open hand at it and pull that trigger, your web takes you there. Your hands tick when one is in reach. In a chase from car to car A does it too: stay off the street. In third person: click the right stick.
+- Falling! Look at them and pull a trigger with that hand open: your web takes you there in time. A does the same.
 - With Swing style on The game's own (VR options, Swinging), a trigger jumps and swings at once, as the game does:
 - Swing: hold a trigger with that hand open (the web comes from it) and point the hand the way to go. Tap a trigger to jump.
 - Let go of the trigger to fly off the web. Tap it again to jump.
+- Climb your web: close your other hand round it (the grip) and pull, hand over hand. Either hand keeps hold when the other lets go.
 - In the air, hold A and flick the stick: forward a front flip, back a back flip, left or right a side flip, a diagonal a twirl. Keep A held and flick again to chain them.
 
 ## Fighting
 
-- Your hands are his. Grip is always a fist: just punch, at who you want to hit. In a fight, pull a trigger with that hand open to web who you point at.
+- Your hands are his. Grip is a fist: just punch, at who you want to hit (outside a fight, a hand on or near a wall holds on instead). In a fight, pull a trigger with that hand open to web who you point at.
+- In a fight, tap a trigger with that hand open, as fast as you like: each tap is a web at the one you point at, from either hand. Right after a punch lands it is a web combo; held, it webs up the stunned.
+- Spider-Sense: click the left stick, short, and everything slows down. It works while you run or swing too.
+- Spider-Sense (left-handed): click the right stick, short, and everything slows down. It works while you run or swing too.
+- What you use the Spider-Sense with, how long it lasts and how long it rests between uses are yours to set (VR options, Controls), and you can turn it off there. With Spider-Sense with on one of the other two:
 - Spider-Sense: hold an open hand still at your temple for a moment and everything slows down.
-- The Spider-Sense is off until you turn it on (VR options, Controls), with how long it rests between uses.
+- Spider-Sense: rest your left thumb on its thumb rest, push the right stick up and everything slows down (left-handed: the other way round).
+- Spider-Sense: use it again while it runs to end it at once. The seconds you did not use are kept for the next time.
+- Feel where it comes from (VR options, Hands and haptics): a buzz in one hand is a blow coming from that side; two quick pulses in both, from behind.
+- Hit-stop (VR options, Controls): punch hard and the world freezes for a split second as the blow lands.
+- A big arrow means swipe: sweep a hand the way it points, quickly. Leaning or ducking that way works too, and so does pushing the right stick there.
+- Circles to tap: punch toward the circle with the hand on its side, or pull that hand's trigger. Your hand buzzes when it is time; a tap a bit early is kept for that moment. Two at once: both hands.
+- Two bars to fill: yank each hand back toward you, again and again, or pull its trigger again and again. Both bars full and it gives.
+- Pull a trigger (or press A) as the marker runs through the blue. Both hands buzz as it comes in.
 - Nothing pops up in a fight: the hints wait until it is over.
+
+## Climbing and wall runs
+
+- Your hand is on a wall or near it: close its grip and it takes hold of the wall. Pull it down to climb, hand over hand; open the grip to let go.
+- Climbing: fling your arm as you let go and you throw yourself off the wall, or press A to jump off. At the top you clamber over on your own.
+- On a wall: thrust your open hands at it and you push off and fly. Close a grip with a hand on it or near it and you hold on and climb.
+- Wall run: you keep your speed along the wall, and the stick steers it. A jumps off, a web pulled takes you off; slow down and you cling to the wall.
 
 ## The phone
 
 - Your phone is behind your hip: reach back and hold the grip to take it out. The game's menu, your music and more are on it.
 - Your phone: raise it and look at it, or tap it. Tap its apps with your other hand's finger. Let go of the grip to put it away.
-- Your own songs: put them in the headset's Music folder, in a folder named TASM2 Quest VR, and press Allow access in the phone's Music app once. It plays them, shuffled if you like, with the phone away too.
+- Your own songs: add them on the launcher's Music page, straight from your files (Add songs, several at once). Or put them in the headset's Music folder, in a folder named TASM2 Quest VR, and press Allow access in the phone's Music app once. The phone's Music app plays them, shuffled if you like, with the phone away too.
+- Your phone works while you swing: the web you hold stays, and its trigger is still the web's. Use the stick and A of the hand that holds the phone.
+- Game events (VR options, Hands and haptics): a trill in the hand you take your phone with is a pay phone ringing for you; a quick-time event, the alarm and blasts near you are felt too.
+- The phone's Camera: the round button takes a photo for the headset's gallery (Pictures/TASM2 VR), and Photos shows them. Tap the flip button beside it (two arrows) for the selfie lens: you see yourself live.
 
 ## The city and its people
 
@@ -40,7 +85,8 @@ The hints the port shows in the headset (each once, when it first matters; Optio
 
 ## Cutscenes
 
-- A cutscene, all around you: look anywhere. To skip it, point at Skip and pull the trigger.
+- A cutscene, all around you: look anywhere. Its Skip goes by itself: point at its place (lower right) and it comes back; pull the trigger on it to skip (or tap Menu).
+- Want the spoken lines written out? Hold Menu > View > Subtitles (Off by default).
 
 ## Pausing and the Quest menu
 

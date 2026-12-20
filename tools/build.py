@@ -8,7 +8,10 @@
   4. our native library (clang++ from the NDK): lib/arm64-v8a/libtasm2.so, the wrapper the game's Java loads; the
      real runtime is shipped as libtasmr.so with its package paths and soname patched in place;
   5. the APK: apktool's output + classes3.dex + the libraries + the game data (assets/obb, stored) + our texts, then
-     zipalign and apksigner (keys/tasm2vr.jks, made on the first build), and checks of what is in it.
+     zipalign and apksigner (keys/tasm2vr.jks, made on the first build), and checks of what is in it;
+  6. the UPDATE APK beside it (as RedMemories' Revived releases have one): the same app, version and key without the
+     big game data the port does not change (UPDATE_LEAVES_OUT), for a headset that has the data from an earlier full
+     one; then both checked against each other and the key. Every release has the two files.
 
 Usage: python -I tools/build.py [--skip-apk] [--native-only]
 """
@@ -25,7 +28,9 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BASE_APK = Path(os.environ.get("TASM2_BASE_APK", "D:/Downloads/TASM2Revived.apk"))
+# RedMemories' TASM2 Revived 1.10 (0.6.5; 1.9.1 until then: D:/Downloads/TASM2Revived.apk). Its runtime is pinned by
+# notes/runtime.sha256 and src/native/core/host_offsets.h (tools/gen_host.py).
+BASE_APK = Path(os.environ.get("TASM2_BASE_APK", "D:/Downloads/revived-1.10/TASM2Revived.apk"))
 BASE_SHA256 = None  # filled from notes/base_apk.sha256 when present (checked, not required)
 JDK = Path("C:/RACQuest/toolchain/jdk17")
 SDK = Path("C:/SM2Quest/toolchain/android")
@@ -44,6 +49,7 @@ VERSION_FILE = ROOT / "VERSION"
 BUILD = ROOT / "build"
 STAGE = BUILD / "stage"
 OUT = ROOT / "dist"
+KEYS = ROOT / "keys"
 
 
 def run(cmd, cwd=None, env=None, quiet=False):
@@ -78,13 +84,24 @@ def version():
 
 # ---------------------------------------------------------------- 1. smali
 
+def base_stamp():
+    """What the decode is made from: the base APK's dex files, manifest and resources (their CRC-32s, from its zip
+    directory: cheap). Another base APK (1.9.1 -> 1.10: classes2.dex differs) decodes again."""
+    with zipfile.ZipFile(BASE_APK) as z:
+        return " ".join(f"{i.filename}:{i.CRC:08x}" for i in sorted(z.infolist(), key=lambda i: i.filename)
+                        if i.filename.endswith(".dex") or i.filename in ("AndroidManifest.xml", "resources.arsc"))
+
+
 def decode_base():
     src = BUILD / "smali-src"
-    if (src / "apktool.yml").is_file():
-        return src
     if not BASE_APK.is_file():
         sys.exit(f"the base APK is missing: {BASE_APK}")
+    stamp = base_stamp()
+    made_from = BUILD / "smali-src.base"  # (beside it: apktool d -f empties the folder)
+    if (src / "apktool.yml").is_file() and made_from.is_file() and made_from.read_text(encoding="utf8") == stamp:
+        return src
     run([JDK / "bin/java.exe", "-jar", APKTOOL, "d", "-f", "--no-assets", "-o", src, BASE_APK], env=java_env())
+    made_from.write_text(stamp, encoding="utf8")
     return src
 
 
@@ -333,9 +350,13 @@ def build_java():
     dex_dir = BUILD / "java-dex"
     shutil.rmtree(dex_dir, ignore_errors=True)
     dex_dir.mkdir()
-    class_files = sorted(classes.rglob("*.class"))
-    run([BUILD_TOOLS / "d8.bat", "--release", "--min-api", "24", "--lib", ANDROID_JAR, "--output", dex_dir]
-        + class_files, env=java_env())
+    # (one jar: d8.bat takes no more than Windows' 8,191 characters, which the classes' names come near)
+    jar = BUILD / "java-classes.jar"
+    with zipfile.ZipFile(jar, "w", zipfile.ZIP_STORED) as z:
+        for c in sorted(classes.rglob("*.class")):
+            z.writestr(zipfile.ZipInfo(c.relative_to(classes).as_posix(), date_time=(2026, 1, 1, 0, 0, 0)), c.read_bytes())
+    run([BUILD_TOOLS / "d8.bat", "--release", "--min-api", "24", "--lib", ANDROID_JAR, "--output", dex_dir,
+         jar], env=java_env())
     dex = dex_dir / "classes.dex"
     if not dex.is_file():
         sys.exit("d8 made no classes.dex")
@@ -375,6 +396,7 @@ NATIVE_SOURCES = [
     "src/native/vr/phone.cpp",
     "src/native/vr/spidey_sense.cpp",
     "src/native/vr/swing_drive.cpp",
+    "src/native/vr/climb.cpp",
     "src/native/game/guest.cpp",
     "src/native/xr/xr_openxr.cpp",
 ]
@@ -481,10 +503,16 @@ def patch_runtime():
 # ---------------------------------------------------------------- 5. the APK
 
 TEXT_ASSETS = ["whats_new.txt", "credits.txt", "controls.txt", "hints.txt", "third_party_notices.txt"]
+# The game's data files, as GameFiles.java and RedMemories' SetupActivity know them.
+PATCH_OBB = "assets/obb/patch.obb"
+GAME_DATA = ["assets/obb/main.obb", PATCH_OBB, "assets/obb/hd_textures.pak"]
+# The big ones, the base APK's as they are: the update APK leaves them to the headset. patch.obb is ours and stays in.
+UPDATE_LEAVES_OUT = ["assets/obb/main.obb", "assets/obb/hd_textures.pak"]
+GAME_DATA_LIST = "assets/vr/game_data.txt"  # GameFiles.LIST
 
 
 def keystore():
-    keys = ROOT / "keys"
+    keys = KEYS
     keys.mkdir(exist_ok=True)
     ks = keys / "tasm2vr.jks"
     props = keys / "keystore.properties"
@@ -500,7 +528,8 @@ def keystore():
 
 
 def make_patch_obb():
-    """The game's patch.obb with the port's changes (tools/vr_data.py: the VR tutorial lines, no FOV reduction)."""
+    """The game's patch.obb with the port's changes (tools/vr_data.py: the VR tutorial lines, no FOV reduction, the
+    Quest Touch prompts of tools/touch_glyphs.py)."""
     out_dir = BUILD / "vr-data"
     out_dir.mkdir(parents=True, exist_ok=True)
     orig = out_dir / "patch.orig.obb"
@@ -508,14 +537,17 @@ def make_patch_obb():
     if not orig.is_file():
         with zipfile.ZipFile(BASE_APK) as z, z.open("assets/obb/patch.obb") as src, open(orig, "wb") as dst:
             shutil.copyfileobj(src, dst, 8 << 20)
-    tools = [ROOT / "tools" / n for n in ("vr_data.py", "lang.py", "obb.py")]
+    tools = [ROOT / "tools" / n for n in ("vr_data.py", "lang.py", "obb.py", "touch_glyphs.py", "swf_read.py")]
     if not made.is_file() or any(t.stat().st_mtime > made.stat().st_mtime for t in tools):
-        run([sys.executable, "-I", ROOT / "tools/vr_data.py", orig, made])
+        # (session 62: the base APK too, for its main.obb's Iphone5_Ingame.xxx: the skill card's press frame upright)
+        run([sys.executable, "-I", ROOT / "tools/vr_data.py", orig, made, BASE_APK])
     return made
 
 
 def assemble(base_apk, dex3, libs, ver_name):
-    OUT.mkdir(exist_ok=True)
+    for apk in (OUT / f"TASM2QuestVR-{ver_name}.apk", OUT / f"TASM2QuestVR-{ver_name}-update.apk"):
+        for old in (apk, apk.with_name(apk.name + ".idsig")):
+            old.unlink(missing_ok=True)  # (an older build's: a build that fails must leave none that looks like its own)
     raw = BUILD / "unaligned.apk"
     with zipfile.ZipFile(base_apk) as base, zipfile.ZipFile(BASE_APK) as orig, \
             zipfile.ZipFile(raw, "w", allowZip64=True) as out:
@@ -535,10 +567,13 @@ def assemble(base_apk, dex3, libs, ver_name):
             out.writestr(zi, Path(path).read_bytes())
         # the game data, stored as in the base APK (SetupActivity reads them with openFd)
         patch_obb = make_patch_obb()
+        data = sorted(i.filename for i in orig.infolist() if i.filename.startswith("assets/obb/"))
+        if data != sorted(GAME_DATA):
+            sys.exit(f"the base APK's data files are {data}, not those the launcher knows (GameFiles.java)")
         for info in orig.infolist():
             if not info.filename.startswith("assets/"):
                 continue
-            if info.filename == "assets/obb/patch.obb":
+            if info.filename == PATCH_OBB:
                 zi = zipfile.ZipInfo(info.filename, date_time=info.date_time)
                 zi.compress_type = zipfile.ZIP_STORED
                 zi.file_size = patch_obb.stat().st_size
@@ -556,9 +591,21 @@ def assemble(base_apk, dex3, libs, ver_name):
                 zi = zipfile.ZipInfo(f"assets/vr/{name}", date_time=(2026, 1, 1, 0, 0, 0))
                 zi.compress_type = zipfile.ZIP_DEFLATED
                 out.writestr(zi, p.read_bytes())
+        # what the launcher checks the headset's copies by: the sizes and CRC-32s as just written
+        zi = zipfile.ZipInfo(GAME_DATA_LIST, date_time=(2026, 1, 1, 0, 0, 0))
+        zi.compress_type = zipfile.ZIP_DEFLATED
+        out.writestr(zi, game_data_list([out.getinfo(n) for n in GAME_DATA]))
+    return align_and_sign(raw, BUILD / f"TASM2QuestVR-{ver_name}.apk")  # (into dist/ once all is checked: finish)
+
+
+def game_data_list(infos):
+    return "# The game's data files of this version: asset, size, CRC-32 (tools/build.py; read by GameFiles.java).\n" + \
+        "".join(f"{i.filename[len('assets/'):]} {i.file_size} {i.CRC:08x}\n" for i in infos)
+
+
+def align_and_sign(raw, final):
     aligned = BUILD / "aligned.apk"
     run([BUILD_TOOLS / "zipalign.exe", "-f", "-P", "16", "4", raw, aligned])
-    final = OUT / f"TASM2QuestVR-{ver_name}.apk"
     ks, pw = keystore()
     run([BUILD_TOOLS / "apksigner.bat", "sign", "--ks", ks, "--ks-key-alias", "tasm2vr", "--ks-pass", f"pass:{pw}",
          "--key-pass", f"pass:{pw}", "--v1-signing-enabled", "true", "--v2-signing-enabled", "true",
@@ -568,17 +615,105 @@ def assemble(base_apk, dex3, libs, ver_name):
     return final
 
 
-def verify(apk):
+# ---------------------------------------------------------------- 6. the update APK
+
+def make_update(full):
+    """The update APK from the signed full one: each of its entries but the big game data, then aligned and signed the
+    same way. The full APK is only read."""
+    raw = BUILD / "unaligned-update.apk"
+    with zipfile.ZipFile(full) as src, zipfile.ZipFile(raw, "w", allowZip64=True) as out:
+        missing = [n for n in GAME_DATA + [GAME_DATA_LIST] if n not in src.namelist()]
+        if missing:
+            sys.exit(f"{full.name} lacks {missing}: no update APK can be made from it")
+        for info in src.infolist():
+            if info.filename in UPDATE_LEAVES_OUT or info.filename.startswith("META-INF/"):  # (signed anew)
+                continue
+            zi = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+            zi.compress_type = info.compress_type
+            zi.file_size = info.file_size
+            with src.open(info) as a, out.open(zi, "w") as b:
+                shutil.copyfileobj(a, b, 8 << 20)
+    return align_and_sign(raw, full.with_name(full.stem + "-update.apk"))
+
+
+def certificate(apk):
+    """The SHA-256 of the one certificate an APK is signed with (apksigner verify: the signatures hold too)."""
+    text = run([BUILD_TOOLS / "apksigner.bat", "verify", "--print-certs", apk], env=java_env(), quiet=True).stdout
+    found = set(re.findall(r"certificate SHA-256 digest: ([0-9a-f]{64})", text))
+    if len(found) != 1:
+        sys.exit(f"{apk.name}: signed with {len(found)} certificates, not one")
+    return found.pop()
+
+
+def key_certificate():
+    """The SHA-256 of our key's certificate."""
+    ks, pw = keystore()
+    out = BUILD / "key-certificate.der"
+    run([JDK / "bin/keytool.exe", "-exportcert", "-keystore", ks, "-alias", "tasm2vr", "-storepass", pw, "-file", out],
+        env=java_env(), quiet=True)
+    return hashlib.sha256(out.read_bytes()).hexdigest()
+
+
+def entries(z, apk):
+    """An APK's entries by name, without its signature's."""
+    out = {}
+    for i in z.infolist():
+        if i.filename in out:
+            sys.exit(f"{apk.name} has two {i.filename}")
+        out[i.filename] = i
+    signature = re.compile(r"META-INF/(MANIFEST\.MF|[^/]+\.(SF|RSA|EC|DSA))")
+    return {n: i for n, i in out.items() if not signature.fullmatch(n)}
+
+
+def check_pair(full, update):
+    """The two APKs of a release: the update is the full one without UPDATE_LEAVES_OUT and the same in everything else,
+    the list of the game's data is true in both, and both are signed with our key."""
+    with zipfile.ZipFile(full) as zf, zipfile.ZipFile(update) as zu:
+        in_full, in_update = entries(zf, full), entries(zu, update)
+        left_out = sorted(set(in_full) - set(in_update))
+        added = sorted(set(in_update) - set(in_full))
+        if left_out != sorted(UPDATE_LEAVES_OUT) or added:
+            sys.exit(f"{update.name} leaves out {left_out} and adds {added}: not {full.name} without {UPDATE_LEAVES_OUT}")
+        try:
+            for n, u in in_update.items():
+                f = in_full[n]
+                if (f.file_size, f.CRC, f.compress_type) != (u.file_size, u.CRC, u.compress_type):
+                    sys.exit(f"{n} is not the same in the two APKs")
+                with zf.open(f) as a, zu.open(u) as b:
+                    while True:
+                        x, y = a.read(8 << 20), b.read(8 << 20)
+                        if x != y:
+                            sys.exit(f"{n} is not the same in the two APKs")
+                        if not x:
+                            break
+            for n in UPDATE_LEAVES_OUT:  # (read to their end: zipfile checks the CRC-32 the list gives)
+                with zf.open(n) as a:
+                    while a.read(8 << 20):
+                        pass
+        except zipfile.BadZipFile as e:
+            sys.exit(f"the APKs cannot be read: {e}")
+        listed = zu.read(GAME_DATA_LIST).decode("utf8")
+        if listed != game_data_list([in_full[n] for n in GAME_DATA]):
+            sys.exit(f"{GAME_DATA_LIST} is not true of the data files in {full.name}")
+    key = key_certificate()
+    for apk in (full, update):
+        if certificate(apk) != key:
+            sys.exit(f"{apk.name} is not signed with the key {KEYS / 'tasm2vr.jks'}")
+    print(f"the two APKs: the update is the full one without {', '.join(UPDATE_LEAVES_OUT)}; {len(in_update)} entries the "
+          f"same; both signed with the certificate {key}")
+
+
+def verify(apk, update=False):
     with zipfile.ZipFile(apk) as z:
         names = {i.filename: i for i in z.infolist()}
+    data = [n for n in GAME_DATA if not (update and n in UPDATE_LEAVES_OUT)]
     wanted = ["classes.dex", "classes2.dex", "classes3.dex", "resources.arsc", "AndroidManifest.xml",
               "lib/arm64-v8a/libtasm2.so", "lib/arm64-v8a/libtasmr.so", "lib/arm64-v8a/libtasm2aot.so",
-              "lib/arm64-v8a/libtasm2arm32.so", "lib/arm64-v8a/libopenxr_loader.so",
-              "assets/obb/main.obb", "assets/obb/patch.obb", "assets/obb/hd_textures.pak"]
+              "lib/arm64-v8a/libtasm2arm32.so", "lib/arm64-v8a/libopenxr_loader.so", GAME_DATA_LIST] + data
     missing = [n for n in wanted if n not in names]
     if missing:
         sys.exit(f"{apk.name} lacks {missing}")
-    for n in ("assets/obb/main.obb", "assets/obb/patch.obb", "assets/obb/hd_textures.pak"):
+    for n in data:
         if names[n].compress_type != zipfile.ZIP_STORED:
             sys.exit(f"{n} must be stored")
     tree = run([BUILD_TOOLS / "aapt2.exe", "dump", "xmltree", apk, "--file", "AndroidManifest.xml"], quiet=True).stdout
@@ -599,16 +734,41 @@ def verify(apk):
     run([BUILD_TOOLS / "apksigner.bat", "verify", apk], env=java_env(), quiet=True)
     badging = run([BUILD_TOOLS / "aapt2.exe", "dump", "badging", apk], quiet=True).stdout
     print(badging.splitlines()[0])
+    return badging.splitlines()[0]
+
+
+def sha256(path):
     digest = hashlib.sha256()
-    with open(apk, "rb") as f:
+    with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(16 << 20), b""):
             digest.update(chunk)
-    print(f"{apk}: {apk.stat().st_size / 1e9:.2f} GB, SHA-256 {digest.hexdigest()}")
+    return digest.hexdigest()
+
+
+def finish(full):
+    """The update APK of the full one, both checked, then both put into dist/, and what the release's two files are."""
+    app = verify(full)
+    update = make_update(full)
+    if verify(update, update=True) != app:
+        sys.exit("the two APKs are not the same package and version")
+    check_pair(full, update)
+    OUT.mkdir(exist_ok=True)
+    for apk in (full, update):
+        for made in (apk.with_name(apk.name + ".idsig"), apk):  # (apksigner's v4 signature beside it)
+            if made.is_file():
+                os.replace(made, OUT / made.name)
+    full, update = OUT / full.name, OUT / update.name
+    for what, apk in (("full APK (a new player, or an older version)", full),
+                      ("update APK (over an installed version with the game's data)", update)):
+        size = apk.stat().st_size
+        print(f"{what}:\n  {apk}\n  {size:,} bytes ({size / 1e6:.0f} MB), SHA-256 {sha256(apk)}")
+    return update
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--native-only", action="store_true", help="build the native library and stop")
+    ap.add_argument("--skip-apk", action="store_true", help="build and check every part, make no APK")
     args = ap.parse_args()
     ver_name, ver_code = version()
     so, loader = build_native(ver_name)
@@ -624,11 +784,13 @@ def main():
     run([sys.executable, "-I", ROOT / "tools/hook_check.py", BUILD / "native-lib/libtasm2arm32.so"])
     dex3 = build_java()
     stage = stage_smali(ver_name, ver_code)
+    if args.skip_apk:
+        print("everything but the APKs is built")
+        return
     base = build_base(stage)
     libs = {"libtasm2.so": so, "libtasmr.so": runtime, "libtasm2aot.so": BUILD / "native-lib/libtasm2aot.so",
             "libtasm2arm32.so": BUILD / "native-lib/libtasm2arm32.so", "libopenxr_loader.so": loader}
-    apk = assemble(base, dex3, libs, ver_name)
-    verify(apk)
+    finish(assemble(base, dex3, libs, ver_name))
 
 
 if __name__ == "__main__":

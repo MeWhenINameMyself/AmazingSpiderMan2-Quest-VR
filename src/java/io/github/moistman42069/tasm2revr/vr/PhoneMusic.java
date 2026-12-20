@@ -24,7 +24,6 @@ import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -35,10 +34,13 @@ import java.util.Set;
 /**
  * The phone's music player (as the owner's GameCube Spider-Man 2 VR's PhoneMusic.kt): the player's own songs from
  * <ul>
- * <li>Internal storage/Music/TASM2 Quest VR (any file manager on the headset, or a PC over USB, puts them there; the
- * game asks once for access to it: the phone's Music app has an Allow button), and</li>
- * <li>the app's own Music folder, Android/data/io.github.moistman42069.tasm2revr/files/Music (no permission needed: a PC
- * over USB or SideQuest reaches it),</li>
+ * <li>Internal storage/Music/TASM2 Quest VR (any file manager on the headset, or a PC over USB, puts them there; where
+ * that folder is missing or empty, everything in Internal storage/Music). Android asks the player once for access to it:
+ * the launcher puts the question the first time it opens, and the launcher's Play page and the phone's Music app have an
+ * Allow button, and</li>
+ * <li>the app's own Music folder, Android/data/io.github.moistman42069.tasm2revr/files/Music (no permission needed: the
+ * launcher's Music page copies the songs the player picks from his files there (0.6.9, MusicImport); a PC over USB or
+ * SideQuest reaches it too),</li>
  * </ul>
  * with play/pause, next/previous, shuffle (MusicQueue: every song once before any again), repeat (off/all/one) and the
  * volume (the option "Music volume", music_volume, 0-100). It keeps playing with the phone away; it pauses while the game
@@ -52,9 +54,10 @@ final class PhoneMusic {
     static final String PUBLIC_FOLDER = "Internal storage/Music/" + FOLDER_NAME;
     static final String OWN_FOLDER = "Android/data/io.github.moistman42069.tasm2revr/files/Music";
     private static final String STATE_FILE = "phone_music.txt";
-    private static final Set<String> EXTENSIONS = new HashSet<>(Arrays.asList("mp3", "m4a", "aac", "ogg", "oga", "opus",
-        "flac", "wav", "mid", "3gp", "mka", "webm"));
+    private static final Set<String> EXTENSIONS = MusicImport.EXTENSIONS;  // (0.6.9: one list, the launcher's import's too)
     static final int REQUEST_CODE = 4207;
+    /** What Android says of the Music folder: open to us; not yet (the Allow button asks); it will not ask again. */
+    static final int ACCESS_OPEN = 0, ACCESS_ASK = 1, ACCESS_REFUSED = 2;
 
     static final class Track {
         final File file;
@@ -88,6 +91,9 @@ final class PhoneMusic {
     private static volatile String lastTitle = "";
     private static volatile boolean started;
     private static volatile long playedCount;
+    static volatile int access = ACCESS_ASK;
+    private static volatile long askedAt;       // when Allow was pressed (0: not waiting for an answer)
+    private static volatile boolean wholeMusic; // the songs are from all of Music (no folder of the game's, or an empty one)
 
     private PhoneMusic() {}
 
@@ -227,45 +233,95 @@ final class PhoneMusic {
         });
     }
 
-    static boolean hasPermission() {
-        Context c = context();
-        if (c == null) {
-            return false;
-        }
+    /**
+     * The permission that opens the headset's Music folder to this build: an app built for Android 12 or earlier (the
+     * game is: target 28) asks for READ_EXTERNAL_STORAGE and Android 13 and 14 answer it for music too; one built for 13
+     * and later READ_MEDIA_AUDIO.
+     */
+    static String permission(Context c) {
+        boolean media = Build.VERSION.SDK_INT >= 33 && c.getApplicationInfo().targetSdkVersion >= 33;
+        return media ? "android.permission.READ_MEDIA_AUDIO" : Manifest.permission.READ_EXTERNAL_STORAGE;
+    }
+
+    static boolean hasPermission(Context c) {
         try {
-            return c.checkCallingOrSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
-                == PackageManager.PERMISSION_GRANTED;
+            return c != null && (Build.VERSION.SDK_INT < 23
+                || c.checkCallingOrSelfPermission(permission(c)) == PackageManager.PERMISSION_GRANTED);
         } catch (Throwable e) {
             return false;
         }
     }
 
-    /** The Allow button: Android's own question, over the game (its answer is read by the next scan). */
+    static boolean hasPermission() {
+        return hasPermission(context());
+    }
+
+    /**
+     * Once a second while the Music app waits for songs: whether the folder has been opened to us since (Android's answer
+     * here, the launcher's, or the headset's Settings): then it is read at once. True: something to draw again.
+     */
+    static boolean watchAccess() {
+        int was = access;
+        if (hasPermission()) {
+            access = ACCESS_OPEN;
+            askedAt = 0;
+            if (was != ACCESS_OPEN) {
+                GameHooks.log("phone: music: access to the Music folder given");
+                rescan();
+            }
+        } else if (was == ACCESS_OPEN) {
+            access = ACCESS_ASK;
+        } else if (askedAt != 0 && System.currentTimeMillis() - askedAt > 2500 && !appPaused) {
+            // the answer was no (the game runs again, or never stopped): whether Android would ask once more
+            boolean again = false;
+            try {
+                Activity a = gameActivity();
+                again = a != null && a.shouldShowRequestPermissionRationale(permission(a));
+            } catch (Throwable ignored) {
+                // told as if it would not
+            }
+            access = again ? ACCESS_ASK : ACCESS_REFUSED;
+            GameHooks.log("phone: music: no access to the Music folder" + (again ? "" : "; Android will not ask again here"));
+            askedAt = 0;
+        }
+        return was != access;
+    }
+
+    private static Activity gameActivity() throws ReflectiveOperationException {
+        Class<?> revived = Class.forName("com.redmemories.asm2.Revived");
+        java.lang.reflect.Field field = revived.getDeclaredField("game");  // (package-private: getField never finds it)
+        field.setAccessible(true);
+        return (Activity) field.get(null);
+    }
+
+    /** The Allow button: Android's own question, over the game (watchAccess sees its answer). */
     static void askPermission() {
         try {
-            if (Build.VERSION.SDK_INT < 23) {
+            final Context c = context();
+            if (c == null || Build.VERSION.SDK_INT < 23) {
                 return;
             }
-            Class<?> revived = Class.forName("com.redmemories.asm2.Revived");
-            java.lang.reflect.Field field = revived.getDeclaredField("game");  // (package-private: getField never finds it)
-            field.setAccessible(true);
-            final Activity a = (Activity) field.get(null);
+            final Activity a = gameActivity();
             if (a == null) {
+                access = ACCESS_REFUSED;
                 error = "The game's window is not there to ask from";
                 return;
             }
+            askedAt = System.currentTimeMillis();
             a.runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
                     try {
-                        a.requestPermissions(new String[] {Manifest.permission.READ_EXTERNAL_STORAGE}, REQUEST_CODE);
+                        a.requestPermissions(new String[] {permission(c)}, REQUEST_CODE);
                     } catch (Throwable e) {
+                        access = ACCESS_REFUSED;
                         error = "Could not ask for access: " + e.getMessage();
                     }
                 }
             });
-            GameHooks.log("phone: music: access to " + PUBLIC_FOLDER + " asked for");
+            GameHooks.log("phone: music: access to the Music folder asked for (" + permission(c) + ")");
         } catch (Throwable e) {
+            access = ACCESS_REFUSED;
             error = "Could not ask for access: " + e.getMessage();
         }
     }
@@ -274,7 +330,7 @@ final class PhoneMusic {
     static String summary() {
         List<Track> t = tracks;
         int cur = current;
-        return t.size() + " songs" + (scanned ? "" : " (not read yet)") + (hasPermission() ? "" : ", no access to "
+        return t.size() + " songs" + (wholeMusic ? " (all of Music)" : "") + (scanned ? "" : " (not read yet)") + (hasPermission() ? "" : ", no access to "
             + PUBLIC_FOLDER) + ", " + (playing ? "playing" : "not playing") + (cur >= 0 && cur < t.size() ? " \""
             + t.get(cur).title + "\"" : "") + ", shuffle " + (shuffle ? "on" : "off") + ", repeat "
             + (repeat == 0 ? "off" : repeat == 1 ? "all" : "one") + ", volume " + Math.round(volume * 100) + " %, "
@@ -290,18 +346,21 @@ final class PhoneMusic {
         } catch (Throwable ignored) {
             // no shared storage
         }
-        Context c = context();
-        if (c != null) {
-            try {
-                File own = c.getExternalFilesDir(Environment.DIRECTORY_MUSIC);
-                if (own != null) {
-                    out.add(own);
-                }
-            } catch (Throwable ignored) {
-                // none
-            }
+        File own = ownFolder();
+        if (own != null) {
+            out.add(own);
         }
         return out;
+    }
+
+    /** The app's own Music folder (no permission needed; 0.6.9: the launcher's Music page copies the songs it adds here). */
+    private static File ownFolder() {
+        Context c = context();
+        try {
+            return c == null ? null : c.getExternalFilesDir(Environment.DIRECTORY_MUSIC);
+        } catch (Throwable e) {
+            return null;
+        }
     }
 
     private static void scanNow() {
@@ -315,6 +374,19 @@ final class PhoneMusic {
                 }
             }
             collect(dir, 0, found);
+        }
+        boolean open = hasPermission();
+        wholeMusic = false;
+        if (found.isEmpty() && open) {  // (no folder of the game's, or nothing in it: whatever music the headset has)
+            try {
+                collect(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), 0, found);
+                wholeMusic = !found.isEmpty();
+            } catch (Throwable ignored) {
+                // no shared storage
+            }
+        }
+        if (open) {
+            access = ACCESS_OPEN;
         }
         Collections.sort(found, new Comparator<Track>() {
             @Override
@@ -350,12 +422,20 @@ final class PhoneMusic {
         }
         scanned = true;
         if (unique.isEmpty()) {
-            error = hasPermission() ? "" : "No access to " + PUBLIC_FOLDER + " yet";
-        } else if (error.startsWith("No access")) {
             error = "";
         }
-        GameHooks.log("phone: music: " + unique.size() + " songs in " + PUBLIC_FOLDER + " and " + OWN_FOLDER
-            + (hasPermission() ? "" : " (no access to the first yet: only the app's own folder read)"));
+        // 0.6.9: how many are in the app's own folder (where the launcher's Music page adds them)
+        int added = 0;
+        File own = ownFolder();
+        String ownPath = own == null ? null : own.getPath() + File.separator;
+        for (Track t : unique) {
+            if (ownPath != null && t.file.getPath().startsWith(ownPath)) {
+                added++;
+            }
+        }
+        GameHooks.log("phone: music: " + unique.size() + " songs in " + (wholeMusic ? "Internal storage/Music" : PUBLIC_FOLDER + " and "
+            + OWN_FOLDER + " (" + added + " there: the launcher's Music page adds them there)")
+            + (open ? "" : " (no access to the first yet: only the app's own folder read)"));
     }
 
     private static void collect(File folder, int depth, List<Track> out) {
@@ -374,7 +454,7 @@ final class PhoneMusic {
                 continue;
             }
             if (f.isDirectory()) {
-                if (depth < 2) {
+                if (depth < 3) {
                     collect(f, depth + 1, out);
                 }
                 continue;

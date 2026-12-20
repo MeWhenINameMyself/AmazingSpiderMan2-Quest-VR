@@ -15,6 +15,7 @@
 #pragma once
 
 #include "core/mat.h"
+#include "vr/touch_ease.h"
 #include "vr/web_strand.h"
 #include "vr/web_swing.h"
 #include "xr.h"
@@ -65,16 +66,37 @@ struct WorldFromRoom {
     float scale = 1;
 };
 
+// 0.6.6 (stereo39): the vignette's ring in a picture of field of view `fov` (left, right, up, down; radians): `span` the
+// picture's tangents (left, right, down, up: its texture's 0..1 across and up), `ring` the ring's middle (tangents across,
+// up) and its reach (tangents). reach 0 (or a field of view that is not one): the picture's own middle and edges.
+inline void vignette_ring(const float fov[4], const float reach[2], float span[4], float ring[4]) {
+    const float tl = std::tan(fov[0]), tr = std::tan(fov[1]), tu = std::tan(fov[2]), td = std::tan(fov[3]);
+    const bool fine = std::isfinite(tl) && std::isfinite(tr) && std::isfinite(tu) && std::isfinite(td) && tr - tl > 1e-3f &&
+                      tu - td > 1e-3f;
+    span[0] = fine ? tl : 0.0f, span[1] = fine ? tr : 1.0f, span[2] = fine ? td : 0.0f, span[3] = fine ? tu : 1.0f;
+    ring[0] = 0.5f * (span[0] + span[1]), ring[1] = 0.5f * (span[2] + span[3]);
+    ring[2] = 0.5f * (span[1] - span[0]), ring[3] = 0.5f * (span[3] - span[2]);
+    if (fine && std::isfinite(reach[0]) && std::isfinite(reach[1]) && reach[0] > 0.01f && reach[1] > 0.01f) {
+        ring[0] = ring[1] = 0.0f;
+        ring[2] = reach[0], ring[3] = reach[1];
+    }
+}
+
 struct OverlayFrame {
     HandInput hand[2];         // the hands as tracked
     bool touch = true;         // stop them at what the game drew
     float vignette = 0;        // 0 none .. 1 the edges closed in
     float blink = 0;           // 0 none .. 1 black (the snap turn)
+    // 0.6.6 (stereo39): the vignette's ring about the view's forward, its reach as tangents across and up and down: the
+    // same ring in both eyes (each eye's picture is only its own columns now: their middles are not one direction). 0:
+    // about the picture's own middle, out to its edges (until 0.6.5).
+    float vignette_reach[2] = {0, 0};
     DepthSpace depth;
     // more of his body as drawn this frame (tracking; optional: his arms from the IK's joints, say)
     BodyCapsule body[kBodyCapsuleMax];
     int body_count = 0;
     WorldFromRoom world;       // 0.6.0: first person, the room in the game's world this frame
+    unsigned silk_rgb = 0xffffff;
     WebStrand web[2];          // 0.6.3: his web from each hand, drawn in both eyes
     unsigned eye_depth[2] = {0, 0};  // the scene's depth of each eye (0: the strand is drawn over everything)
     // 0.6.4 Physics swinging: a web just shot from each hand (tracking, metres; `id` the shot's number): where along it
@@ -100,6 +122,13 @@ struct OverlayStats {
     float push_most[2] = {};
     long carried = 0, cuts = 0;          // frames the kept surfaces moved with the world; dropped at a jump of it
     float carried_most = 0;              // metres the world carried them in one frame (the most)
+    // 0.6.5: the surfaces' say changing under a hand (PushEase): how often by over 1 cm, the most, and the seconds each
+    // such change took to be nine tenths gone; a deep one shown by one answer only and never taken; answers with no
+    // surface ridden out
+    long eased[2] = {}, unsure[2] = {}, ridden[2] = {};
+    float eased_most[2] = {};
+    double eased_sum[2] = {};
+    long eased_done[2] = {};
     float depth_near = 0, depth_far = 0; // metres: the game's depth range at the last answer (its precision near)
     int body_given = 0;                  // his limbs the frame gave (the IK's), the last frame
 };
@@ -127,9 +156,13 @@ public:
                   int which = 0);
     // After both eyes: queue this frame's depth probes.
     void probe(const OverlayFrame& frame);
+    // 0.6.8: draw_eye draws his webs (build_strand) when there are some: its program is ready (SpaceWarp's motion of them)
+    bool draws_webs() const { return m_ready && m_web_prog != 0; }
     // Before the game's frame: hand `h` (as tracked) kept out of the surfaces it is at: its grip moved out of them, its
     // fingers stopped on them or curled over them. Once a frame for each hand; what it gives goes to the IK.
-    void touch_adjust(int h, HandInput& hand);
+    // `dt` the seconds since the last frame. `held` (0.6.5): the hand's place is the world's already (a hold on a wall):
+    // no surface is asked, and what was still drawn of one is let go as ever.
+    void touch_adjust(int h, HandInput& hand, float dt = 1.0f / 72.0f, bool held = false);
     // The least curl the skin draws (0, the default: it never bends a finger back; a skin that bends them back: about
     // -0.3 lets his palm lie flat, his fingers being bent about 40 degrees at rest). Clamped to -0.5 .. 0.
     void set_back_bend(float least);
@@ -220,8 +253,27 @@ private:
     struct Kept {
         Solids s;
         int age = 99;  // frames since it was fitted
+        int run = 0;   // 0.6.5: answers in a row that had it, and that had nothing since
+        int miss = 0;
+        long serial = 0;  // another number each time it changes (0: none)
     };
     Kept m_kept[2];
+    // 0.6.5 (touch_ease.h): the surfaces the hand was last kept out of (moved with the world as the kept ones), what they
+    // asked of it, and the difference still to let go
+    struct Touched {
+        Solids s;
+        long serial = 0;
+        quest::Vec3 push{0, 0, 0};  // what they asked, with no ease
+        quest::Pose grip;           // the hand as tracked then
+        float time = 0;             // seconds it has been pushed by them without a break
+        float still = 0;            // ... and by the same still surface (a wall, not an enemy walking into his hand)
+        float off_time = 0;         // seconds since the contact's last sign
+        PushEase ease;
+        float jump = 0, jump_time = 0;  // the change being let go (metres; 0 none), and for how long
+    };
+    Touched m_touch[2];
+    long m_fit_serial = 0;
+    float m_world_step = 0;  // metres the world carried the room at the last begin
     bool m_on = false;          // the touch was on at the last begin
     quest::Pose m_head;         // the left eye at the last begin (his shoulders, trunk)
     bool m_head_valid = false;

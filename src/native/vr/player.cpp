@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 #include "core/log.h"
@@ -152,6 +153,40 @@ HeadFix player_head_now(long frame) {
         }
     }
     return fix;
+}
+
+namespace {
+// 0.6.10 (body64, player_model_culling: vr/model_cull.h)
+ModelCull g_cull;
+char g_cull_text[200] = "";
+
+bool write_u32(std::uint32_t address, std::uint32_t v) {
+    auto* dst = guest_ptr<std::uint8_t>(address);
+    if (dst == nullptr || address < 0x10000) return false;
+    iovec local{&v, 4};
+    iovec remote{dst, 4};
+    return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == 4;
+}
+}  // namespace
+
+void player_model_culling(bool keep_drawn, long frame) {
+    std::uint32_t player = 0, root = 0;
+    if (!read_u32(kPlayerGlobal + kGameLoadBias, player) || player == 0 || !read_u32(player + kPlayerRoot, root)) root = 0;
+    const bool first = g_cull.step(root, keep_drawn, frame, read_u32, write_u32);
+    if (first && !g_cull.first_told) {
+        g_cull.first_told = true;
+        LOGI("vr: 0.6.10 his model is never culled by the game in first person (option body_always): %d of its nodes the "
+             "culler would test by the game's own box made always drawn (type 0)", g_cull.n);
+    }
+}
+
+const char* player_culling_text() {
+    std::snprintf(g_cull_text, sizeof g_cull_text,
+                  "never culled by the game: %d nodes always drawn, %ld walks, the game set a type again %ld times, given "
+                  "back %ld, never-drawn (type 5) seen %ld",
+                  g_cull.on ? g_cull.n : 0, g_cull.walks, g_cull.again, g_cull.back, g_cull.never);
+    g_cull.walks = g_cull.again = g_cull.back = g_cull.never = 0;
+    return g_cull_text;
 }
 
 std::uint32_t player_web_node(int hand) { return hand == 0 || hand == 1 ? g_web[hand] : 0; }

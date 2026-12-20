@@ -13,7 +13,33 @@
 // The last two share a controller class (vtable 0x12f4c08), so the class alone cannot tell them apart.
 #pragma once
 
+#include <cmath>
+
 namespace tvr {
+
+// Log 17: 30 successive ~1 m translations. Require three consecutive
+// matching displacements before treating the shot as a dolly.
+struct CineDolly {
+    float prev[3]{};
+    int run = 0;
+
+    bool cut(const float step[3], float cosine) {
+        float dist = 0, error = 0;
+        for (int i=0; i<3; ++i) {
+            dist += step[i]*step[i];
+            float d = step[i]-prev[i];
+            error += d*d;
+            prev[i] = step[i];
+        }
+        if (!std::isfinite(dist) || dist > 16 || !(cosine >= .94f)) {
+            run = 0;
+            return true;
+        }
+        if (!run || error > dist*.15f*.15f) run = 1;
+        else if (run < 3) ++run;
+        return dist > 1 && run < 3;
+    }
+};
 
 // What the game says this frame.
 struct CutsceneRead {

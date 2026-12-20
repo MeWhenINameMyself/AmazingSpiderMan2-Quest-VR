@@ -3,6 +3,7 @@
 package io.github.moistman42069.tasm2revr.vr;
 
 import java.net.URI;
+import java.util.Collection;
 
 /** What may replace the app: only this project's releases, by their exact names, from GitHub. */
 final class UpdatePolicy {
@@ -29,10 +30,32 @@ final class UpdatePolicy {
         }
     }
 
-    /** The APK a release tagged `vX.Y.Z` carries (tools/build.py names it), or null. */
+    /** The full APK a release tagged `vX.Y.Z` carries (tools/build.py names it), or null. */
     static String asset(String tag) {
         int[] version = tag != null && tag.startsWith("v") ? version(tag.substring(1)) : null;
         return version == null ? null : "TASM2QuestVR-" + tag.substring(1) + ".apk";
+    }
+
+    /**
+     * 0.6.5: the update APK beside it (tools/build.py: the same app without the game's big data files), or null. The
+     * launchers up to 0.6.4 look for asset() alone, so the full APK keeps that name.
+     */
+    static String updateAsset(String tag) {
+        String full = asset(tag);
+        return full == null ? null : full.substring(0, full.length() - ".apk".length()) + "-update.apk";
+    }
+
+    /**
+     * Which of a release's files this headset takes: the update APK when it holds the game's data (`data`) and the
+     * release has one, else the full APK; null when it has neither that fits.
+     */
+    static String choose(String tag, boolean data, Collection<String> names) {
+        String update = updateAsset(tag);
+        if (data && update != null && names.contains(update)) {
+            return update;
+        }
+        String full = asset(tag);
+        return full != null && names.contains(full) ? full : null;
     }
 
     /** Whether the release tagged `tag` is newer than the installed version `installed` (X.Y.Z). */

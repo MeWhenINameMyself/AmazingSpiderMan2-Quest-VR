@@ -52,6 +52,11 @@ struct CamPlan {
     // 0 as read (this step's joint), 1 only its vertical bob (the world's up: the run's step) steadied, the rest as
     // read (the default), 2 every axis steadied (0.5.3's, which lags a swing's turns)
     int head_filter = 1;
+    // 0.6.5 while a hand or a wall run has him (and a moment after): a jump of his head joint or of his place in one step
+    // (the game puts him onto a wall at once) is taken out of the view and given back over 0.2 s (climb_physics.h
+    // ViewEase); frame_dt the seconds since the last frame
+    bool ease_jumps = false;
+    float frame_dt = 1.0f / 72.0f;
     float world_up[3] = {0, 0, 1};  // the world's up (unit; the game's is +Z: tasm2vr.cpp's WorldMap.u)
     // the scene's culling pass from the eyes (engine_camera_scene_hook) and its far-size test scaled to the game
     // camera's field of view (0x133c438)
@@ -67,6 +72,11 @@ struct CamPlan {
     // view in the same frame the camera moves: its basis levelled (`level`: its yaw only, the world's up; the head
     // alone pitches and rolls the view) or whole. offset, forward, up and hud are unused then.
     bool at_game_camera = false;
+    // 0.6.5 first person with the room's fields filled too: where there is no first person this step (the game's camera
+    // more than 30 m off: the flight back to him after a cutscene; or his head unread), the view hangs at the game's
+    // camera as in a cutscene around him, with the eyes' field of view. Before, the hook left the camera as the game had
+    // it: the eyes were drawn wider than the game had culled for, with whole buildings missing beside its own picture.
+    bool room_valid = false;
     bool level = true;
     float mirror = 1;                         // the room's right = mirror * (forward x up) in the world (world_map's)
     float room_forward[3] = {0, 0, -1};       // the view's forward and up (unit, room axes)
@@ -80,6 +90,10 @@ struct CamPlan {
     // from his hand joint, which is moved there just before (0.5.1 moved Electro's nodes, never his)
     bool web[2] = {false, false};
     float web_offset[2][3] = {};
+    // 0.6.10 (the owner: "the game's own swing animation pops in": its web at a swing's start): first person draws his webs
+    // itself, so the models of the game's own lines are left out of this step's picture (engine_camera_scene_hook), from the
+    // step a line is shot in
+    bool hide_web_lines = false;
     // the HUD panel as it hangs in front of the eyes (last frame's place), in the world from the eyes' centre (game
     // units): the game's world-anchored markers (objective, lock-on, QTE prompts, aim) are put where the line from the
     // eyes to what they mark crosses it (engine_camera_marker_hook)
@@ -141,6 +155,18 @@ void engine_camera_plan(const CamPlan& plan, long frame);
 bool engine_camera_hook(Cpu& cpu);
 // 0x2c313c: the web line's update (r0 the web): his web leaves the posed hand (CamPlan.web)
 bool engine_camera_web_hook(Cpu& cpu);
+// 0.6.5 (the owner: "never doubled"): first person draws his webs itself (the strands from the wrists: the shot's twirl,
+// then the held line), so the game's own swing lines are run as ever but not drawn. `on` each frame his webs are drawn;
+// it lapses by itself 0.25 s after the last frame that said so.
+void engine_camera_hide_web_lines(bool on);
+struct WebHideStats {
+    long hidden = 0;        // the game's swing line updates run and its model shrunk
+    long lines = 0;         // distinct lines hidden
+    long blocked = 0;       // 1: the last run crashed in this call (it is off this run)
+    long pictures = 0;      // 0.6.10: the pictures one or both of them were left out of
+    long fresh = 0;         // ... and the lines left out in the very step they were shot in (0.6.9 drew those, full size)
+};
+WebHideStats engine_camera_web_hide_stats();  // since the last call
 // 0x7b6c48 (getScreenCoordinatesFrom3DPosition) and 0x18c3bc (the same, kept inside the screen's margins for the edge
 // arrows): in first person, a world point to the HUD panel's pixels by the eyes (report_hudmarkers.md)
 bool engine_camera_marker_hook(Cpu& cpu);
@@ -170,6 +196,7 @@ OwnedView engine_camera_owned();
 // For the log: calls this frame and in all, frames owned, why not owned last.
 struct CamStats {
     long calls = 0, owned_frames = 0, not_active = 0, not_main = 0, no_head = 0, far_shot = 0, web_moves = 0;
+    long far_frames = 0;    // 0.6.5: frames of first person hung at the game's camera (a far shot, no head)
     long held = 0;          // calls while the game held its play (a scripted scene, a menu, a pause)
     long web_calls = 0;     // the web line's updates seen
     // 0.6.1: why the web hook left a line alone: 0 not first person, 1 not the player, 2 its hand/start unread,

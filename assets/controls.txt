@@ -1,48 +1,107 @@
+## VR setup
+First time | Point and pull a trigger to choose how you play. Stop if you feel sick.
+Measure your reach | Clear space around you. Look ahead, extend both arms sideways at shoulder height and hold still for a second. Standing also measures eye height when the floor is known.
+Measure again | Hold Menu, then choose Comfort > Run the VR setup. Seated keeps your reach without adjusting your standing height.
+
 ## Moving
 Move | Left stick
+Button pictures | Quest Touch letters follow your handedness. A trigger with L or R means that hand. A stick with a down arrow means click.
 Turn | Right stick (smooth; snap in Options)
 Look around, lean, crouch | Your head (first person: you are Spider-Man)
+Talk, help, look at something | Where the game shows its button: reach an open hand out in front of you, at chest height, and hold it there a moment, or A (first person; Options, Controls: Reach for prompts)
+When they talk | A for the next line, or point at the screen and pull the trigger. A tap of Menu skips the whole talk
+Lift, pull, carry, disarm | Where the game shows its button: reach both open hands out together and hold them there a moment, or A
+Jump from car to car | In a car chase: look at the next car and pull a trigger with that hand open, your web takes you there. Your hands tick when one is in reach. A does it too, or the right stick's click. Anywhere else, point your hand at the car as you pull (third person: the right stick's click)
+Someone falling | When the world slows down and someone (or a bag) falls: look at them and pull a trigger with that hand open, or A
+Tutorial cards | While a card stops the game: a Jump or Web-swing card takes either trigger (open hand or fist, aimed anywhere) or A; a fight card takes punches, an open hand's trigger (B), a lean or a palm push (Y), or the buttons it shows; the stunned enemy's seal an open hand's trigger (or B); the map's card a trigger or Menu; a boss coming, a skill or the Web Catapult's aim a trigger or A (the aim card the right stick too). A trigger already held as a card comes is not its answer: let go and pull again. The pointer leaves the triggers to them
+Your hands and body | First person: Spider-Man's own arms and body follow yours, and your hands stop on walls and what they press against (Options, Hands and haptics: Hands touch the world). His arms are always your arms (Options, View: His arms always yours), he is always there (View: His body always drawn), and what comes up to your eyes fades out softly (View: His body fades near your eyes)
 
 ## Swinging (Physics, the default)
 Jump | A
-Shoot a web | Pull a trigger with that hand open: it flies where the hand points, and your hand closes on it once it holds. It never makes you jump
+Shoot a web | Pull a trigger with that hand open: it flies where the hand points and sticks to the building it hits, up to 100 m away, right where you see it meet the wall (aim near one and it finds it); your hand closes on it once it holds. Each web flies its own way: tight and nearly straight when you shoot ahead at speed, a wide twirl when you are slow or shoot up, a whip when you shoot across your way; it snaps taut as it catches and splats where it sticks. A web that hits nothing falls away. It never makes you jump. Its sound plays the moment it leaves your wrist, hits and misses alike
 Swing | Keep the trigger held: in the air the web carries you at once. On your feet, pull that hand toward you to take off
-Web zip | Yank a web that holds, hard: it throws you to where it sticks
-Climb | Close your other hand round the web (grip) and pull, hand over hand. Either hand keeps hold when the other lets go
+Web zip | In the air, yank the web hand hard and fast straight back toward you (about a hand's length, in a blink): a burst of speed along your swing, and you swing on, the web still held. The harder you yank, the stronger the zip: a firm tug a short one, a hard fast yank up to about a third more than before (it grows as your pull goes on). It comes the moment you yank, most of it at once, even right after the web catches (a jerk at the very moment it catches does not count), and the next web zips again at once. Moving your arm with the web or a gentle pull never zips; one zip a web (shoot the next for another); none while both hands hold one web (Options, Swinging: Yank to web zip, Web zip strength)
+Web zip where you look | In the air, hold the trigger (your web), then squeeze the grip of that hand too, and yank it hard and fast toward you: you zip where you look, faster than you were going, and your webs let go of you. Both hands on trigger and grip, yanked as one, do it as well. A grip already closed before the trigger does not count (open it and squeeze again). One of these a web: shoot the next (pull the trigger anew) and swing or zip on. With the trigger only, the yank is the web zip above (Options, Swinging: Grip + yank: zip where you look; Web zip strength)
+Launch off a building | From your feet or a wall: pull a web on a wall or roof fast (or yank it): it throws you up and over it, and lets go as you pass it. In the air a yank is the web zip
+Web Lift (the game's skill) | Each level of Web Fluid Upgrade (Skill Tree) makes a web zip in the air carry you up faster: its upward part x1.09, x1.14, x1.2, as the game's own pull up. From your feet, and without the skill, as before
+Web Catapult | At a launch point (the game shows its button): hold both fists out in front of you, close together, pull them back to your chest fast and open them, or A (first person; Options, Swinging: Slingshot launch)
+Climb a web | Close your other hand round the web (grip) and pull, hand over hand. Either hand keeps hold when the other lets go
 Steer a swing | Point the web hand the way to go (or use the left stick)
 Let go | Release the trigger on the way up to fly on, then shoot the next web, with either hand
 Flips | In the air hold A and flick the stick: front, back, side flips, a twirl on the diagonals
+Swing feel | Options, Swinging: Swing weight, Swing speed, Web zip strength, and Webs attach (Buildings only, or Anywhere: the sky too)
+
+## Climbing and wall runs (Physics swinging, first person)
+Take hold of a wall | Put a hand on it or near it (within about 30 cm, the palm toward it): you feel a tick (a softer one near it). Close that grip with the hand held still and the hand takes hold of the wall, drawn right on it (only a fresh grip there, with Hands touch the world on; anywhere else, on the ground you stand on, in a fight, and a fist thrown at the wall, the grip is a fist)
+Climb a wall | Pull a hand that holds down (or along the wall): you move as far as it does. Reach up with the other, grip, pull: hand over hand
+Let go | Open the grip of the hand that holds (the other can keep holding)
+Throw yourself off | Let go of the last hold with your arm still moving: you fly the other way, faster the harder you fling it (pull down to go up, push off the wall to fly out; Options: Wall launch strength). The wall does not catch you straight back
+Push off a wall | On a wall with no hold (or touching one in the air, not swinging), thrust one open hand or both at it and keep them open: you push off and fly away from it (Options: Wall launch strength). The wall does not catch you straight back. A hand whose grip closes as it gets there holds on instead, and a fist is a punch
+Jump off | A while a hand holds, or on a wall run
+Up from the ground | On your feet, take hold of a wall and pull that hand down: you jump, and your hands take you on up
+Clamber over a ledge | Climb till your holds are at your chest and the top is open before your eyes: you climb over by yourself
+Web off the wall | Shoot a web with the free hand and pull it: you let go and the web takes you
+Wall run | Swing, zip or fall into a wall fast: you run along it, keeping your speed
+Steer a wall run | The move stick: along the wall, up it (the stick toward the wall) or down it; against your way it brakes
+Leave a wall run | A jumps off and a pulled web takes you off, both with your speed. Run up a wall and you hop over its top; slow down and the run ends (you cling to the wall); take hold of the wall and you hang there
+Climbing and wall run options | Options, Swinging: Climb with your hands, Wall run, Wall launch strength
 
 ## Swinging (The game's own: VR options, Swinging, Swing style)
 Jump | Tap either trigger, hand open, or A
 Web-swing | Hold either trigger, hand open: the web comes from that hand (a trigger pulled in a fist is a punch's)
 Let go | Release the trigger, tap again to jump
+Pull up on a web | Pull a trigger (hand open), keep it held and yank that hand down at once: the jump and swing become a pull straight up, higher with each level of the game's Web Fluid Upgrade skill
+Web Catapult | At a launch point: both fists out, pulled back fast and opened (the slingshot above), or A
 
 ## Fighting
-Attack | Grip is always a fist: throw it. Jabs, hooks and uppercuts all land as the fist stops, on the enemy you throw it at, or X
+Attack | Grip is always a fist in a fight: throw it. Jabs, hooks and uppercuts all land as you throw them (Options, Controls: How fast your hits land), on the enemy you throw them at, or X. One throw is one blow: the other fist carried along by it is none, and X is one blow a press
 Combo | Keep punching
-Web shot | In a fight, pull a trigger with that hand open: the web hits the enemy you point at, or B
+Web shot | In a fight, tap a trigger with that hand open, as fast as you like, both hands: each tap is a web from that hand at the enemy you point at (or the nearest one ahead). A tap while he is busy is kept a moment and comes as soon as he can. B does it too. A trigger never swings you while the fight is on: jump out of it with A first. The hand a web leaves makes the web gesture
+Web combo | Tap a trigger (that hand open) right after a punch lands: the web attacks of your combos, those you have bought in the skills (without them, a web shot)
 Seal a stunned enemy | Keep that trigger held, or hold B
 Dodge / counter | Lean or duck quickly, or push an open palm at them in a fight, or Y
-Spider-Sense (off until turned on in Options) | Hold an open hand still at your temple: everything slows down for 3 seconds
+Spider-Sense | Click the left stick, short (let go within about half a second; it works while you run or steer a swing too): everything slows down for 5 seconds (left-handed: the right stick). Held longer, or with X, A, B or Y pressed while it is down, that click is the game's, as before: the serums (X, A or B) and, in a mission, the camera (Y)
+Spider-Sense off at once | Use it again while it runs (the same click, also with the stick pushed as you swing): it ends at once and keeps the seconds you did not use; the next use begins with what is left, and it refills over Spider-Sense rest
+Spider-Sense, your way | Options, Controls: Slow motion lasts (3 to 30 seconds, or Until you end it: use it again to end it), Spider-Sense rest (how long a whole one takes to come back; ended early, it comes back sooner) and Spider-Sense with (the click; an open hand held still at your temple; or your left thumb on its thumb rest and the right stick pushed up; left-handed, the other way round)
+Feel where it comes from | The Spider-Sense warning and the blows you take buzz the hand on their side; from behind you, two quick pulses in both
+Hit-stop | Punch hard: the world freezes for a split second as the blow lands
+Swipe arrows | When the game puts up a big arrow (lightning, a thing thrown, a blow from one side): sweep a hand the way it points, or lean that way (duck for down), or push the right stick there. Where it asks for ten in a row, go right and left as the arrow turns. The hand that swept ticks, both thump as the game counts it
+Tap circles | When the game puts up circles to tap (a boss, a car chase): punch toward each with the hand on its side, or pull that hand's trigger. A tap a little early is kept until the circle is ready, and your hand buzzes then; it thumps as the game takes your tap. Two circles at once: both hands
+Pull bars | When it asks you to pull (two bars): yank each hand back toward you again and again, or pull its trigger again and again. Both bars full: both hands thump as the game takes it
+Shoot bar | When a marker runs along a bar: pull a trigger, or A, as it is in the blue. Both hands buzz as it comes in, and thump as the game takes the shot
+Boss target | When the game puts a target sign on a boss: pull a trigger with that hand open, or the right stick's click
 Mash prompts | Punch fast, or press X fast
-Use a serum | Hold the left stick click with X, A or B (the vials shown on the HUD)
-Special action | Right stick click
+Use a serum | Hold the left stick click and press X, A or B (the vials shown on the HUD): the serum comes as you press the button
+Special action | Right stick click (while the game's circles are up: the right circle)
 
 ## Menus and the phone
 Pause (the game's menu) | Tap the Menu button
+Pause menu while you swing, climb, fly or fight | Tap Menu with an open left hand, held still: a squeezed left grip or a moving left hand is no tap (no menu by accident; a soft tick says so). Holding Menu for the VR options works the same way
+Pause menu in a fight | Hold Menu a moment (a quarter of a second) and let go, or tap it twice quickly: a quick brush of it mid-fight does not pause
+Skip a cutscene | Its Skip button shows for a moment, then goes by itself: point either controller at its place (lower right) and it comes back (a small tick); pull the trigger on it to skip, or tap Menu. A trigger pulled anywhere else does not skip, nor one you were already holding as it began: let go and pull again
+Subtitles | VR options > View > Subtitles: what people say written out (cutscenes, radio, thugs, people). Off by default: you only hear them
+Nothing held over | A button, trigger or A held as a menu opens or closes, a cutscene begins or ends, or the VR options close does nothing there: let go and press again. B in a menu goes back only when pressed in that menu
 VR options in the headset | Hold the Menu button for a second (the launcher's options; most apply at once). B, the close box or a tap of Menu closes them; point and pull the trigger, or the sticks and A; the grips turn the pages
 Menus in play | Come up in front of you, where you look: point and pull the trigger
-The phone | Reach behind your hip and hold the grip: it comes out in that hand. Let go of the grip to put it away
-Phone apps | Game (the game's own menu), Music, Status, Camera, Controls, Hints, Settings, VR menu
-Use the phone | Tap its glass with your other hand's first finger, or point and pull the trigger; the holding hand's stick moves and scrolls
-Your music | Songs in the headset's Music/TASM2 Quest VR folder play in the phone's Music app: shuffle, repeat, volume
+Take a photo in a mission | Hold the left stick clicked and press Y, look at what belongs in the picture, then pull a trigger (open hand or fist) or press A; a trigger already held as the camera opens takes none: let go and pull again. B puts the camera away. In third person the right stick aims and the left stick up and down zooms
+A skill you do not have | Where the game shows a skill's button (a car or a light too heavy for you yet): A opens your skills
+Next and previous mail | Push the right stick to the right or to the left (or point at the arrows)
+The phone | Reach behind your hip and hold the grip: it comes out upright in that hand. Let go of the grip, or hold it behind your hip a moment, to put it away
+Phone apps | Game (the game's own menu, over the phone), Music, Status, Camera, Photos, Controls, Hints, Settings, VR menu
+Use the phone | Tap its glass with your other hand's pointing finger: your fingertip stops on the glass and taps where it touches, a light buzz as it does (a curled finger or a fist does not tap; slide the finger to drag); or point from further off and pull the trigger; the holding hand's stick moves and scrolls, A opens, B goes back
+The phone while swinging | Take it with your free hand: the web you hold stays, and its trigger is still the web's
+Camera | The round button, or A, takes a photo for the headset's gallery (Pictures/TASM2 VR); Photos shows them. The flip button beside it (two arrows) turns to the selfie lens and back: tap it, or point at it and pull the trigger (first person; you see yourself live, as smooth as the back lens: with Live selfie camera off, stand still to see yourself). The holding hand's stick: up and down zoom (the back lens)
+The game's menu on the phone | It stands over the phone; Close it on the phone's glass, or B
+Your music | The launcher's Music page: Add songs picks them straight from your files (several at once), Remove takes one off. They play in the phone's Music app (shuffle, repeat, volume), and so do songs in the headset's Music/TASM2 Quest VR folder
 Back | B
 Confirm, next dialogue | A
-Every control and every hint, in the headset | The VR menu (hold Menu): its All controls and Hints pages
+Every control and every hint, in the headset | The VR menu (hold Menu): its All controls and Hints pages. The game's own tutorial cards show the Quest buttons and the VR way: no hint pops up over one, and the hints that would repeat a card are on the Hints page only
 Before play (title, main menu) | A big screen ahead: point and pull the trigger
 
 ## Any time
 First person / third person / big screen | The VR menu (Menu button)
 Recentre | Click both sticks together (or the headset's own recentre)
+Feel the game (first person) | A pay phone ringing for you trills in the hand you take your phone with; a quick-time event won is a firm tick, lost a double buzz; the alarm or a mission failed a long buzz; a blast near you a jolt in the hand on its side (Options, Hands and haptics: Game events)
 Left-handed | Options: swaps the sticks and buttons (the phone comes out in whichever hand takes it)
+See far (people and cars from a rooftop) | Options, Game: Max render distance (changes at once in the headset)
+Faster game code | Options, Performance: the game's HUD and menus find their pieces through the port's faster search, exactly the same results, fights hitch less (on by default; changes at once in the headset)

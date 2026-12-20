@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <dlfcn.h>
 #include <link.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <iterator>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -50,6 +52,76 @@ struct Module {
     std::uintptr_t lo = 0, hi = 0, base = 0;
     std::string name;
 };
+
+// 0.6.10 (opt65): the game's functions by RedMemories' own table in libtasm2aot.so (its aot_function table: the guest
+// addresses at +0xb0a4, 4 bytes each, ended by 0; the host code of each at +0x70a6f58, 8 bytes each; tools/prof_sym.py and
+// hook_check.py read the same), so the 10 s line can name EVERY sample's game function, not only the hottest 64-byte places.
+// Read once, the first report; another library (the table not there): no such line, said once.
+constexpr std::uintptr_t kAotGuestTable = 0xb0a4, kAotHostTable = 0x70a6f58;
+constexpr std::uint32_t kAotMost = 60000, kGuestBias = 0x1000000;
+struct AotFn {
+    std::uintptr_t host;  // offset in libtasm2aot.so
+    std::uint32_t guest;  // the function's address in the game's own library (as HANDOFF.md names them)
+};
+std::vector<AotFn> g_aot;
+bool g_aot_tried = false;
+
+struct Segs {
+    const char* want;
+    std::uintptr_t base = 0;
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> load;  // every PT_LOAD of that library, mapped
+};
+
+int on_segments(dl_phdr_info* info, size_t, void* out) {
+    auto& s = *static_cast<Segs*>(out);
+    const char* n = info->dlpi_name != nullptr ? info->dlpi_name : "";
+    const char* slash = std::strrchr(n, '/');
+    if (std::strncmp(slash != nullptr ? slash + 1 : n, s.want, std::strlen(s.want)) != 0 || !s.load.empty()) return 0;
+    s.base = info->dlpi_addr;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const auto& p = info->dlpi_phdr[i];
+        if (p.p_type == PT_LOAD) s.load.emplace_back(info->dlpi_addr + p.p_vaddr, info->dlpi_addr + p.p_vaddr + p.p_filesz);
+    }
+    return 0;
+}
+
+void load_aot_table() {
+    g_aot_tried = true;
+    Segs s{"libtasm2aot"};
+    dl_iterate_phdr(&on_segments, &s);
+    const auto mapped = [&](std::uintptr_t a, std::uintptr_t n) {
+        for (const auto& [lo, hi] : s.load)
+            if (a >= lo && a + n <= hi) return true;
+        return false;
+    };
+    std::vector<AotFn> v;
+    for (std::uint32_t i = 0; s.base != 0 && i < kAotMost; i++) {
+        const std::uintptr_t ga = s.base + kAotGuestTable + 4u * i, ha = s.base + kAotHostTable + 8u * i;
+        if (!mapped(ga, 4) || !mapped(ha, 8)) break;
+        std::uint32_t g;
+        std::uint64_t h;
+        std::memcpy(&g, reinterpret_cast<const void*>(ga), 4);
+        std::memcpy(&h, reinterpret_cast<const void*>(ha), 8);
+        if (g == 0) break;
+        if (h == 0 || g < kGuestBias) continue;
+        const std::uintptr_t off = h >= s.base ? static_cast<std::uintptr_t>(h) - s.base : static_cast<std::uintptr_t>(h);
+        v.push_back(AotFn{off, g - kGuestBias});
+    }
+    if (v.size() < 1000) {
+        LOGI("profile: the recompiled game's function table is not where it was (another libtasm2aot.so): no per-function line");
+        return;
+    }
+    std::sort(v.begin(), v.end(), [](const AotFn& a, const AotFn& b) { return a.host < b.host; });
+    g_aot = std::move(v);
+    LOGI("profile: the recompiled game's function table: %zu functions (the 10 s lines name each sample's game function)",
+         g_aot.size());
+}
+
+// the game function holding an offset of libtasm2aot.so (0: before the first)
+std::uint32_t aot_function(std::uintptr_t off) {
+    auto it = std::upper_bound(g_aot.begin(), g_aot.end(), off, [](std::uintptr_t o, const AotFn& f) { return o < f.host; });
+    return it == g_aot.begin() ? 0u : std::prev(it)->guest;
+}
 
 int on_module(dl_phdr_info* info, size_t, void* out) {
     auto& v = *static_cast<std::vector<Module>*>(out);
@@ -192,6 +264,82 @@ void report(int frames) {
             }
             LOGI("%s", line);
         }
+    }
+    // 0.6.10 (opt65): every sample of the recompiled game by its function (the AOT's table), the 25 hottest with their share of
+    // ALL the thread's samples; the C library's and the GL driver's hottest places by their exported names (dladdr, on the
+    // hottest places only: a few dozen calls), and who calls the C library (the game's function, or the library)
+    if (!g_aot_tried) load_aot_table();
+    const Module* aot = nullptr;
+    for (const Module& m : mods)
+        if (m.name.compare(0, 11, "libtasm2aot") == 0) aot = &m;
+    const auto who = [&](std::uintptr_t a, char* out, size_t size) {
+        const Module* f = find(a);
+        if (f == nullptr) std::snprintf(out, size, "jit");
+        else if (f == aot && !g_aot.empty()) std::snprintf(out, size, "game %x", aot_function(a - f->base));
+        else std::snprintf(out, size, "%s", f->name.c_str());
+    };
+    if (aot != nullptr && !g_aot.empty()) {
+        std::unordered_map<std::uint32_t, int> by_fn;
+        int in_aot = 0;
+        for (std::uint32_t i = 0; i < n; i++) {
+            const Sample& s = g_ring[i];
+            if (find(s.pc) != aot) continue;
+            by_fn[aot_function(s.pc - aot->base)]++;
+            in_aot++;
+        }
+        std::vector<std::pair<int, std::uint32_t>> top;
+        for (const auto& [fn, c] : by_fn) top.emplace_back(c, fn);
+        std::sort(top.rbegin(), top.rend());
+        at = std::snprintf(line, sizeof line, "profile: the game's functions (%.0f%% of the thread in %zu of them; %% of all):",
+                           100.0 * in_aot / n, top.size());
+        for (size_t i = 0; i < top.size() && i < 25 && at < 940; i++)
+            at += std::snprintf(line + at, sizeof line - static_cast<size_t>(at), " %x %.1f%%", top[i].second, 100.0 * top[i].first / n);
+        LOGI("%s", line);
+    }
+    for (size_t k = 0; k < shares.size() && k < 8; k++) {
+        const std::string& name = shares[k].second;
+        const bool libc = name.compare(0, 4, "libc") == 0 && name.compare(0, 5, "libc+") != 0;
+        const bool gl = name.find("GLES") != std::string::npos || name.find("gsl") != std::string::npos ||
+                        name.find("llvm") != std::string::npos || name.find("adreno") != std::string::npos;
+        if ((!libc && !gl) || shares[k].first * 50 < static_cast<int>(n)) continue;
+        std::vector<std::pair<int, std::uintptr_t>> top;
+        for (const auto& [off, p] : places[name]) top.emplace_back(p.hits, off);
+        std::sort(top.rbegin(), top.rend());
+        const Module* m = nullptr;
+        for (const Module& mm : mods)
+            if (mm.name == name) m = &mm;
+        if (m == nullptr) continue;
+        std::unordered_map<std::string, int> by_sym;
+        for (size_t i = 0; i < top.size() && i < 40; i++) {
+            Dl_info di{};
+            const char* sym = dladdr(reinterpret_cast<void*>(m->base + top[i].second), &di) != 0 && di.dli_sname != nullptr
+                                  ? di.dli_sname : "?";
+            by_sym[sym] += top[i].first;
+        }
+        std::vector<std::pair<int, std::string>> syms;
+        for (const auto& [s, c] : by_sym) syms.emplace_back(c, s);
+        std::sort(syms.rbegin(), syms.rend());
+        at = std::snprintf(line, sizeof line, "profile: %s by name (its 40 hottest places; %% of all):", name.c_str());
+        for (size_t i = 0; i < syms.size() && i < 12 && at < 900; i++)
+            at += std::snprintf(line + at, sizeof line - static_cast<size_t>(at), " %.40s %.1f%%", syms[i].second.c_str(),
+                                100.0 * syms[i].first / n);
+        LOGI("%s", line);
+        if (!libc) continue;
+        std::unordered_map<std::string, int> callers;
+        for (std::uint32_t i = 0; i < n; i++) {
+            const Sample& s = g_ring[i];
+            if (find(s.pc) != m) continue;
+            char key[64];
+            who(s.lr, key, sizeof key);
+            callers[key]++;
+        }
+        std::vector<std::pair<int, std::string>> cs;
+        for (const auto& [c, cnt] : callers) cs.emplace_back(cnt, c);
+        std::sort(cs.rbegin(), cs.rend());
+        at = std::snprintf(line, sizeof line, "profile: who calls %s (%% of all):", name.c_str());
+        for (size_t i = 0; i < cs.size() && i < 12 && at < 900; i++)
+            at += std::snprintf(line + at, sizeof line - static_cast<size_t>(at), " %s %.1f%%", cs[i].second.c_str(), 100.0 * cs[i].first / n);
+        LOGI("%s", line);
     }
 }
 

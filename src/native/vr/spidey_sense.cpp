@@ -6,6 +6,7 @@
 #include "vr/spidey_sense.h"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -18,7 +19,8 @@ namespace {
 
 constexpr std::uint32_t kBias = kGameLoadBias;
 constexpr std::uint32_t kSetSlowMotion = 0x330f70;  // (factor %, real ms, flag): returns at once over a frame-counted one
-constexpr std::uint32_t kSlowState = 0x134fedc;     // +0xc frames left, +0x10 ms left
+constexpr std::uint32_t kEndSlowMotion = 0x3310e0;  // (): as its own timer ends one: the clock and the sound back to normal
+constexpr std::uint32_t kSlowState = 0x134fedc;     // +0xc frames left, +0x10 ms left (the word SetSlowMotion writes, 0x330f94)
 constexpr std::uint32_t kSlowFactor = 0x133c294;    // percent
 constexpr std::uint32_t kTimeScale = 0x1340d78;     // the game clock's scale (float)
 constexpr std::uint32_t kSoundManager = 0x13530fc;  // (a pointer; 0 until the game made it)
@@ -31,12 +33,17 @@ using CallFn = std::uint32_t (*)(std::uint32_t, const std::uint32_t*, unsigned l
 
 // The frame asks (before the step), the hook answers (in it): the same thread, atomics for safety.
 std::atomic<bool> g_ask{false};
+std::atomic<int> g_ask_ms{kSenseMs};   // 0.6.6 how long (0: until he ends it)
+std::atomic<int> g_hold{kHoldLet};     // 0.6.6 what is wanted of the one running (SenseHold)
+std::atomic<bool> g_run_on{false};     // 0.6.6 the hook's: it is not over yet
+std::atomic<long> g_again{0};          // 0.6.6 begun again after the game's own (until he ends it)
 std::atomic<int> g_answer{0};          // 1 the slow motion began, -1 refused
 std::atomic<bool> g_sense_silent{false};  // ... and the game's sound did not play
 constexpr int kSoundMost = 4;
 std::atomic<const char*> g_sounds[kSoundMost];
 std::atomic<long> g_played{0}, g_hook_runs{0};
-bool g_ours = false;                   // the slow motion running is the port's (the hook's)
+std::atomic<double> g_drained_at{-100};  // 0.6.10 when the game's step last took the queue (hit_stop_clock)
+SenseRun g_run;                        // the port's slow motion (the hook's)
 std::uint32_t g_buffer = 0;            // guest memory for a sound's handle, place and name
 
 std::uint32_t rd(std::uint32_t a) { return guest::read_u32(a); }
@@ -51,8 +58,8 @@ std::uint32_t game_call(std::uint32_t file_address, const std::uint32_t* args, u
 bool calls_allowed() {
     static const bool s_blocked = crash::last_crash_in(crash::kPhaseSenseCall);
     if (s_blocked) {
-        TVR_LOG_LIMITED(1, kWarn, "vr: the Spider-Sense and the webs' own sounds are off this run: the last run crashed in one "
-                                  "of their calls");
+        TVR_LOG_LIMITED(1, kWarn, "vr: the Spider-Sense, the hit-stop and the webs' own sounds are off this run: the last run "
+                                  "crashed in one of their calls");
     }
     return g_host.cpu_call != nullptr && !s_blocked;
 }
@@ -77,9 +84,31 @@ bool play_event(const char* name) {
     return true;
 }
 
+// 0.6.5 the hit-stop (hit_stop.h): the frame's word, and the hook's side
+std::atomic<bool> g_stop_allowed{false};
+std::atomic<double> g_stop_asked{-1};  // when a hard punch asked (hit_stop_clock), -1 none
+std::atomic<bool> g_stop_froze{false};  // the game has done it (its hint)
+HitStop g_stop;
+static_assert(kHitStopFactor != kSenseFactor && kHitStopFactor != kSenseRampFactor,
+              "the two slow motions are told apart by their speed");
+
+double hit_stop_clock() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+SlowNow slow_now() {
+    SlowNow s;
+    s.ms = rd_int(kSlowState + 0x10);
+    s.frames = rd_int(kSlowState + 0xc);
+    s.factor = rd_int(kSlowFactor);
+    s.clock = spidey_game_time_scale();
+    return s;
+}
+
 SpideyGesture g_gesture;
-double g_event_at[4] = {-100, -100, -100, -100};  // the start, not ready, a touch, the cooldown over
-int g_event_hand[4] = {-1, -1, -1, -1};
+double g_event_at[5] = {-100, -100, -100, -100, -100};  // the start, not ready, a touch, the cooldown over, he ended it
+int g_event_hand[5] = {-1, -1, -1, -1, -1};
+SenseHolder g_holder;                  // 0.6.6
 double g_play_for = 0, g_last = -1;
 SpideyStats g_stats;
 
@@ -89,36 +118,84 @@ bool spidey_slowmo_hook(Cpu& cpu) {
     (void)cpu;
     g_hook_runs.fetch_add(1, std::memory_order_relaxed);
     const bool ask = g_ask.exchange(false, std::memory_order_relaxed);
-    const int left = rd_int(kSlowState + 0x10), frames = rd_int(kSlowState + 0xc);
-    if (g_ours && (left <= 0 || rd_int(kSlowFactor) != kSenseFactor)) g_ours = false;  // over, or the game's own now
-    if (ask) {
-        if (left > 0 || frames > 0 || !calls_allowed()) {
-            g_answer.store(-1, std::memory_order_relaxed);
-        } else {
-            const std::uint32_t args[3] = {static_cast<std::uint32_t>(kSenseFactor), static_cast<std::uint32_t>(kSenseMs), 0};
-            game_call(kSetSlowMotion, args, 3);
-            g_ours = rd_int(kSlowState + 0x10) > 0 && rd_int(kSlowFactor) == kSenseFactor;
-            g_answer.store(g_ours ? 1 : -1, std::memory_order_relaxed);
-            if (g_ours) g_sense_silent.store(!play_event(kSenseEvent), std::memory_order_relaxed);
+    const SlowNow now = slow_now();
+    // (0.6.5: a hit-stop's 60 ms do not stand in its way: it takes over from them)
+    const bool freeze = now.ms > 0 && g_stop.running(now);
+    const SenseStep what = g_run.step(now, freeze, ask, g_ask_ms.load(std::memory_order_relaxed),
+                                      static_cast<SenseHold>(g_hold.load(std::memory_order_relaxed)), calls_allowed);
+    bool begun = false;
+    if (what.what == SenseDo::kStart || what.what == SenseDo::kAgain) {
+        const std::uint32_t args[3] = {static_cast<std::uint32_t>(kSenseFactor), static_cast<std::uint32_t>(what.ms), 0};
+        game_call(kSetSlowMotion, args, 3);
+        begun = g_run.began(slow_now(), what.what);
+        if (begun && what.what == SenseDo::kStart) {
+            g_sense_silent.store(!play_event(kSenseEvent), std::memory_order_relaxed);
+        } else if (begun) {
+            g_again.fetch_add(1, std::memory_order_relaxed);
         }
-    } else if (g_ours && left <= kSenseRampMs) {
-        // the last part eases back toward full speed (then the game's own timer ends it)
-        const std::uint32_t args[3] = {static_cast<std::uint32_t>(kSenseRampFactor), static_cast<std::uint32_t>(left), 0};
-        if (calls_allowed()) game_call(kSetSlowMotion, args, 3);
-        g_ours = false;
+    } else if (what.what == SenseDo::kLonger) {  // the timer alone: no fade of the sound again, the clock as it is
+        if (int* ms = guest_ptr<int>(kSlowState + 0x10 + kBias)) *ms = what.ms;
+    } else if (what.what == SenseDo::kEase) {
+        const std::uint32_t args[3] = {static_cast<std::uint32_t>(kSenseRampFactor), static_cast<std::uint32_t>(what.ms), 0};
+        game_call(kSetSlowMotion, args, 3);
+    } else if (what.what == SenseDo::kEnd) {
+        const std::uint32_t none = 0;  // (it takes nothing)
+        game_call(kEndSlowMotion, &none, 1);
     }
+    if (ask) g_answer.store(begun ? 1 : -1, std::memory_order_relaxed);
+    g_run_on.store(g_run.on(), std::memory_order_relaxed);
     for (auto& s : g_sounds) {
         const char* name = s.exchange(nullptr, std::memory_order_relaxed);
         if (name != nullptr && calls_allowed()) play_event(name);
     }
+    g_drained_at.store(hit_stop_clock(), std::memory_order_relaxed);  // 0.6.10 (game_sounds_work)
     return false;
 }
 
-void game_sound(const char* event) {
+void hit_stop_allow(bool on) { g_stop_allowed.store(on, std::memory_order_relaxed); }
+bool hit_stop_froze() { return g_stop_froze.load(std::memory_order_relaxed); }
+void hit_stop_ask() { g_stop_asked.store(hit_stop_clock(), std::memory_order_relaxed); }
+
+void hit_stop_step() {
+    const double asked_at = g_stop_asked.exchange(-1, std::memory_order_relaxed);
+    const bool allowed = g_stop_allowed.load(std::memory_order_relaxed);
+    if (asked_at < 0 && !g_stop.on()) return;  // (the option off: never past here but to end a freeze it was turned off in)
+    const double now = hit_stop_clock();
+    const HitStopDo what = g_stop.step(slow_now(), allowed, calls_allowed(), asked_at, now);
+    if (what == HitStopDo::kFreeze) {
+        const std::uint32_t args[3] = {static_cast<std::uint32_t>(kHitStopFactor), static_cast<std::uint32_t>(kHitStopMs), 0};
+        game_call(kSetSlowMotion, args, 3);
+        g_stop.began(slow_now(), now);
+        if (g_stop.on()) g_stop_froze.store(true, std::memory_order_relaxed);
+        static bool s_told = false;
+        if (!s_told) {
+            s_told = true;
+            LOGI("vr: hit-stop: a hard punch landed and the game froze to %d%% for %d ms", kHitStopFactor, kHitStopMs);
+        }
+    } else if (what == HitStopDo::kEnd) {
+        const std::uint32_t none = 0;  // (it takes nothing)
+        game_call(kEndSlowMotion, &none, 1);
+    }
+}
+
+HitStopCount hit_stop_stats() {
+    const HitStopCount c = g_stop.count;
+    g_stop.count = HitStopCount{};
+    return c;
+}
+
+bool game_sound(const char* event) {
     for (auto& s : g_sounds) {
         const char* none = nullptr;
-        if (s.compare_exchange_strong(none, event, std::memory_order_relaxed)) return;
+        if (s.compare_exchange_strong(none, event, std::memory_order_relaxed)) return true;
     }
+    return false;
+}
+
+bool game_sounds_work() {
+    // (and the game's steps take the queue: its hook ran within the last half second)
+    return calls_allowed() && rd(kSoundManager + kBias) != 0 &&
+           hit_stop_clock() - g_drained_at.load(std::memory_order_relaxed) < 0.5;
 }
 
 float spidey_game_time_scale() {
@@ -126,26 +203,41 @@ float spidey_game_time_scale() {
     return f != nullptr && std::isfinite(*f) && *f > 0.001f && *f < 10.0f ? *f : 1.0f;
 }
 
-SpideyFrame spidey_sense_frame(const quest::FrameInfo& fi, bool enabled, float cooldown, bool play, double now) {
+SpideyFrame spidey_sense_frame(const quest::FrameInfo& fi, bool enabled, float cooldown, const SpideyHow& how, bool play,
+                               double now) {
     SpideyFrame out;
     const double dt = g_last >= 0 ? std::clamp(now - g_last, 0.0, 0.25) : 0.0;
     g_last = now;
     // what the hook did in the last step
     const int answer = g_answer.exchange(0, std::memory_order_relaxed);
     const auto feel = [&](int which, int hand) { g_event_at[which] = now, g_event_hand[which] = hand; };
+    static int s_asked_ms = kSenseMs;
+    static int s_asked_len = 3;  // 0.6.8: the option's seconds as it was asked (its charge's whole)
     if (answer > 0) {
-        g_gesture.started(now, cooldown);
+        const bool outlasts = s_asked_ms <= 0 || s_asked_ms > kSenseMs;
+        // 0.6.8: on until it is over or he ends it, a timed one on its charge (spidey_sense.h)
+        g_gesture.started(now, cooldown, outlasts, static_cast<float>(s_asked_ms) / 1000.0f,
+                          static_cast<float>(std::max(0, s_asked_len)));
+        g_holder.began(s_asked_ms <= 0, outlasts);
         feel(0, -1);
         g_stats.started++;
         out.started = true;
         out.silent = g_sense_silent.load(std::memory_order_relaxed);
-        LOGI("vr: Spider-Sense: the game slowed to %d%% for %.1f s (its own slow motion and sound%s); ready again in %.0f s",
-             kSenseFactor, kSenseMs / 1000.0, out.silent ? ", the port's: the game's did not play" : "", cooldown);
+        if (s_asked_ms > 0) {
+            LOGI("vr: Spider-Sense: the game slowed to %d%% for %.1f s (its own slow motion and sound%s); full again in %.0f s "
+                 "(the same click ends it and keeps what is left)",
+                 kSenseFactor, s_asked_ms / 1000.0, out.silent ? ", the port's: the game's did not play" : "",
+                 g_gesture.ready_at() - now);
+        } else {
+            LOGI("vr: Spider-Sense: the game slowed to %d%% until he ends it (its own slow motion and sound%s); its rest %.0f s",
+                 kSenseFactor, out.silent ? ", the port's: the game's did not play" : "", cooldown);
+        }
     } else if (answer < 0) {
         g_gesture.refused();
         feel(1, g_event_hand[2]);
         g_stats.refused++;
     }
+    if ((g_gesture.on() || g_gesture.running()) && !g_run_on.load(std::memory_order_relaxed)) g_gesture.ended(now);
     static double s_asked_at = -1;
     if (g_gesture.busy() && s_asked_at >= 0 && now - s_asked_at > 1.0) {  // the game ran no step to answer in
         g_ask.store(false, std::memory_order_relaxed);
@@ -166,8 +258,15 @@ SpideyFrame spidey_sense_frame(const quest::FrameInfo& fi, bool enabled, float c
         in.hand[h].grip = h == 0 ? c.left_grip : c.right_grip;
         in.hand[h].trigger = h == 0 ? c.left_trigger : c.right_trigger;
     }
+    in.with = how.with;
+    in.until = how.length <= 0;
+    in.buttons = how.buttons;
+    in.length = static_cast<float>(sense_length_ms(how.length)) / 1000.0f;  // 0.6.8: a timed one's charge
     const SenseAsk ask = g_gesture.update(in);
     if (ask.fire) {
+        s_asked_ms = ask.ms;  // 0.6.8: its charge left (the whole length when full; 0 until he ends it)
+        s_asked_len = sense_length_ms(how.length) / 1000;
+        g_ask_ms.store(s_asked_ms, std::memory_order_relaxed);
         g_ask.store(true, std::memory_order_relaxed);
         s_asked_at = now;
         g_event_hand[2] = ask.hand;
@@ -176,15 +275,40 @@ SpideyFrame spidey_sense_frame(const quest::FrameInfo& fi, bool enabled, float c
     if (ask.not_ready) feel(1, ask.hand), g_stats.not_ready++;
     if (ask.touched) feel(2, ask.hand);
     if (ask.back) feel(3, -1);
+    if (ask.end) feel(4, -1), g_stats.ended_by_him++;
+    {
+        static SenseHold s_was = kHoldLet;
+        SenseHolder::Now n;
+        n.running = g_gesture.on() || g_gesture.running();  // (0.6.8: any run of the port's: his use ends it)
+        n.enabled = enabled;
+        n.until = in.until;
+        n.world = how.world;
+        n.scene = how.scene;
+        n.end = ask.end;
+        const SenseHold hold = g_holder.frame(n, dt);
+        g_hold.store(hold, std::memory_order_relaxed);
+        if (hold != s_was && (hold == kHoldEase || hold == kHoldEnd)) {
+            g_stats.ended++;
+            const float left = hold == kHoldEase && !in.until ? g_gesture.charge(now, in.length) : 0.0f;
+            if (left >= 0.05f) {  // 0.6.8
+                LOGI("vr: Spider-Sense: ended by him, %.1f s of it kept for the next click", left);
+            } else {
+                LOGI("vr: Spider-Sense: ended %s", hold == kHoldEase ? "by him" : !enabled ? "with its option"
+                     : how.scene ? "by a cutscene" : "with 3D play");
+            }
+        }
+        s_was = hold;
+    }
     for (int h = 0; h < 2; h++) {
         const auto t = [&](int which) {
             const bool mine = g_event_hand[which] < 0 || g_event_hand[which] == h;
             return mine ? static_cast<float>(now - g_event_at[which]) : -1.0f;
         };
-        out.amp[h] = std::max({sense_tingle(t(0), h), sense_not_ready(t(1)), sense_touch(t(2)), sense_back(t(3))});
+        out.amp[h] = std::max({sense_tingle(t(0), h), sense_not_ready(t(1)), sense_touch(t(2)), sense_back(t(3)),
+                               sense_end(t(4))});
     }
     if (enabled && play) g_play_for += dt;
-    out.hint = enabled && play && g_play_for > 20.0;
+    out.hint = enabled && play && g_play_for > 150.0;  // (0.6.5, on by default: after the first steps, hands and phone)
     return out;
 }
 
@@ -192,6 +316,20 @@ SpideyStats spidey_stats() {
     SpideyStats s = g_stats;
     s.sounds = g_played.exchange(0, std::memory_order_relaxed);
     s.hook_runs = g_hook_runs.exchange(0, std::memory_order_relaxed);
+    s.again = g_again.exchange(0, std::memory_order_relaxed);
+    {
+        static SenseClickCount s_was;
+        const SenseClickCount c = g_gesture.clicks();
+        s.clicks = c.presses - s_was.presses;
+        s.click_held = c.held - s_was.held;
+        s.click_guarded = c.guarded - s_was.guarded;
+        s.guard_stick = c.by_stick - s_was.by_stick;     // 0.6.8
+        s.guard_button = c.by_button - s_was.by_button;
+        s.guard_blocked = c.by_blocked - s_was.by_blocked;
+        s.click_slow_ok = c.slow_ok - s_was.slow_ok;  // 0.6.9
+        s.click_out_ok = c.out_ok - s_was.out_ok;
+        s_was = c;
+    }
     g_stats = SpideyStats{};
     return s;
 }

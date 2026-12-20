@@ -14,6 +14,40 @@
 #include "vr/game_events.h"
 
 namespace tvr::guest {
+// v1.10 webs::on_model_load receives a guest string handle in r2. Read the same
+// handle after Revived has chosen its model. Never call the guest a second time.
+static std::atomic<unsigned> silk{0xffffff};
+std::uint32_t silk_rgb() { return silk.load(); }
+// 0.6.11 (v68): told this run (the game loads silk*.bdae only as the first web leaves: vr/web_colour.h holds the last run's)
+static std::atomic<bool> silk_seen{false};
+bool silk_known() { return silk_seen.load(); }
+static GuestHook model_load;
+static bool observe_model(Cpu& cpu) {
+    const bool result = model_load(cpu);
+    const auto* regs = guest_regs(cpu);
+    if (!regs || regs[2] < 65536 || regs[2] > 0xfffffffc) return result;
+    const auto addr = read_u32(regs[2]);
+    if (addr < 65536 || addr > 0xffffffdf) return result;
+    const char* name = guest_ptr<const char>(addr);
+    if (!name || strncasecmp(name, "silk", 4)) return result;
+    // main.obb meshes.pak silk*.bdae material RGB, 43672 bytes before EOF.
+    // a6915 is dark blue-black rather than white. Use its ETC1 base tint
+    // on Symbiote (most common first-subblock texel), Scarlet uses its pure red material.
+    static constexpr struct { const char* model; unsigned rgb; } models[] = {
+        {"silk.bdae", 0xffffff}, {"silk_bagman.bdae", 0x74d0ff},
+        {"silk_bigtime.bdae", 0xeeffac}, {"silk_endofearth.bdae", 0x762f2f},
+        {"silk_future.bdae", 0xffffff}, {"silk_iron.bdae", 0xffd79d},
+        {"silk_milesmorales.bdae", 0xfff8a5}, {"silk_modenscarlet.bdae", 0xff0000},
+        {"silk_symbiote.bdae", 0x161640}
+    };
+    for (const auto& m : models) if (!strncasecmp(name, m.model, std::strlen(m.model) + 1)) {
+        if (silk.exchange(m.rgb) != m.rgb) LOGI("vr: suit web %s #%06x", m.model, m.rgb);
+        silk_seen.store(true);
+        break;
+    }
+    return result;
+}
+
 namespace {
 
 using InstallFn = void (*)(void (*)(bool), void (*)(bool));
@@ -24,7 +58,8 @@ int g_installed = 0;
 // compiles ahead of time only around the hooked functions after it (aot::init routes every installed hook's function
 // to the JIT): the code is there when the hooks go in, and it is checked then. Once a hook is in, the words at its
 // address are the runtime's jump (ldr pc, [pc, #-4]; trampoline), so nothing is read there later.
-constexpr int kMaxHooks = 32;  // 0.5.2 has 15; a list longer than this logs the ones left out
+constexpr int kMaxHooks = 40;  // 0.5.2 has 15; a list longer than this logs the ones left out (0.6.10: 32 -> 40, room for the
+                               // UI search and more: the runtime keeps no count of its own, vis3's report, session 34)
 const HookSpec* g_spec[kMaxHooks] = {};
 std::atomic<int> g_runs[kMaxHooks];
 
@@ -90,6 +125,7 @@ void install_ours() {
         g_installed++;
     }
     LOGI("guest: %d of the port's %zu game hooks in (each logs when it first runs)", g_installed, list.size());
+    ui_search_learn();  // 0.6.11 (p68): while the game's own words are still in memory (Faster game code)
 }
 
 void our_install(void (*on_menu)(bool), void (*on_cash)(bool)) {
@@ -102,6 +138,11 @@ void our_install(void (*on_menu)(bool), void (*on_cash)(bool)) {
 }  // namespace
 
 bool interpose(const LoadedLib& runtime) {
+    void* web = nullptr;
+    if (g_host.jit_regs && patch_import(runtime, "_ZN4webs13on_model_loadER3Cpu",
+                                         reinterpret_cast<void*>(&observe_model), &web) > 0 && web)
+        model_load = reinterpret_cast<GuestHook>(web);
+    else LOGW("vr: suit web model unavailable, white strands");
     void* original = nullptr;
     const int n = patch_import(runtime, "_ZN10game_hooks7installEPFvbES1_", reinterpret_cast<void*>(&our_install),
                                &original);

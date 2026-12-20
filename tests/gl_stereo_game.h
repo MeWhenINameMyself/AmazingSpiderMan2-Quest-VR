@@ -31,6 +31,7 @@ struct Api {
     GLboolean (*glUnmapBufferOES)(GLenum) = nullptr;
     void (*glBlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum) = nullptr;
     void (*glRenderbufferStorageMultisampleEXT)(GLenum, GLsizei, GLenum, GLsizei, GLsizei) = nullptr;
+    void (*glRenderbufferStorageMultisample)(GLenum, GLsizei, GLenum, GLsizei, GLsizei) = nullptr;  // (0.6.9: ES 3.0's)
 };
 
 struct Game;
@@ -61,6 +62,7 @@ Api make_api(bool layer) {
     proc(a.glUnmapBufferOES, "glUnmapBufferOES");
     proc(a.glBlitFramebuffer, "glBlitFramebuffer");
     proc(a.glRenderbufferStorageMultisampleEXT, "glRenderbufferStorageMultisampleEXT");
+    proc(a.glRenderbufferStorageMultisample, "glRenderbufferStorageMultisample");
     if (!layer) {
         a.glBindFramebuffer = &truth_bind_framebuffer;
         a.glDeleteFramebuffers = &truth_delete_framebuffers;

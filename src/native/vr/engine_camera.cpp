@@ -2,12 +2,17 @@
 #include "vr/engine_camera.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 
 #include "core/crash.h"
 #include "core/log.h"
+#include "vr/climb_physics.h"
 #include "vr/game_events.h"
+#include "vr/pad_asks.h"
 #include "vr/player.h"
 
 namespace tvr {
@@ -88,6 +93,7 @@ long g_wrote_frame = -1;
 float g_basis[3][3] = {};
 bool g_basis_valid = false;
 long g_basis_frame = -1000;  // (held for half a second at most: never from an earlier cutscene)
+bool g_cine_now = false;  // the last build hung at the game's camera (a cutscene around him; 0.6.5 a far shot)
 CamPlan::Hud g_hud_mapped;
 Inputs g_written{};           // what the hook wrote
 Inputs g_game_in{};           // the game's own, this frame
@@ -114,7 +120,7 @@ bool g_held = false;
 constexpr bool kHoldKeepsFirstPerson = true;
 bool held_camera() { return g_held && !kHoldKeepsFirstPerson; }
 int g_held_on = 0, g_held_off = 0;
-bool g_flag_bad[kHoldCount] = {};
+HoldTrust g_flag_trust[kHoldCount];  // 0.6.6 (pad_asks.h: up to 0.6.5 a flag was out for good)
 int g_flag_last = -1;
 float g_gate_player[3] = {};
 bool g_gate_player_valid = false;
@@ -127,6 +133,9 @@ constexpr std::uint32_t kPlayerIcons = 0x61c;      // his four spider-sense icon
 constexpr std::uint32_t kNodeVisible = 0x8;        // node+0xf4 bit 3: setVisible (0x745f50)
 std::uint32_t g_icons_hidden[4] = {};
 std::uint32_t g_arrow_hidden = 0;
+std::uint32_t g_web_nodes[64] = {};  // 0.6.10: the nodes of the game's web lines (hide_web_models)
+int g_web_node_count = 0;
+void hide_web_models();
 // the camera system's top controller (for the log)
 std::uint32_t g_ctrl_vt = 0;
 int g_ctrl_depth = -1;
@@ -226,6 +235,10 @@ const float* head_for_eyes(const float raw[3], float scale) {
     return g_head_out;
 }
 
+// 0.6.5 what the view holds back of a jump of his (CamPlan.ease_jumps; world, game units)
+ViewEase g_view_ease;
+quest::Vec3 g_ease_now;
+
 const float* steady_head(const float raw[3], float scale) {
     if (g_pending && g_pending_frame != g_frame) {
         // a new frame: the last one's final sample steps the filter (several frames missed: start again)
@@ -249,7 +262,7 @@ const float* steady_head(const float raw[3], float scale) {
 }
 
 void read_gate() {
-    // the player's place: a flag set while he moves is not a hold (its meaning is inferred), so it is dropped
+    // the player's place: a flag set while he moves is not a hold (its meaning is inferred) until it has been down
     std::uint32_t player = 0;
     float pos[3] = {};
     const bool have_player = rd(kPlayerGlobal + kGameLoadBias, &player, 4) && player != 0 &&
@@ -259,21 +272,24 @@ void read_gate() {
     g_gate_player_valid = have_player;
     int set = -1;
     for (int i = 0; i < kHoldCount; i++) {
-        if (g_flag_bad[i]) continue;
         std::uint32_t object = 0;
         std::uint32_t addr = kHoldFlags[i].offset + kGameLoadBias;
         if (kHoldFlags[i].global != 0) {
-            if (!rd(kHoldFlags[i].global + kGameLoadBias, &object, 4) || object == 0) continue;
+            if (!rd(kHoldFlags[i].global + kGameLoadBias, &object, 4) || object == 0) {
+                g_flag_trust[i].step(false, moved);
+                continue;
+            }
             addr = object + kHoldFlags[i].offset;
         }
         std::uint8_t b = 0;
-        if (!rd(addr, &b, 1) || b == 0) continue;
-        if (moved) {
-            g_flag_bad[i] = true;
-            LOGW("vr: %s is set while he moves: not a sign the game holds its play (left out of the hold test)",
-                 kHoldFlags[i].name);
-            continue;
+        const bool up = rd(addr, &b, 1) && b != 0;
+        HoldTrust& trust = g_flag_trust[i];
+        const bool holds = trust.step(up, moved);
+        if (up && trust.moving >= kHoldMoves && !trust.told) {
+            trust.told = true;  // (once a run)
+            LOGI("vr: %s stays set while he moves: no hold until it has been let go", kHoldFlags[i].name);
         }
+        if (!holds) continue;
         if (set < 0) set = i;
     }
     if (set >= 0) {
@@ -476,8 +492,22 @@ bool build_inputs(std::uint32_t node, std::uint32_t site) {
     }
     if (g_held) g_stats.held++;
     if (held_camera()) return false;  // (kHoldKeepsFirstPerson false: the game's own camera while it holds)
-    const bool cine = g_plan.at_game_camera;
+    bool cine = g_plan.at_game_camera;
     HeadFix head;
+    if (!cine) {
+        head = player_head_now(g_frame);
+        // a shot the game's camera takes from far off (the flight back to him after a cutscene, a scripted view on the
+        // main camera)
+        const bool far_shot = head.valid && dist3(g_game_in.pos, head.pos) > 30.0f * g_plan.scale;
+        if (!head.valid) g_stats.no_head++;
+        if (far_shot) g_stats.far_shot++;
+        if (!head.valid || far_shot) {
+            // 0.6.5: as a cutscene around him (CamPlan.room_valid): the game's own shot, drawn and culled for the eyes
+            if (!g_plan.room_valid) return false;
+            cine = true;
+        }
+    }
+    g_cine_now = cine;
     const float* steady = nullptr;
     Inputs mine{};
     float view_f[3], view_u[3];  // the view's forward and up given the engine (unit, world)
@@ -524,19 +554,13 @@ bool build_inputs(std::uint32_t node, std::uint32_t site) {
         map(g_plan.hud_room_normal, h.normal);
         if (std::isfinite(g_game_in.fovy)) g_stats.cine_fovy_deg = g_game_in.fovy * 57.29578f;
     } else {
-        head = player_head_now(g_frame);
-        if (!head.valid) {
-            g_stats.no_head++;
-            return false;
-        }
-        // a shot the game's camera takes from far off (a scripted view on the main camera): as the game has it
-        if (dist3(g_game_in.pos, head.pos) > 30.0f * g_plan.scale) {
-            g_stats.far_shot++;
-            return false;
-        }
         steady = head_for_eyes(head.pos, g_plan.scale);
+        // (his own body stays at his joint: only the eyes lag a jump of it)
+        g_ease_now = g_view_ease.step(g_frame, g_plan.ease_jumps, {head.pos[0], head.pos[1], head.pos[2]},
+                                      {head.player[0], head.player[1], head.player[2]}, g_plan.scale, g_plan.frame_dt);
+        const float ease[3] = {g_ease_now.x, g_ease_now.y, g_ease_now.z};
         for (int i = 0; i < 3; i++) {
-            mine.pos[i] = steady[i] + g_plan.offset[i];
+            mine.pos[i] = steady[i] + ease[i] + g_plan.offset[i];
             mine.target[i] = mine.pos[i] + g_plan.forward[i] * g_plan.scale;
             mine.up[i] = g_plan.up[i];
         }
@@ -566,7 +590,8 @@ bool build_inputs(std::uint32_t node, std::uint32_t site) {
     g_node = node;
     if (g_wrote_frame != g_frame) {
         g_stats.owned_frames++;
-        if (cine) g_stats.cine_frames++;
+        if (g_plan.at_game_camera) g_stats.cine_frames++;
+        else if (cine) g_stats.far_frames++;
     }
     g_wrote_frame = g_frame;
     if (g_owned.frame != g_frame) g_owned.eye_count = 0;
@@ -726,9 +751,13 @@ bool engine_camera_scene_hook(Cpu& cpu) {
         return false;  // another scene, or a cutscene's camera: as the game has it
     }
     g_stats.scene_draws++;
-    if (!g_plan.own || !g_plan.cull_from_eyes || held_camera() || !engine_camera_scene_fix_ready()) return false;
+    if (!g_plan.own || !g_plan.cull_from_eyes || held_camera() || !engine_camera_scene_fix_ready()) {
+        hide_web_models();
+        return false;
+    }
     const auto call = reinterpret_cast<CpuCallFn>(g_host.cpu_call);
     if (call == nullptr) {
+        hide_web_models();
         if (!g_no_call_told) {
             g_no_call_told = true;
             LOGW("vr: RedMemories' Cpu::call is not reachable: the scene's culling pass stays the game camera's");
@@ -745,6 +774,7 @@ bool engine_camera_scene_hook(Cpu& cpu) {
         crash::Phase phase(crash::kPhaseSceneCall);
         call(kCamBuild + kGameLoadBias, args, 1);
     }
+    hide_web_models();  // (the build above says whether this picture is first person's)
     float after[3] = {};
     if (g_wrote_frame == g_frame && g_node == node && rd(node + kCamPos, after, 12) && same3(after, g_written.pos)) {
         g_stats.scene_builds++;
@@ -763,7 +793,7 @@ bool engine_camera_scene_hook(Cpu& cpu) {
         if (!g_scene_miss_told) {
             g_scene_miss_told = true;
             LOGW("vr: the scene's culling pass: the camera was not left at the eyes (%s)",
-                 g_wrote_frame != g_frame ? "first person did not write this frame (no head, a far shot)"
+                 g_wrote_frame != g_frame ? "first person did not write this frame (no basis, the game's camera unread)"
                                           : "the build changed its place");
         }
     }
@@ -829,44 +859,55 @@ bool engine_camera_web_line(int hand, WebLine& out) {
 // start node, which the update reads with getAbsolutePosition right after (report_webnodes.md). When the start is
 // his hand joint and his arm follows that controller, the joint's world position is put at the posed palm: the web
 // leaves the hand he sees. The engine's next transform pass writes the joint again from his animation.
+namespace {
+void web_line_before(std::uint32_t web);
+bool web_line_hidden(std::uint32_t web);
+bool g_line_inside = false;  // 0.6.5: the port's own call of the update (web_line_hidden): the game's code, untouched
+}  // namespace
+
 bool engine_camera_web_hook(Cpu& cpu) {
     const std::uint32_t* r = guest_regs(cpu);
-    if (r == nullptr || r[0] == 0) return false;
+    if (r == nullptr || r[0] == 0 || g_line_inside) return false;
+    web_line_before(r[0]);
+    return web_line_hidden(r[0]);  // 0.6.5 (false: the game's update runs as it is)
+}
+
+namespace {
+void web_line_before(std::uint32_t web) {
     g_stats.web_calls++;
-    swing_anchor_line(r[0]);  // 0.6.4 Physics swinging: his swing line ends where his web holds (game_events.cpp)
-    note_web_line(r[0]);
+    swing_anchor_line(web);  // 0.6.4 Physics swinging: his swing line ends where his web holds (game_events.cpp)
+    note_web_line(web);
     // 0.6.2: the web lines update before the camera in the step (the 0.6.1 log: every update 'not first person'),
     // so the camera written last frame counts
-    if (!g_plan.own || g_plan.at_game_camera || held_camera() || g_frame - g_wrote_frame > 1) {  // first person not on
+    if (!g_plan.own || g_cine_now || held_camera() || g_frame - g_wrote_frame > 1) {  // first person not on
         g_stats.web_skip[0]++;
-        return false;
+        return;
     }
-    const std::uint32_t web = r[0];
     std::uint32_t player = 0, hand = 0, start = 0;
     if (!rd(kPlayerGlobal + kGameLoadBias, &player, 4) || player == 0 || player != player_object()) {
         g_stats.web_skip[1]++;
-        return false;
+        return;
     }
     if (!rd(web + 0x300, &hand, 4) || hand > 1 || !rd(web + 0x308, &start, 4) || start == 0) {
         g_stats.web_skip[2]++;
-        return false;
+        return;
     }
     const int port = hand == 0 ? 1 : 0;  // the port's 0 = his left
     if (!g_plan.web[port]) {
         g_stats.web_skip[3]++;
-        return false;
+        return;
     }
     if (start != player_web_node(port)) {
         g_stats.web_skip[4]++;
         g_stats.web_start_seen = start;
         g_stats.web_hand_node[0] = player_web_node(0);
         g_stats.web_hand_node[1] = player_web_node(1);
-        return false;
+        return;
     }
     std::uint32_t flags = 0;
     if (!rd(start + 0xf4, &flags, 4) || (flags & 0x800u) != 0) {
         g_stats.web_skip[5]++;
-        return false;
+        return;
     }
     // the eyes as the camera has them now: the latest steadied head (this step's, read again) and the plan's offset
     // the actor may update before him this step (his joint then a step old): the filter's prediction for this frame
@@ -874,11 +915,184 @@ bool engine_camera_web_hook(Cpu& cpu) {
     for (int i = 0; i < 3; i++) pred[i] = g_head[i] + g_head_speed[i];
     const float* steady = g_head_valid ? pred : g_latest;
     float palm[3];
-    for (int i = 0; i < 3; i++) palm[i] = steady[i] + g_plan.offset[i] + g_plan.web_offset[port][i];
+    const float ease[3] = {g_ease_now.x, g_ease_now.y, g_ease_now.z};
+    for (int i = 0; i < 3; i++) palm[i] = steady[i] + ease[i] + g_plan.offset[i] + g_plan.web_offset[port][i];
     write_bytes(start + kCamPos, palm, 12);
     g_stats.web_moves++;
     if (g_stats.web_moves == 1) LOGI("vr: his web leaves the hand you see (the web line's start moved to the palm)");
-    return false;
+}
+
+// 0.6.5 (the owner: "the swing line appears at once and the game's twirl plays on top: never doubled"): in first person
+// his webs are the port's strands (tasm2vr.cpp phys_web_strands, web_strands), which fly out in the game's twirl and then
+// hold. The game's own swing line is still updated (its animation, its states, its "ev_mc_web_tension"), by the port's
+// call of the update, and then its model is shrunk to nothing: W+0x190..+0x198 the scale 0x28bb80 writes each update
+// (1, 1, its length over its rest length), W+0x245 the flag on which the object's sync 0x28c684 gives it to the model
+// (its root's vtbl 0xa8). Whichever order the sync and the update run in, the scale written last is this one. The lines:
+// the player's swing lines [player+0x420] (his right) and [+0x424] (his left), and one gone from there while it plays
+// on to its end (states 2, 3). Back in third person (or with the eyes' test 4) the update writes its own scale again.
+constexpr std::uint32_t kWebLineUpdate = 0x2c313c;
+constexpr float kLineTiny = 0.001f;
+std::atomic<long long> g_hide_until_ms{0};
+struct HiddenLine {
+    std::uint32_t web = 0;
+    long long at_ms = 0;
+};
+HiddenLine g_hidden[4];
+WebHideStats g_hide_stats;
+std::mutex g_hide_lock;
+
+long long now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool line_calls_allowed() {
+    static const bool s_blocked = crash::last_crash_in(crash::kPhaseWebLineCall);
+    if (s_blocked) {
+        TVR_LOG_LIMITED(1, kWarn, "vr: the game's swing lines are drawn with his webs this run: the last run crashed in "
+                                  "their update");
+        std::lock_guard<std::mutex> hold(g_hide_lock);
+        g_hide_stats.blocked = 1;
+    }
+    return g_host.cpu_call != nullptr && !s_blocked;
+}
+
+bool web_line_hidden(std::uint32_t web) {
+    const long long now = now_ms();
+    if (now >= g_hide_until_ms.load(std::memory_order_relaxed)) return false;
+    std::uint32_t player = 0, state = 0, right = 0, left = 0;
+    if (!rd(kPlayerGlobal + kGameLoadBias, &player, 4) || player == 0 || player != player_object() ||
+        !rd(web + 0x310, &state, 4) || state < 1 || state > 3 || !rd(player + 0x420, &right, 4) ||
+        !rd(player + 0x424, &left, 4)) {
+        return false;
+    }
+    const bool his = web == right || web == left;
+    int slot = -1, free_slot = -1, oldest = 0;
+    for (int i = 0; i < 4; i++) {
+        if (g_hidden[i].web == web) slot = i;
+        if (g_hidden[i].web == 0 && free_slot < 0) free_slot = i;
+        if (g_hidden[i].at_ms < g_hidden[oldest].at_ms) oldest = i;
+    }
+    if (!his) {
+        // gone from his hand: hidden on to its end, never once it is shot again (state 1: another web now)
+        if (slot < 0 || state == 1 || now - g_hidden[slot].at_ms > 4000) {
+            if (slot >= 0) g_hidden[slot] = HiddenLine{};
+            return false;
+        }
+    } else if (slot < 0) {
+        slot = free_slot >= 0 ? free_slot : oldest;
+        g_hidden[slot] = HiddenLine{web, now};
+        std::lock_guard<std::mutex> hold(g_hide_lock);
+        g_hide_stats.lines++;
+    } else {
+        g_hidden[slot].at_ms = now;
+    }
+    if (!line_calls_allowed()) return false;
+    const auto call = reinterpret_cast<CpuCallFn>(g_host.cpu_call);
+    const std::uint32_t args[1] = {web};
+    g_line_inside = true;
+    {
+        crash::Phase phase(crash::kPhaseWebLineCall);
+        call(kWebLineUpdate + kGameLoadBias, args, 1);
+    }
+    g_line_inside = false;
+    std::uint32_t after = 0;
+    if (!rd(web + 0x310, &after, 4) || after == 0) {  // back in the pool: its next use sets its scale again
+        g_hidden[slot] = HiddenLine{};
+        return true;
+    }
+    const float tiny[3] = {kLineTiny, kLineTiny, kLineTiny};
+    const std::uint8_t dirty = 1;
+    write_bytes(web + 0x190, tiny, sizeof tiny);
+    write_bytes(web + 0x245, &dirty, 1);
+    std::lock_guard<std::mutex> hold(g_hide_lock);
+    g_hide_stats.hidden++;
+    if (g_hide_stats.hidden == 1) LOGI("vr: the game's own swing line runs unseen in first person: his web is the port's");
+    return true;
+}
+}  // namespace
+
+// 0.6.10 (the owner's video of 0.6.9, frame by frame: at every swing the game's own web, its wide glowing spiral, stands in
+// the picture for one or two frames, then it is gone). The shrinking above is of a line's UPDATE. The line is shot by an
+// animation event (0x2eedfc: one of the pool's two lines, [0x134fc8c] = {his left, his right}, reset and shown), and is drawn
+// in that same step, before its first update, with the size its last update left it (that one, back in the pool, is the
+// game's own); the shrunk size then reaches the model one step later still. So the models are left out of the picture
+// itself: right before the scene's culling pass every node of a live line loses its "visible" bit (node+0xf4 bit 3, as his
+// Spider-Sense icons do: the culler 0x50e8c8 takes no node without it, nor what hangs under it), and has it again after the
+// step (engine_camera_after_step). The game's code never sees it: its updates, states and sounds run as they did.
+namespace {
+constexpr std::uint32_t kWebPool = 0x134fc8c;     // -> the pool: its two lines, his left one and his right
+constexpr std::uint32_t kWebLineVt = 0x12f9360;   // a web line's vtable
+constexpr std::uint32_t kNodeChildren = 0xd4;     // a node's children: a list through +4 of each, its end the list's head
+constexpr int kWebNodesMost = static_cast<int>(sizeof g_web_nodes / sizeof g_web_nodes[0]);
+std::uint32_t g_web_shown_state[2] = {};          // each line's state as it was last drawn (0: in the pool)
+
+// The nodes of a model, its root first: those shown lose their bit and are kept for after the step.
+int hide_tree(std::uint32_t root) {
+    std::uint32_t todo[kWebNodesMost];
+    int n = 0, hid = 0;
+    todo[n++] = root;
+    for (int seen = 0; n > 0 && seen < 2 * kWebNodesMost; seen++) {
+        const std::uint32_t node = todo[--n];
+        std::uint32_t flags = 0;
+        if (!rd(node + 0xf4, &flags, 4)) continue;
+        if ((flags & kNodeVisible) != 0 && g_web_node_count < kWebNodesMost) {
+            flags &= ~kNodeVisible;
+            write_bytes(node + 0xf4, &flags, 4);
+            g_web_nodes[g_web_node_count++] = node;
+            hid++;
+        }
+        const std::uint32_t head = node + kNodeChildren;
+        std::uint32_t at = 0;
+        for (int k = 0; k < kWebNodesMost && rd(k == 0 ? head : at, &at, 4) && at != 0 && at != head; k++) {
+            if (n < kWebNodesMost) todo[n++] = at - 4;
+        }
+    }
+    return hid;
+}
+
+void hide_web_models() {
+    const bool on = g_plan.own && g_plan.hide_web_lines && !g_plan.at_game_camera && !g_cine_now && !held_camera();
+    std::uint32_t player = 0, pool = 0;
+    if (!rd(kPlayerGlobal + kGameLoadBias, &player, 4) || player == 0 || player != player_object() ||
+        !rd(kWebPool + kGameLoadBias, &pool, 4) || pool == 0) {
+        return;
+    }
+    int hid = 0, fresh = 0;
+    for (int i = 0; i < 2; i++) {
+        std::uint32_t web = 0, vt = 0, state = 0, root = 0;
+        if (!rd(pool + 4u * static_cast<std::uint32_t>(i), &web, 4) || web == 0 || !rd(web, &vt, 4) ||
+            vt != kWebLineVt + kGameLoadBias || !rd(web + 0x310, &state, 4) || state < 1 || state > 3) {
+            g_web_shown_state[i] = 0;
+            continue;
+        }
+        const bool shot_now = g_web_shown_state[i] == 0 || (state == 1 && g_web_shown_state[i] != 1);
+        g_web_shown_state[i] = state;
+        if (!on || !rd(web + 0x178, &root, 4) || root == 0) continue;
+        const int n = hide_tree(root);
+        hid += n;
+        fresh += n > 0 && shot_now ? 1 : 0;
+    }
+    if (hid == 0) return;
+    std::lock_guard<std::mutex> hold(g_hide_lock);
+    static bool s_told = false;
+    if (!s_told) {
+        s_told = true;
+        LOGI("vr: the game's own web is left out of the picture from the step it is shot in (%d nodes): his webs are the port's", hid);
+    }
+    g_hide_stats.pictures++;
+    g_hide_stats.fresh += fresh;
+}
+}  // namespace
+
+void engine_camera_hide_web_lines(bool on) {
+    if (on) g_hide_until_ms.store(now_ms() + 250, std::memory_order_relaxed);
+}
+
+WebHideStats engine_camera_web_hide_stats() {
+    std::lock_guard<std::mutex> hold(g_hide_lock);
+    const WebHideStats s = g_hide_stats;
+    g_hide_stats.hidden = g_hide_stats.lines = g_hide_stats.pictures = g_hide_stats.fresh = 0;
+    return s;
 }
 
 namespace {
@@ -886,7 +1100,7 @@ namespace {
 // A world point (game units) on the HUD panel by the eyes: false where it is not in front of them; x, y the panel's
 // pixels (y down; may be off the panel). `dir_*` the point's direction in the panel's axes (for the edge arrows).
 // (0.6.2: a cutscene around him has the panel in the room's axes: the hook mapped it with the cutscene's basis)
-const CamPlan::Hud& hud_now() { return g_plan.at_game_camera ? g_hud_mapped : g_plan.hud; }
+const CamPlan::Hud& hud_now() { return g_cine_now ? g_hud_mapped : g_plan.hud; }
 
 bool marker_place(const float point[3], float& x, float& y, float& dir_x, float& dir_y) {
     const CamPlan::Hud& h = hud_now();
@@ -912,7 +1126,7 @@ bool marker_place(const float point[3], float& x, float& y, float& dir_x, float&
 bool markers_on() {
     const CamPlan::Hud& h = hud_now();
     return g_plan.own && !held_camera() && h.valid && g_owned.valid && g_owned.frame >= g_frame - 1 &&
-           g_owned.at_game_camera == g_plan.at_game_camera && h.screen_w > 0 && h.screen_h > 0 && h.half_w > 0 &&
+           g_owned.at_game_camera == g_cine_now && h.screen_w > 0 && h.screen_h > 0 && h.half_w > 0 &&
            h.half_h > 0;
 }
 
@@ -1015,6 +1229,13 @@ void engine_camera_after_step() {
         flags |= kNodeVisible;
         write_bytes(icon + 0xf4, &flags, 4);
     }
+    for (int i = 0; i < g_web_node_count; i++) {  // 0.6.10: and the nodes of its web lines
+        std::uint32_t flags = 0;
+        if (!rd(g_web_nodes[i] + 0xf4, &flags, 4)) continue;
+        flags |= kNodeVisible;
+        write_bytes(g_web_nodes[i] + 0xf4, &flags, 4);
+    }
+    g_web_node_count = 0;
     if (g_arrow_hidden != 0) {
         std::uint8_t hidden = 1;
         if (rd(g_arrow_hidden + 0x2f1, &hidden, 1) && hidden == 1) {

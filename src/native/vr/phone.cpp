@@ -38,6 +38,7 @@ struct Rgb {
 // Colours (an original look, as the GameCube port's: a graphite metal frame, black glass, a dark glass back with a red
 // web emblem).
 constexpr Rgb kMetal{0.50f, 0.52f, 0.58f};
+constexpr Rgb kButton{0.36f, 0.38f, 0.43f};
 constexpr Rgb kFrontGlass{0.025f, 0.027f, 0.035f};
 constexpr Rgb kBackTop{0.20f, 0.22f, 0.27f};
 constexpr Rgb kBackBottom{0.08f, 0.09f, 0.12f};
@@ -163,69 +164,76 @@ void disc(Mesh& m, float cx, float cy, float z, float nz, float r0, float r1, in
 
 PhoneSpec phone_spec(float length, float aspect) {
     PhoneSpec s;
-    aspect = std::isfinite(aspect) ? std::clamp(aspect, 1.0f, 2.6f) : 16.0f / 9.0f;
-    s.length = std::isfinite(length) ? std::clamp(length, 0.08f, 0.60f) : 0.17f;
-    s.height = s.length * 0.47f;
+    constexpr float kScreen = static_cast<float>(kPhoneScreenW) / static_cast<float>(kPhoneScreenH);
+    aspect = std::isfinite(aspect) ? std::clamp(aspect, 0.40f, 0.75f) : kScreen;
+    s.length = std::isfinite(length) ? std::clamp(length, 0.10f, 0.40f) : 0.16f;
+    s.width = s.length * 0.48f;
     s.thickness = std::clamp(s.length * 0.05f, 0.007f, 0.012f);
-    s.corner = s.height * 0.125f;
+    s.corner = s.width * 0.145f;
     s.chamfer = s.thickness * 0.28f;
-    s.bezel = s.height * 0.024f;
-    // the glass inside the chamfer and the bezel; the picture as tall as it, clear of the glass's round corners
-    const float glass_w = s.length - 2.0f * (s.chamfer + s.bezel);
-    const float glass_h = s.height - 2.0f * (s.chamfer + s.bezel);
-    s.screen_h = glass_h;
-    s.screen_w = s.screen_h * aspect;
-    const float room = glass_w - 2.0f * std::max(0.0f, s.corner - s.chamfer);
-    if (s.screen_w > room) {
-        s.screen_w = room;
-        s.screen_h = s.screen_w / aspect;
+    s.bezel = s.width * 0.018f;
+    // the glass inside the chamfer and the bezel; the picture as wide as it, clear of the glass's round corners
+    const float glass_w = s.width - 2.0f * (s.chamfer + s.bezel);
+    const float glass_h = s.length - 2.0f * (s.chamfer + s.bezel);
+    s.screen_w = glass_w;
+    s.screen_h = s.screen_w / aspect;
+    const float room = glass_h - 2.0f * s.width * 0.042f;  // (the front camera and the speaker over it)
+    if (s.screen_h > room) {
+        s.screen_h = room;
+        s.screen_w = s.screen_h * aspect;
     }
     return s;
 }
 
-int build_phone_mesh(const PhoneSpec& s, bool left, std::vector<PhoneVertex>& out) {
+int build_phone_mesh(const PhoneSpec& s, std::vector<PhoneVertex>& out) {
     out.clear();
     Mesh m{out};
-    const float a = s.length * 0.5f, b = s.height * 0.5f, t = s.thickness * 0.5f, e = s.chamfer;
-    const float far_end = left ? 1.0f : -1.0f;  // the end away from the holding hand: the cameras there
+    const float a = s.width * 0.5f, b = s.length * 0.5f, t = s.thickness * 0.5f, e = s.chamfer;
     const Outline body = rounded(0, 0, a, b, s.corner, 8);
-    const float H = s.height;
+    const float W = s.width;
 
     // 1. the back (seen from behind) and what is on it
     face(m, body, e, -t, -1, kBackTop, kBackBottom, -b, b, kGlass);
     {
-        const float R = H * 0.17f, w = H * 0.012f, z = -t - 0.00008f;
-        disc(m, 0, 0, z, -1, R - w, R, 40, kEmblem, kPaint);
-        disc(m, 0, 0, z, -1, R * 0.63f - w * 0.8f, R * 0.63f, 8, kEmblem, kPaint);
-        disc(m, 0, 0, z, -1, R * 0.33f - w * 0.8f, R * 0.33f, 8, kEmblem, kPaint);
+        // the web emblem, in the middle of the back
+        const float R = W * 0.19f, w = W * 0.013f, z = -t - 0.00008f, cy = -b * 0.04f;
+        disc(m, 0, cy, z, -1, R - w, R, 40, kEmblem, kPaint);
+        disc(m, 0, cy, z, -1, R * 0.63f - w * 0.8f, R * 0.63f, 8, kEmblem, kPaint);
+        disc(m, 0, cy, z, -1, R * 0.33f - w * 0.8f, R * 0.33f, 8, kEmblem, kPaint);
         for (int i = 0; i < 8; i++) {
             const float an = static_cast<float>(i) * kPi / 4.0f + kPi / 8.0f;
             const float c = std::cos(an), sn = std::sin(an), hw = w * 0.4f;
             const Vec3 n{0, 0, -1};
-            const Vec3 p0{c * R * 0.05f - sn * hw, sn * R * 0.05f + c * hw, z}, p1{c * R * 0.05f + sn * hw, sn * R * 0.05f - c * hw, z};
-            const Vec3 p2{c * R + sn * hw, sn * R - c * hw, z}, p3{c * R - sn * hw, sn * R + c * hw, z};
+            const Vec3 p0{c * R * 0.05f - sn * hw, cy + sn * R * 0.05f + c * hw, z};
+            const Vec3 p1{c * R * 0.05f + sn * hw, cy + sn * R * 0.05f - c * hw, z};
+            const Vec3 p2{c * R + sn * hw, cy + sn * R - c * hw, z}, p3{c * R - sn * hw, cy + sn * R + c * hw, z};
             m.quad(m.v(p0, n, kEmblem, kPaint), m.v(p1, n, kEmblem, kPaint), m.v(p2, n, kEmblem, kPaint),
                    m.v(p3, n, kEmblem, kPaint));
         }
     }
     {
-        // the camera module: raised 1.2 mm at the top of the far end, two lenses side by side, the flash beside it
-        const float mw = H * 0.55f, mh = H * 0.34f, margin = H * 0.07f;
-        const float cx = far_end * (a - margin - mw * 0.5f), cy = b - margin - mh * 0.5f;
+        // the camera module: raised 1.2 mm, at the top left seen from behind (+x), two lenses one over the other, the
+        // flash and a microphone beside them
+        const float mw = W * 0.46f, mh = W * 0.50f, margin = W * 0.065f;
+        const float cx = a - margin - mw * 0.5f, cy = b - margin - mh * 0.5f;
         const float top = -t - 0.0012f;
-        const Outline mod = rounded(cx, cy, mw * 0.5f, mh * 0.5f, mh * 0.3f, 6);
+        const Outline mod = rounded(cx, cy, mw * 0.5f, mh * 0.5f, mw * 0.28f, 6);
         band(m, mod, -t, top, kModuleSide, kMetalKind);
         face(m, mod, 0, top, -1, kModule, kModule, cy - mh, cy + mh, kGlass);
+        const float lr = W * 0.098f, lx = cx + mw * 0.5f - lr - W * 0.035f;
         for (int k = -1; k <= 1; k += 2) {
-            const float lx = cx + static_cast<float>(k) * mw * 0.25f, lr = mh * 0.33f;
-            disc(m, lx, cy, top - 0.0002f, -1, lr * 0.72f, lr, 28, kLensRing, kMetalKind);
-            disc(m, lx, cy, top - 0.0003f, -1, 0, lr * 0.72f, 28, kLensGlass, kGlass);
-            disc(m, lx - lr * 0.22f, cy + lr * 0.25f, top - 0.0004f, -1, 0, lr * 0.16f, 12, kLensShine, kPaint);
+            const float ly = cy + static_cast<float>(k) * mh * 0.235f;
+            disc(m, lx, ly, top - 0.0002f, -1, lr * 0.76f, lr, 28, kLensRing, kMetalKind);
+            disc(m, lx, ly, top - 0.0003f, -1, 0, lr * 0.76f, 28, kLensGlass, kGlass);
+            disc(m, lx + lr * 0.22f, ly + lr * 0.25f, top - 0.0004f, -1, 0, lr * 0.16f, 12, kLensShine, kPaint);
         }
-        disc(m, cx - far_end * (mw * 0.5f + H * 0.07f), cy, -t - 0.0001f, -1, 0, H * 0.035f, 16, kFlash, kPaint);
+        const float sx = cx - mw * 0.5f + W * 0.075f;
+        disc(m, sx, cy + mh * 0.235f, top - 0.0001f, -1, 0, W * 0.034f, 18, kFlash, kPaint);
+        disc(m, sx, cy - mh * 0.235f, top - 0.0001f, -1, 0, W * 0.010f, 10, kFrontCamHole, kPaint);
     }
 
-    // 2. the metal frame round the side, rounded into both faces
+    // 2. the metal frame round the side, rounded into both faces, then the buttons on it: the power button on the right,
+    // the two of the volume on the left (seen from the glass), 0.5 mm out of the frame
     {
         const int count = static_cast<int>(body.x.size());
         const float in[4] = {e, 0, 0, e};
@@ -243,9 +251,27 @@ int build_phone_mesh(const PhoneSpec& s, bool left, std::vector<PhoneVertex>& ou
                 m.quad(at(i, r), at(j, r), at(j, r + 1), at(i, r + 1));
             }
         }
+        const auto button = [&](float side, float y0, float y1) {
+            const float x0 = side * a, x1 = side * (a + 0.0005f), hz = (t - e) * 0.62f;
+            const Vec3 nx{side, 0, 0};
+            m.quad(m.v({x1, y0, -hz}, nx, kButton, kMetalKind), m.v({x1, y1, -hz}, nx, kButton, kMetalKind),
+                   m.v({x1, y1, hz}, nx, kButton, kMetalKind), m.v({x1, y0, hz}, nx, kButton, kMetalKind));
+            for (int k = -1; k <= 1; k += 2) {
+                const float s1 = static_cast<float>(k);
+                const Vec3 ny{0, s1, 0}, nz{0, 0, s1};
+                const float y = k < 0 ? y0 : y1, z = s1 * hz;
+                m.quad(m.v({x0, y, -hz}, ny, kButton, kMetalKind), m.v({x1, y, -hz}, ny, kButton, kMetalKind),
+                       m.v({x1, y, hz}, ny, kButton, kMetalKind), m.v({x0, y, hz}, ny, kButton, kMetalKind));
+                m.quad(m.v({x0, y0, z}, nz, kButton, kMetalKind), m.v({x1, y0, z}, nz, kButton, kMetalKind),
+                       m.v({x1, y1, z}, nz, kButton, kMetalKind), m.v({x0, y1, z}, nz, kButton, kMetalKind));
+            }
+        };
+        button(1, b * 0.30f, b * 0.52f);
+        button(-1, b * 0.40f, b * 0.55f);
+        button(-1, b * 0.20f, b * 0.35f);
     }
 
-    // 3. the front glass, then the picture on it and the front camera in the bar at the far end
+    // 3. the front glass, then the picture on it, and over the picture the front camera and the speaker's slit
     face(m, body, e, t, 1, kFrontGlass, kFrontGlass, -b, b, kGlass);
     {
         const float sw = s.screen_w * 0.5f, sh = s.screen_h * 0.5f, z = t + 0.00015f;
@@ -253,33 +279,97 @@ int build_phone_mesh(const PhoneSpec& s, bool left, std::vector<PhoneVertex>& ou
         const Rgb white{1, 1, 1};
         m.quad(m.v({-sw, sh, z}, n, white, kScreen, 0, 0), m.v({sw, sh, z}, n, white, kScreen, 1, 0),
                m.v({sw, -sh, z}, n, white, kScreen, 1, 1), m.v({-sw, -sh, z}, n, white, kScreen, 0, 1));
-        const float bar_mid = (sw + (a - e - s.bezel)) * 0.5f;
-        const float cr = H * 0.028f;
-        disc(m, far_end * bar_mid, 0, t + 0.0001f, 1, cr * 0.6f, cr, 20, kFrontCamRing, kGlass);
-        disc(m, far_end * bar_mid, 0, t + 0.0001f, 1, 0, cr * 0.6f, 20, kFrontCamHole, kGlass);
+        const float bar = (b - e) - sh, bar_mid = sh + bar * 0.46f, cr = std::min(bar * 0.30f, W * 0.022f);
+        disc(m, 0, bar_mid, t + 0.0001f, 1, cr * 0.6f, cr, 20, kFrontCamRing, kGlass);
+        disc(m, 0, bar_mid, t + 0.0001f, 1, 0, cr * 0.6f, 20, kFrontCamHole, kGlass);
+        const float gx0 = cr + W * 0.030f, gx1 = gx0 + W * 0.16f, gh = cr * 0.35f;
+        const Outline slit = rounded((gx0 + gx1) * 0.5f, bar_mid, (gx1 - gx0) * 0.5f, gh, gh, 4);
+        face(m, slit, 0, t + 0.0001f, 1, kFrontCamRing, kFrontCamRing, bar_mid - gh, bar_mid + gh, kPaint);
     }
     return m.tris;
 }
 
-Pose phone_hold_pose(const Pose& grip, bool left, const PhoneSpec& s, float tilt_deg) {
-    const float tilt = std::clamp(std::isfinite(tilt_deg) ? tilt_deg : 30.0f, 0.0f, 80.0f) * kPi / 180.0f;
-    // in the grip's frame (the GameCube port's LocalPose): a turn of tilt - 90 degrees about X, so its up runs forward
-    // along the fist, raised by the tilt, and its glass looks up out of the top of the fist toward the eyes
-    const float turn = tilt - 0.5f * kPi;
-    const Quat local{std::sin(turn * 0.5f), 0, 0, std::cos(turn * 0.5f)};
-    const Vec3 up = quest::rotate(local, {0, 1, 0});
-    const Vec3 out = quest::rotate(local, {0, 0, 1});
-    const float inward = left ? 1.0f : -1.0f;  // toward the body's middle: +X for the left hand
-    // its near edge on the top of the fist (the GameCube port's base: 4 cm up, 1.5 cm back), the glass's plane there; the
-    // hand holds its end: the middle 30 % of its length in from the hand
-    const Vec3 base{inward * s.length * 0.30f, 0.04f, 0.015f};
-    const Vec3 centre = base + up * (s.height * 0.5f) - out * (s.thickness * 0.5f);
-    return Pose{grip.position + quest::rotate(grip.orientation, centre), grip.orientation * local};
+namespace {
+
+// The phone's axes in the RIGHT hand's grip: its up from the thumb's side (-Z), its glass out of the palm (-X), then
+// rolled about its length toward the wrist (+Y), turned in the glass's plane toward the fingers (-Y), pitched back.
+struct HoldAxes {
+    Vec3 x, y, z;
+};
+HoldAxes hold_axes() {
+    constexpr float kRoll = 38.0f, kTurn = 32.0f, kPitch = 24.0f, kDeg = kPi / 180.0f;
+    const Vec3 up{0, 0, -1};
+    const Vec3 n{-std::cos(kRoll * kDeg), std::sin(kRoll * kDeg), 0};
+    const Vec3 right = cross3(up, n);
+    const Vec3 up1 = up * std::cos(kTurn * kDeg) - right * std::sin(kTurn * kDeg);
+    const Vec3 y = unit(up1 * std::cos(kPitch * kDeg) - n * std::sin(kPitch * kDeg));
+    const Vec3 z = unit(n * std::cos(kPitch * kDeg) + up1 * std::sin(kPitch * kDeg));
+    return {cross3(y, z), y, z};
+}
+
+Quat quat_of(Vec3 x, Vec3 y, Vec3 z) {  // the turn whose columns are these (right-handed, unit)
+    const float t = x.x + y.y + z.z;
+    Quat q;
+    if (t > 0) {
+        const float s = std::sqrt(t + 1.0f) * 2.0f;
+        q = {(y.z - z.y) / s, (z.x - x.z) / s, (x.y - y.x) / s, 0.25f * s};
+    } else if (x.x > y.y && x.x > z.z) {
+        const float s = std::sqrt(1.0f + x.x - y.y - z.z) * 2.0f;
+        q = {0.25f * s, (y.x + x.y) / s, (z.x + x.z) / s, (y.z - z.y) / s};
+    } else if (y.y > z.z) {
+        const float s = std::sqrt(1.0f + y.y - x.x - z.z) * 2.0f;
+        q = {(y.x + x.y) / s, 0.25f * s, (z.y + y.z) / s, (z.x - x.z) / s};
+    } else {
+        const float s = std::sqrt(1.0f + z.z - x.x - y.y) * 2.0f;
+        q = {(z.x + x.z) / s, (z.y + y.z) / s, 0.25f * s, (x.y - y.x) / s};
+    }
+    return q;
+}
+
+}  // namespace
+
+Pose phone_hold_pose(const Pose& grip, bool left, const PhoneSpec& s) {
+    const HoldAxes h = hold_axes();
+    // where the hand takes it: the middle of his palm (right grip: 1.7 cm in, 1.6 cm toward the wrist's side of the
+    // knuckles) at the near edge, 3.7 mm outside of it and as much behind its back's plane as clears his palm, a fifth of
+    // the length under the middle: so any size sits in the palm by its near edge and grows toward the fingers
+    const Vec3 palm{0.017f, -0.016f, 0.0f};
+    const Vec3 c = palm - h.x * (s.width * 0.5f + 0.0037f) + h.y * (s.length * 0.215f) + h.z * (s.thickness * 0.5f + 0.0038f);
+    const float m = left ? -1.0f : 1.0f;  // the left hand is the right one mirrored across the grip's YZ plane
+    const Vec3 y{h.y.x * m, h.y.y, h.y.z}, z{h.z.x * m, h.z.y, h.z.z};
+    const Quat local = quat_of(cross3(y, z), y, z);
+    return Pose{grip.position + quest::rotate(grip.orientation, Vec3{c.x * m, c.y, c.z}), grip.orientation * local};
+}
+
+void phone_hold_curls(const PhoneSpec& s, float curl[5]) {
+    // worked out with his own fingers (finger_points) closing on each phone in phone_hold_pose until they rest on it,
+    // nothing through its body (tests/phone_test.cpp checks them): {the long side, thumb, first, middle, ring, little}
+    static constexpr float kTable[][6] = {
+        {0.10f, 0.06f, 0.41f, 0.70f, 0.74f, 0.79f},  {0.12f, -0.04f, 0.32f, 0.56f, 0.65f, 0.72f},
+        {0.14f, -0.10f, 0.27f, 0.46f, 0.56f, 0.62f}, {0.15f, -0.10f, 0.25f, 0.42f, 0.52f, 0.57f},
+        {0.16f, -0.10f, 0.23f, 0.38f, 0.47f, 0.53f}, {0.17f, -0.10f, 0.23f, 0.35f, 0.43f, 0.48f},
+        {0.18f, -0.10f, 0.23f, 0.33f, 0.40f, 0.44f}, {0.20f, -0.10f, 0.23f, 0.29f, 0.35f, 0.38f},
+        {0.22f, -0.10f, 0.23f, 0.29f, 0.33f, 0.35f}, {0.40f, -0.10f, 0.23f, 0.29f, 0.33f, 0.35f},
+    };
+    constexpr int kRows = static_cast<int>(sizeof kTable / sizeof kTable[0]);
+    int i = 0;
+    while (i < kRows - 2 && s.length > kTable[i + 1][0]) i++;
+    const float t = std::clamp((s.length - kTable[i][0]) / (kTable[i + 1][0] - kTable[i][0]), 0.0f, 1.0f);
+    for (int f = 0; f < 5; f++) curl[f] = kTable[i][f + 1] + (kTable[i + 1][f + 1] - kTable[i][f + 1]) * t;
 }
 
 Pose phone_glass_pose(const Pose& phone, const PhoneSpec& s) {
     return Pose{phone.position + quest::rotate(phone.orientation, Vec3{0, 0, s.thickness * 0.5f + 0.00015f}),
                 phone.orientation};
+}
+
+Pose phone_game_pose(const Pose& phone, const PhoneSpec& s, float width, float aspect) {
+    const float height = width / std::max(0.1f, aspect);
+    const float lean = kPhoneGameLean * kPi / 180.0f;  // about the picture's own lower edge, its top toward the eyes
+    const Quat turn{std::sin(lean * 0.5f), 0, 0, std::cos(lean * 0.5f)};
+    const Vec3 edge{0, s.length * 0.5f + kPhoneGameGap, s.thickness * 0.5f};
+    const Vec3 middle = edge + quest::rotate(turn, Vec3{0, height * 0.5f, 0});
+    return Pose{phone.position + quest::rotate(phone.orientation, middle), phone.orientation * turn};
 }
 
 bool phone_looked_at(const Pose& phone, const Pose& head, float deg, float reach, float cone) {
@@ -304,10 +394,161 @@ PhoneTouch phone_touch(const Pose& glass, const PhoneSpec& s, Vec3 tip, bool was
     t.depth = l.z;
     t.u = std::clamp(u, 0.0f, 1.0f);
     t.v = std::clamp(v, 0.0f, 1.0f);
-    const bool on_picture = u > -0.05f && u < 1.05f && v > -0.05f && v < 1.05f;
-    t.over = on_picture && l.z < kPhoneTouchNear && l.z > -kPhoneTouchThrough;
+    // (held down, it may slide a little off the picture and sink deeper: still the same touch)
+    const float side = was_down ? 0.15f : 0.05f, through = was_down ? kPhoneTouchDeep : kPhoneTouchThrough;
+    const bool on_picture = u > -side && u < 1.0f + side && v > -side && v < 1.0f + side;
+    t.over = on_picture && l.z < kPhoneTouchNear && l.z > -through;
     t.down = t.over && l.z < (was_down ? kPhoneTouchOff : kPhoneTouchOn);
     return t;
+}
+
+PhoneTouch phone_touch(const Pose& glass, const PhoneSpec& s, Vec3 tip, bool was_down, const Vec3* prev, float curl) {
+    PhoneTouch t = phone_touch(glass, s, tip, was_down);
+    if (was_down) return t;  // (held: as ever)
+    // a finger curled (the trigger squeezed), a fist or the palm: no touch begins (the pointer's trigger is the press then)
+    if (!(curl <= kPhoneFingerCurl)) {
+        t.down = false;
+        return t;
+    }
+    if (t.down || prev == nullptr || !std::isfinite(prev->x + prev->y + prev->z) || s.screen_w <= 0 || s.screen_h <= 0) return t;
+    // swept: in front of the glass last frame, past it now (more than kPhoneTouchThrough in one frame: a quick poke)
+    const Quat inv = quest::conjugate(glass.orientation);
+    const Vec3 a = quest::rotate(inv, *prev - glass.position), b = quest::rotate(inv, tip - glass.position);
+    if (!(a.z >= kPhoneTouchOn) || !(b.z < 0.0f) || !(a.z - b.z > 1e-5f)) return t;
+    const float k = a.z / (a.z - b.z);
+    const float x = a.x + (b.x - a.x) * k, y = a.y + (b.y - a.y) * k;
+    const float u = x / s.screen_w + 0.5f, v = 0.5f - y / s.screen_h;
+    if (!(u > -0.05f && u < 1.05f && v > -0.05f && v < 1.05f)) return t;
+    t.over = t.down = true;
+    t.u = std::clamp(u, 0.0f, 1.0f);
+    t.v = std::clamp(v, 0.0f, 1.0f);
+    t.depth = b.z;
+    return t;
+}
+
+float PhoneFingerStop::step(const Pose& glass, const PhoneSpec& s, Vec3 tip) {
+    const Vec3 l = quest::rotate(quest::conjugate(glass.orientation), tip - glass.position);
+    if (!std::isfinite(l.x + l.y + l.z) || s.screen_w <= 0 || s.screen_h <= 0) {
+        front = false;
+        return 0.0f;
+    }
+    const bool face = std::fabs(l.x) < s.screen_w * 0.5f + 0.01f && std::fabs(l.y) < s.screen_h * 0.5f + 0.01f;
+    if (!face) {
+        front = false;
+        return 0.0f;
+    }
+    if (l.z >= 0.0f) {
+        front = true;
+        return 0.0f;
+    }
+    if (!front || l.z < -kPhoneTouchDeep) {
+        front = false;
+        return 0.0f;
+    }
+    return -l.z;
+}
+
+Pose phone_back_lens(const Pose& phone, const PhoneSpec& s) {
+    // (the lenses top left seen from behind: the phone's own -x, +y; looking out of its back as the phone's own view does)
+    const Vec3 at{-s.width * 0.5f + 0.016f, s.length * 0.5f - 0.016f, -s.thickness * 0.5f};
+    return Pose{phone.position + quest::rotate(phone.orientation, at), phone.orientation};
+}
+
+Pose phone_front_lens(const Pose& phone, const PhoneSpec& s) {
+    // the front camera in the glass's top bar, turned half round its up: it looks out of the glass, at him
+    const Vec3 at{0.0f, s.length * 0.5f - 0.0095f, s.thickness * 0.5f};
+    const Quat half{0.0f, 1.0f, 0.0f, 0.0f};
+    return Pose{phone.position + quest::rotate(phone.orientation, at), phone.orientation * half};
+}
+
+PhoneCrop phone_camera_crop(const Pose& eye, const float fov[4], int x0, int x1, int height, Vec3 look, float zoom) {
+    PhoneCrop c;
+    const int cols = x1 - x0;
+    if (cols < 16 || height < 16) return c;
+    const float tl = std::tan(fov[0]), tr = std::tan(fov[1]), tu = std::tan(fov[2]), td = std::tan(fov[3]);
+    if (!std::isfinite(tl + tr + tu + td) || !(tr > tl) || !(tu > td)) return c;
+    const float z = std::isfinite(zoom) ? std::clamp(zoom, 1.0f, 8.0f) : 1.0f;
+    c.h = std::clamp(static_cast<int>(std::lround(static_cast<float>(height) * 0.6f / z)), 16, height);
+    c.w = c.h * 9 / 16;
+    if (c.w > cols) {
+        c.w = cols;
+        c.h = std::min(height, cols * 16 / 9);
+    }
+    // where the lens looks, in the picture (the middle when it looks away from it)
+    float px = static_cast<float>(x0) + static_cast<float>(cols) * 0.5f, py = static_cast<float>(height) * 0.5f;
+    const Vec3 l = quest::rotate(quest::conjugate(eye.orientation), look);
+    if (std::isfinite(l.x + l.y + l.z) && l.z < -0.2f * quest::length(l)) {
+        const float tx = l.x / -l.z, ty = l.y / -l.z;
+        px = static_cast<float>(x0) + (tx - tl) / (tr - tl) * static_cast<float>(cols);
+        py = (ty - td) / (tu - td) * static_cast<float>(height);
+    }
+    const auto clampi = [](float v, int lo, int hi) {
+        if (!std::isfinite(v)) return lo;
+        return std::clamp(static_cast<int>(std::lround(v)), lo, std::max(lo, hi));
+    };
+    c.x = clampi(px - static_cast<float>(c.w) * 0.5f, x0, x1 - c.w);
+    c.y = clampi(py - static_cast<float>(c.h) * 0.5f, 0, height - c.h);
+    c.valid = true;
+    return c;
+}
+
+void phone_direction_rows(const Mat4& clip, const Mat4& view, double out[9]) {
+    for (int r = 0; r < 3; r++) {
+        const int row = r == 2 ? 3 : r;
+        for (int c = 0; c < 3; c++) {
+            double s = 0;
+            for (int j = 0; j < 3; j++) s += static_cast<double>(clip.at(row, j)) * static_cast<double>(view.at(j, c));
+            out[r * 3 + c] = s;
+        }
+    }
+}
+
+bool phone_backdrop_turn(const double lens[9], const double back[9], float out[9], float middle[2], bool& in_front) {
+    const double* a = lens;
+    const double c0 = a[4] * a[8] - a[5] * a[7], c1 = a[5] * a[6] - a[3] * a[8], c2 = a[3] * a[7] - a[4] * a[6];
+    const double det = a[0] * c0 + a[1] * c1 + a[2] * c2;
+    if (!std::isfinite(det) || !(std::fabs(det) > 1e-30)) return false;
+    const double k = 1.0 / det;
+    const double inv[9] = {c0 * k, (a[2] * a[7] - a[1] * a[8]) * k, (a[1] * a[5] - a[2] * a[4]) * k,
+                           c1 * k, (a[0] * a[8] - a[2] * a[6]) * k, (a[2] * a[3] - a[0] * a[5]) * k,
+                           c2 * k, (a[1] * a[6] - a[0] * a[7]) * k, (a[0] * a[4] - a[1] * a[3]) * k};
+    double h[9];
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++) {
+            double s = 0;
+            for (int j = 0; j < 3; j++) s += back[r * 3 + j] * inv[j * 3 + c];
+            h[r * 3 + c] = s;
+        }
+    }
+    // (scaled so its largest entry is 1: the same turn, floats to spare)
+    double most = 0;
+    for (const double x : h) {
+        if (!std::isfinite(x)) return false;
+        most = std::max(most, std::fabs(x));
+    }
+    if (!(most > 0)) return false;
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++) out[c * 3 + r] = static_cast<float>(h[r * 3 + c] / most);
+    }
+    in_front = h[8] > 1e-9 * most;
+    middle[0] = in_front ? static_cast<float>(h[2] / h[8]) : 0.0f;
+    middle[1] = in_front ? static_cast<float>(h[5] / h[8]) : 0.0f;
+    return true;
+}
+
+PhoneCrop phone_middle_crop(int width, int height) {
+    PhoneCrop c;
+    if (width < 16 || height < 16) return c;
+    c.h = height;
+    c.w = height * 9 / 16;
+    if (c.w > width) {
+        c.w = width;
+        c.h = std::min(height, width * 16 / 9);
+    }
+    c.x = (width - c.w) / 2;
+    c.y = (height - c.h) / 2;
+    c.valid = true;
+    return c;
 }
 
 int StickNav::step(float x, float y, double now) {
@@ -376,10 +617,11 @@ precision highp float;
 uniform highp sampler2D u_depth;
 uniform sampler2D u_screen;  // the phone's screen (Java's picture, premultiplied, its top row first)
 uniform sampler2D u_cam;     // the camera's picture (upright as GL keeps it: its first row the bottom)
-uniform int u_mode;     // 0 dark (the game's picture is its own layer over it), 1 the phone's screen
+uniform int u_mode;     // 0 dark, 1 the phone's screen
 uniform int u_cam_on;
+uniform vec4 u_cam_at;   // its place on the screen: left, top, width, height (0..1 from the top left); width < 0: mirrored
 uniform float u_glow;
-uniform int u_hide;
+uniform int u_hide;     // 1: behind what the game drew nearer, left out; 2 (0.6.10, only to count): nothing but that part
 uniform vec4 u_rows;    // p22, p23, p32, p33
 uniform vec4 u_view;    // forward, scale, 1 / width, 1 / height
 uniform vec2 u_turn;
@@ -393,14 +635,16 @@ in float v_ahead;
 out vec4 o;
 void main() {
     if (u_hide != 0) {  // behind what the game drew nearer (his fingers round it): as the web strands
+        bool behind = false;
         vec2 uv = gl_FragCoord.xy * u_view.zw;
         uv = mix(uv, 1.0 - uv, u_turn);
         float ndc = textureLod(u_depth, uv, 0.0).r * 2.0 - 1.0;
         float den = ndc * u_rows.z - u_rows.x;
         if (abs(den) > 1e-9) {
             float far = u_view.x * (u_rows.y - ndc * u_rows.w) / den / u_view.y;
-            if (far > 0.0 && v_ahead > far + 0.006 + 0.004 * far) discard;
+            behind = far > 0.0 && v_ahead > far + 0.006 + 0.004 * far;
         }
+        if (behind != (u_hide == 2)) discard;
     }
     vec3 v = normalize(v_to_eye);
     vec3 n = normalize(v_n);
@@ -409,8 +653,10 @@ void main() {
         vec3 c = vec3(0.012, 0.012, 0.016);
         if (u_mode == 1) {
             // the phone's screen over the camera's picture (where the screen is clear), lit by itself
-            vec4 ui = texture(u_screen, v_uv);
-            vec3 under = u_cam_on != 0 ? texture(u_cam, vec2(v_uv.x, 1.0 - v_uv.y)).rgb : vec3(0.0);
+            vec4 ui = texture(u_screen, v_uv, -0.6);  // (a sharper level: its text is small at arm's length)
+            vec2 at = (v_uv - u_cam_at.xy) / vec2(abs(u_cam_at.z), u_cam_at.w);
+            bool seen = u_cam_on != 0 && at.y >= 0.0 && at.y <= 1.0;
+            vec3 under = seen ? texture(u_cam, vec2(u_cam_at.z < 0.0 ? 1.0 - at.x : at.x, 1.0 - at.y)).rgb : vec3(0.0);
             c = (under * (1.0 - ui.a) + ui.rgb) * u_glow;
         }
         float sheen = pow(max(dot(n, h), 0.0), 90.0) * 0.10;
@@ -456,6 +702,45 @@ void main() {
     vec2 uv = vec2((t.x - u_sfov.x) / (u_sfov.y - u_sfov.x), (t.y - u_sfov.w) / (u_sfov.z - u_sfov.w));
     vec2 edge = smoothstep(vec2(-0.02), vec2(0.0), uv) * smoothstep(vec2(1.02), vec2(1.0), uv);
     o = vec4(texture(u_snap, clamp(uv, 0.0, 1.0)).rgb * edge.x * edge.y, 1.0);
+}
+)";
+
+// 0.6.9 (selfie_live) the selfie's picture: four of his dots (texelFetch: his own picture twice the size each way, upright
+// by u_flip) over the world behind him (u_back turned into the lens by u_h; past its edges blurred into its mean colour).
+const char* kComposeFs = R"(#version 300 es
+precision highp float;
+uniform highp sampler2D u_him;
+uniform highp sampler2D u_him_depth;
+uniform sampler2D u_back;
+uniform mat3 u_h;       // the lens's clip x, y, 1 -> the backdrop's clip x, y, w
+uniform vec2 u_flip;    // -1: the game's clip convention is mirrored that way against the upright picture
+uniform vec2 u_out;     // the picture's size
+uniform float u_clear;  // his picture's depth where nothing of his was drawn
+uniform float u_back_on;
+uniform float u_top;    // the backdrop's last mip (its mean colour)
+out vec4 o;
+void main() {
+    vec2 at = floor(gl_FragCoord.xy);
+    vec2 src = vec2(u_flip.x < 0.0 ? u_out.x - 1.0 - at.x : at.x, u_flip.y < 0.0 ? u_out.y - 1.0 - at.y : at.y);
+    vec2 ndc = ((at + 0.5) / u_out * 2.0 - 1.0) * u_flip;
+    vec3 q = u_h * vec3(ndc, 1.0);
+    vec2 s = (q.xy / max(abs(q.z), 1e-5)) * u_flip * 0.5 + 0.5;
+    vec2 over = max(max(-s, s - 1.0), 0.0);
+    float out_by = q.z > 1e-5 ? max(over.x, over.y) : 1.0;
+    vec3 mean = textureLod(u_back, vec2(0.5), u_top).rgb;
+    vec3 edge = textureLod(u_back, clamp(s, 0.0, 1.0), min(1.0 + out_by * 24.0, u_top)).rgb;
+    vec3 seen = textureLod(u_back, clamp(s, 0.0, 1.0), 0.0).rgb;
+    vec3 back = out_by > 0.0 ? mix(edge, mean, clamp(out_by * 3.0, 0.0, 1.0)) : seen;
+    back = u_back_on > 0.5 ? back : vec3(0.36, 0.42, 0.50);
+    ivec2 b = ivec2(src) * 2;
+    vec3 sum = vec3(0.0);
+    for (int k = 0; k < 4; k++) {
+        ivec2 t = b + ivec2(k & 1, k >> 1);
+        float d = texelFetch(u_him_depth, t, 0).r;
+        vec3 c = texelFetch(u_him, t, 0).rgb;
+        sum += abs(d - u_clear) > 1e-6 ? c : back;
+    }
+    o = vec4(sum * 0.25, 1.0);
 }
 )";
 
@@ -629,10 +914,9 @@ bool PhoneRenderer::draw_world(unsigned snap, const Pose& snap_eye, const float 
 
 bool PhoneRenderer::draw_eye(const Draw& d, unsigned texture, int w, int h, const Pose& eye, const float fov[4]) {
     if (texture == 0 || w <= 0 || h <= 0 || !fov_ok(fov) || !ensure()) return false;
-    if (std::fabs(m_built_length - d.spec.length) > 1e-5f || std::fabs(m_built_screen - d.spec.screen_w) > 1e-6f ||
-        m_built_left != d.left) {
+    if (std::fabs(m_built_length - d.spec.length) > 1e-5f || std::fabs(m_built_screen - d.spec.screen_w) > 1e-6f) {
         std::vector<PhoneVertex> mesh;
-        build_phone_mesh(d.spec, d.left, mesh);
+        build_phone_mesh(d.spec, mesh);
         glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
         glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(mesh.size() * sizeof(PhoneVertex)), mesh.data(),
                      GL_STATIC_DRAW);
@@ -640,7 +924,6 @@ bool PhoneRenderer::draw_eye(const Draw& d, unsigned texture, int w, int h, cons
         m_count = static_cast<int>(mesh.size());
         m_built_length = d.spec.length;
         m_built_screen = d.spec.screen_w;
-        m_built_left = d.left;
     }
     if (m_count == 0) return false;
     const Mat4 model = model_of(d.pose), vp = view_proj(eye, fov);
@@ -672,6 +955,8 @@ bool PhoneRenderer::draw_eye(const Draw& d, unsigned texture, int w, int h, cons
     const bool camera = picture && d.camera && m_cam_valid && m_cam_tex != 0;
     glUniform1i(loc(m_prog, "u_mode"), picture ? 1 : 0);
     glUniform1i(loc(m_prog, "u_cam_on"), camera ? 1 : 0);
+    glUniform4f(loc(m_prog, "u_cam_at"), 0.0f, static_cast<float>(kPhoneCamTop) / kPhoneScreenH, d.mirror ? -1.0f : 1.0f,
+                static_cast<float>(kPhoneCamHeight) / kPhoneScreenH);
     glUniform1f(loc(m_prog, "u_glow"), std::clamp(d.glow, 0.0f, 1.5f));
     const bool hide = d.hide && d.depth != 0;
     glActiveTexture(GL_TEXTURE2);
@@ -688,7 +973,25 @@ bool PhoneRenderer::draw_eye(const Draw& d, unsigned texture, int w, int h, cons
     glUniform4f(loc(m_prog, "u_view"), d.forward, d.scale, 1.0f / static_cast<float>(w), 1.0f / static_cast<float>(h));
     glUniform2f(loc(m_prog, "u_turn"), d.flip_x ? 1.0f : 0.0f, d.flip_y ? 1.0f : 0.0f);
     glBindVertexArray(m_vao);
+    // 0.6.10 (the owner: "the phone is drawn over my hand"): now and then asked, for the log: did any of it show, and was
+    // any of it behind his hand? (The same draw once more, no colour written, only where it is hidden; the answers are
+    // taken frames later: nothing waits.)
+    const int e = d.eye == 1 ? 1 : 0;
+    hidden_answers(e);
+    const bool ask = d.ask && hide && !m_asked[e];
+    if (ask && m_ask[e][0] == 0) glGenQueries(2, m_ask[e]);
+    if (ask) glBeginQuery(GL_ANY_SAMPLES_PASSED, m_ask[e][0]);
     glDrawArrays(GL_TRIANGLES, 0, m_count);
+    if (ask) {
+        glEndQuery(GL_ANY_SAMPLES_PASSED);
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        glUniform1i(loc(m_prog, "u_hide"), 2);
+        glBeginQuery(GL_ANY_SAMPLES_PASSED, m_ask[e][1]);
+        glDrawArrays(GL_TRIANGLES, 0, m_count);
+        glEndQuery(GL_ANY_SAMPLES_PASSED);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        m_asked[e] = true;
+    }
     glBindVertexArray(0);
     glActiveTexture(GL_TEXTURE2);
     glBindTexture(GL_TEXTURE_2D, 0);
@@ -700,6 +1003,20 @@ bool PhoneRenderer::draw_eye(const Draw& d, unsigned texture, int w, int h, cons
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     m_eyes++;
     return true;
+}
+
+// 0.6.10: the last look's answers of eye `e`, once the GPU has them.
+void PhoneRenderer::hidden_answers(int e) {
+    if (!m_asked[e]) return;
+    GLuint done = 0, shown = 0, behind = 0;
+    glGetQueryObjectuiv(m_ask[e][1], GL_QUERY_RESULT_AVAILABLE, &done);
+    if (done == 0) return;
+    glGetQueryObjectuiv(m_ask[e][0], GL_QUERY_RESULT, &shown);
+    glGetQueryObjectuiv(m_ask[e][1], GL_QUERY_RESULT, &behind);
+    m_asked[e] = false;
+    m_hidden.looks[e]++;
+    m_hidden.part_hidden[e] += behind != 0 ? 1 : 0;
+    m_hidden.all_hidden[e] += behind != 0 && shown == 0 ? 1 : 0;
 }
 
 bool PhoneRenderer::set_screen(const unsigned char* rgba, int w, int h) {
@@ -739,9 +1056,9 @@ bool PhoneRenderer::set_screen(const unsigned char* rgba, int w, int h) {
     return true;
 }
 
-bool PhoneRenderer::set_camera(unsigned fbo, int w, int h) {
-    if (fbo == 0 || w <= 0 || h <= 0 || !ensure()) return false;
-    constexpr int kW = 640, kH = 360;
+bool PhoneRenderer::set_camera(unsigned fbo, const PhoneCrop& crop, bool flip_x, bool flip_y) {
+    if (fbo == 0 || !crop.valid || crop.w <= 0 || crop.h <= 0 || !ensure()) return false;
+    constexpr int kW = kPhoneCamTexW, kH = kPhoneCamTexH;
     if (m_cam_tex == 0) {
         GLuint t = 0, f = 0;
         glGenTextures(1, &t);
@@ -758,18 +1075,173 @@ bool PhoneRenderer::set_camera(unsigned fbo, int w, int h) {
         m_cam_tex = t;
         m_cam_fbo = f;
     }
-    // the middle of the game's wide picture (a phone camera's narrower view): 55 % of its width, 16:9
-    const int cw = std::max(16, w * 55 / 100);
-    const int ch = std::min(h, cw * 9 / 16);
-    const int x0 = (w - cw) / 2, y0 = (h - ch) / 2;
+    // (phone_camera_crop / phone_middle_crop chose it; a mirrored source is turned back by the blit's own ends)
+    const int sx0 = flip_x ? crop.x + crop.w : crop.x, sx1 = flip_x ? crop.x : crop.x + crop.w;
+    const int sy0 = flip_y ? crop.y + crop.h : crop.y, sy1 = flip_y ? crop.y : crop.y + crop.h;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_cam_fbo);
     glDisable(GL_SCISSOR_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glBlitFramebuffer(x0, y0, x0 + cw, y0 + ch, 0, 0, kW, kH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    glBlitFramebuffer(sx0, sy0, sx1, sy1, 0, 0, kW, kH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     m_cam_valid = true;
     m_cameras++;
+    return true;
+}
+
+bool PhoneRenderer::set_backdrop(unsigned fbo, int w, int h) {
+    if (fbo == 0 || w <= 0 || h <= 0 || !ensure()) return false;
+    while (glGetError() != GL_NO_ERROR) {
+    }
+    constexpr int kS = kPhoneBackSize;
+    if (m_back_tex == 0) {
+        int levels = 1;
+        while ((kS >> levels) > 0) levels++;
+        GLuint t = 0, f = 0;
+        glGenTextures(1, &t);
+        glBindTexture(GL_TEXTURE_2D, t);
+        glTexStorage2D(GL_TEXTURE_2D, levels, GL_RGBA8, kS, kS);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glGenFramebuffers(1, &f);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, f);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0);
+        m_back_tex = t;
+        m_back_fbo = f;
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_back_fbo);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glBlitFramebuffer(0, 0, w, h, 0, 0, kS, kS, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, m_back_tex);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    m_back_valid = glGetError() == GL_NO_ERROR;
+    return m_back_valid;
+}
+
+bool PhoneRenderer::compose_selfie(unsigned him, unsigned him_depth, int him_w, int him_h, float clear_depth,
+                                   const float back[9], bool flip_x, bool flip_y) {
+    if (him == 0 || him_depth == 0 || him_w != kPhoneSelfieLiveW || him_h != kPhoneSelfieLiveH || back == nullptr ||
+        m_compose_failed || !ensure()) {
+        return false;
+    }
+    for (int i = 0; i < 9; i++) {
+        if (!std::isfinite(back[i])) return false;
+    }
+    while (glGetError() != GL_NO_ERROR) {
+    }
+    if (m_compose_prog == 0) {
+        m_compose_prog = link_two(kWorldVs, kComposeFs);
+        if (m_compose_prog == 0) {
+            LOGE("phone: 0.6.9 the live selfie's shader did not link: the selfie lens as in 0.6.8");
+            m_compose_failed = true;
+            return false;
+        }
+    }
+    if (m_cam_tex == 0) {  // (the Camera's picture: made as set_camera makes it)
+        GLuint t = 0, f = 0;
+        glGenTextures(1, &t);
+        glBindTexture(GL_TEXTURE_2D, t);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kPhoneCamTexW, kPhoneCamTexH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glGenFramebuffers(1, &f);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, f);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0);
+        m_cam_tex = t;
+        m_cam_fbo = f;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, m_cam_fbo);
+    glViewport(0, 0, kPhoneCamTexW, kPhoneCamTexH);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glUseProgram(m_compose_prog);
+    const GLuint tex[3] = {him, him_depth, m_back_valid ? m_back_tex : him};
+    const char* names[3] = {"u_him", "u_him_depth", "u_back"};
+    for (int i = 0; i < 3; i++) {
+        glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(i));
+        glBindTexture(GL_TEXTURE_2D, tex[i]);
+        glUniform1i(loc(m_compose_prog, names[i]), i);
+    }
+    int levels = 1;
+    while ((kPhoneBackSize >> levels) > 0) levels++;
+    glUniformMatrix3fv(loc(m_compose_prog, "u_h"), 1, GL_FALSE, back);
+    glUniform2f(loc(m_compose_prog, "u_flip"), flip_x ? -1.0f : 1.0f, flip_y ? -1.0f : 1.0f);
+    glUniform2f(loc(m_compose_prog, "u_out"), static_cast<float>(kPhoneCamTexW), static_cast<float>(kPhoneCamTexH));
+    glUniform1f(loc(m_compose_prog, "u_clear"), clear_depth);
+    glUniform1f(loc(m_compose_prog, "u_back_on"), m_back_valid ? 1.0f : 0.0f);
+    glUniform1f(loc(m_compose_prog, "u_top"), m_back_valid ? static_cast<float>(levels - 1) : 0.0f);
+    glBindVertexArray(m_world_vao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindVertexArray(0);
+    for (int i = 2; i >= 0; i--) {
+        glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(i));
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (glGetError() != GL_NO_ERROR) return false;
+    m_cam_valid = true;
+    m_composes++;
+    return true;
+}
+
+bool PhoneRenderer::read_photo(unsigned fbo, const PhoneCrop& crop, bool flip_x, bool flip_y,
+                               std::vector<unsigned char>& out) {
+    if (fbo == 0 || !crop.valid || crop.w <= 0 || crop.h <= 0 || !ensure()) return false;
+    constexpr int kW = kPhonePhotoW, kH = kPhonePhotoH;
+    if (m_photo_tex == 0) {
+        GLuint t = 0, f = 0;
+        glGenTextures(1, &t);
+        glBindTexture(GL_TEXTURE_2D, t);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, kW, kH);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glGenFramebuffers(1, &f);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, f);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0);
+        m_photo_tex = t;
+        m_photo_fbo = f;
+    }
+    const int sx0 = flip_x ? crop.x + crop.w : crop.x, sx1 = flip_x ? crop.x : crop.x + crop.w;
+    const int sy0 = flip_y ? crop.y + crop.h : crop.y, sy1 = flip_y ? crop.y : crop.y + crop.h;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_photo_fbo);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glBlitFramebuffer(sx0, sy0, sx1, sy1, 0, 0, kW, kH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    // read back: GL's first row is the bottom one, Java's the top
+    GLint pack = 0, align = 4;
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &align);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, m_photo_fbo);
+    const size_t row = static_cast<size_t>(kW) * 4;
+    std::vector<unsigned char> up(row * kH);
+    glReadPixels(0, 0, kW, kH, GL_RGBA, GL_UNSIGNED_BYTE, up.data());
+    const bool ok = glGetError() == GL_NO_ERROR;
+    glPixelStorei(GL_PACK_ALIGNMENT, align);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(pack));
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (!ok) return false;
+    out.resize(row * kH);
+    for (int y = 0; y < kH; y++) {
+        std::memcpy(out.data() + static_cast<size_t>(y) * row, up.data() + static_cast<size_t>(kH - 1 - y) * row, row);
+    }
+    for (size_t i = 3; i < out.size(); i += 4) out[i] = 255;  // (the picture's alpha means nothing)
+    m_photos++;
     return true;
 }
 
@@ -778,11 +1250,14 @@ void PhoneRenderer::reset() {
     m_ready = m_failed = false;
     m_prog = m_vao = m_vbo = m_fbo = 0;
     m_world_prog = m_world_vao = 0;
-    m_screen_tex = m_cam_tex = m_cam_fbo = 0;
+    m_screen_tex = m_cam_tex = m_cam_fbo = m_photo_tex = m_photo_fbo = 0;
+    m_compose_prog = m_back_tex = m_back_fbo = 0;  // 0.6.9 (selfie_live)
+    m_back_valid = m_compose_failed = false;
     m_screen_w = m_screen_h = 0;
     m_cam_valid = false;
     m_count = 0;
     m_built_length = m_built_screen = -1;
+    for (int e = 0; e < 2; e++) m_ask[e][0] = m_ask[e][1] = 0, m_asked[e] = false;  // 0.6.10
 }
 #endif
 

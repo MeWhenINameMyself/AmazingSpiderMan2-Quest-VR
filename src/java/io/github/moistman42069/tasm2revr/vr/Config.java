@@ -33,7 +33,9 @@ final class Config {
     }
 
     // The launcher and the game (":game", its VR options in the headset) each change these: read again from the file
-    // whenever the other process wrote it, never a stale copy written back over it.
+    // whenever the other process wrote it, never a stale copy written back over it. 0.6.7 (the owner's 150% in the
+    // headset): every write reads the file first (set, step, recommended, writeForGame), so a copy loaded before the
+    // other process's change (the launcher left open, the phone's settings, the VR menu) never writes the old value back.
     @SuppressWarnings("deprecation")
     private SharedPreferences revived() {
         return context.getSharedPreferences("revived", Context.MODE_MULTI_PROCESS);
@@ -79,12 +81,16 @@ final class Config {
                 revived().edit().putInt(option.key, Integer.parseInt(value)).commit();
                 return;
             default:
+                reload();  // 0.6.7: what the other process saved stays
                 vr.put(option.key, value);
                 save();
         }
     }
 
     void step(Options.Option option, int dir) throws IOException {
+        if (option.store == Options.Store.VR) {
+            reload();  // 0.6.7: the step from the value saved now
+        }
         float v;
         try {
             v = Float.parseFloat(get(option));
@@ -105,7 +111,7 @@ final class Config {
 
     void recommended(String page) throws IOException {
         for (Options.Option o : Options.ALL) {
-            if (o.page.equals(page)) {
+            if (o.page.equals(page) && !Options.personal(o)) {  // 0.6.9: the measured body and the setup stay
                 set(o, o.fallback);
             }
         }
@@ -117,6 +123,7 @@ final class Config {
      * (the VR side sets the game's size), and on the first start motion blur off (comfort).
      */
     void writeForGame() throws IOException {
+        reload();  // 0.6.7: what the headset's VR menu saved last stays (this copy may be from before it)
         migrateDefaults();
         for (Options.Option o : Options.ALL) {
             if (o.store == Options.Store.VR && !vr.containsKey(o.key)) {
