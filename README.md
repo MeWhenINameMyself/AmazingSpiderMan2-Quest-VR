@@ -11,7 +11,7 @@
   <img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-555?style=flat-square">
 </p>
 
-<p align=center><b>1.0.2 is the newest version, and an experimental one: 1.0.1's many new things, played on a Quest 3, with two quick fixes.<br>The launcher offers it by itself. If you want the calmer version, <a href="../../releases/tag/v1.0.0">1.0.0</a> stays up. Feedback, logs and videos are welcome.</b></p>
+<p align=center><b>1.0.2 is the newest version, and an experimental one: 1.0.1's many new things, played on a Quest 3, with two quick fixes.<br>Coming from 1.0.0 or 1.0.1, install the small update APK by hand once; from 1.0.2 on the launcher does it. If you want the calmer version, <a href="../../releases/tag/v1.0.0">1.0.0</a> stays up. Feedback, logs and videos are welcome.</b></p>
 
 <p align=center><b>Swing through Manhattan with your own hands. Look down and see his body. Fight with your own fists.</b><br>
 <sub>Unofficial fan port · standalone on Meta Quest · free, open source, logs welcome</sub></p>
@@ -93,7 +93,10 @@ or `adb` from a PC. About 3.5 GB free on the headset (the APK, and the game's da
    that a short setup asks how you play (standing or seated, your reach, your main hand) and shows the controls. The
    menus are on a big curved screen: point with either controller and pull the trigger.
 
-**Updating**: the launcher looks for a newer release itself (Play page, Updates), takes the small update APK and installs
+**Updating from 1.0.0 or 1.0.1**: install the small `-update.apk` from the [Releases](../../releases) page by hand this once: the launcher of
+those versions finds the update but cannot download it.
+
+**Updating** (from 1.0.2 on): the launcher looks for a newer release itself (Play page, Updates), takes the small update APK and installs
 it over this one; your saves and options stay. No need to uninstall first. If you ever do: every save slot is
 copied to **Download/TASM2 Quest VR** by itself, and after a fresh install **Find my saves** (Play page, Game saves)
 puts your slots back.
@@ -219,6 +222,7 @@ Each VR feature has an off switch or a choice in the options; the defaults are t
 
 - **You hear your web as you pull the trigger.** The game's sound engine played it a third of a second to a whole second late; the port
   now plays the game's own web recordings itself, at once.
+- **The launcher downloads updates itself** from this version on.
 - **No stray web from your other hand.** A dead straight web could come out of it for a moment after a zip with one hand.
 
 ## What's new in 1.0.1

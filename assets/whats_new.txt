@@ -2,6 +2,7 @@
 
 • You hear your web the moment you pull the trigger. The game's sound engine played it a third of a second to a whole second late; now the port plays the game's own web recordings itself, right as you shoot, zip or tap a web in a fight. It follows the game's own effects volume.
 • The stray straight web is gone. After a zip with one hand, a dead straight web could come out of the other hand for a moment, though that hand had shot nothing.
+• The launcher can download updates by itself now. Until this version it found them but could not fetch them ("Trust anchor for certification path not found"), so this one update has to be installed by hand.
 • The log tells a fight in full: every move by its name, your combos, the signs you answered or missed, and one line that sums the fight up. Fights themselves are untouched.
 • Everything else is 1.0.1 as it was; its news follows.
 

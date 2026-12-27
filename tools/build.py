@@ -155,7 +155,23 @@ GAME_ACTIVITY_VR = f""" android:process=":game" android:taskAffinity="{NEW_PKG}.
         </activity>"""
 
 
+# 1.0.2: Revived's app trusts api.github.com alone (its own version check). The launcher's updater then fetches the APK from github.com,
+# which sends it on to githubusercontent.com: "Trust anchor for certification path not found" on the headset until these were named too.
+NETWORK = "res/xml/network_security_config.xml"
+NETWORK_DOMAINS = [("api.github.com", False), ("github.com", False), ("githubusercontent.com", True)]  # (UpdatePolicy.allowedUrl's)
+
+
+def patch_network(path):
+    text = path.read_text(encoding="utf8")
+    if '<domain includeSubdomains="false">api.github.com</domain>' not in text or text.count("<domain-config") != 1:
+        sys.exit("build: Revived's network security config is not as it was: look at it again")
+    rows = "".join('        <domain includeSubdomains="%s">%s</domain>\n' % (str(sub).lower(), d) for d, sub in NETWORK_DOMAINS)
+    text = re.sub(r"(?:[ \t]*<domain includeSubdomains[^\n]*\n)+", rows, text)
+    path.write_text(text, encoding="utf8")
+
+
 def patch_manifest(path, ver_name, ver_code):
+    patch_network(path.parent / NETWORK)
     text = path.read_text(encoding="utf8")
     text = text.replace(OLD_PKG, NEW_PKG)
     # versions (apktool.yml carries them too)
