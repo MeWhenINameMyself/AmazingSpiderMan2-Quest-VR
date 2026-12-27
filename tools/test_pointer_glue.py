@@ -33,7 +33,8 @@ def main():
         "POINTER": cut(src, "struct PointerHit {", "\n// 1.0.1 (item 8, vr/world_told.h FightLines)", False) +
                    cut(src, "void skip_button_lit(double now) {", end) + cut(src, "bool g_fight_ray_kept = false;", "\n") +
                    cut(src, "bool poke(JNIEnv* env, const quest::FrameInfo& fi, int hand,", end),
-        "OPTS_STATE": cut(src, "constexpr int kNavUp = 1,", "double g_start_until = 0;\n"),
+        "OPTS_STATE": cut(src, "bool g_opts_shown = false;\n", "Pose options_place(const Pose& head) {", False) + cut(src, "Pose options_place(const Pose& head) {", end) +  # (1.0.3: they stand further up)
+                      cut(src, "constexpr int kNavUp = 1,", "double g_start_until = 0;\n"),
         "OPTIONS": cut(src, "void options_close(JNIEnv* env) {", end) + cut(src, "bool options_open(JNIEnv* env, const quest::FrameInfo& fi, const char* by) {", end) +
                    cut(src, "void options_frame(JNIEnv* env,", end),
         "ASKS": cut(src, "bool boss_asks(const PadAsks& a) {", "\n"),

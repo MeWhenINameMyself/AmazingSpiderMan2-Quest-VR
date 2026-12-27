@@ -309,9 +309,30 @@ void play_told(const MotionInput& in, const MotionEvents& mev, const quest::Fram
     playlog::Heard::Web webs[16];
     for (int i = 0, n = names.webs(webs, 16); i < n; i++) {
         const double after = webs[i].at - g_web_sound_at;
-        if (after < -0.05 || after > 0.35) continue;
+        if (after < -0.05 || after > 1.2) continue;  // (1.0.3: to 1.2 s; at 0.35 the second web of his video, 0.55 to 0.97 s after, went unseen)
         s_twice++;
         if (s_cw.take(now)) LOGI("vr: 1.0.1 sound: the game's own %s %.0f ms after the port's web shot (two for one web?)", webs[i].name, after * 1000.0);
+    }
+    {   // 1.0.3: every web sound asked of the game's engine, so that one log says whether a web is heard once or twice
+        static playlog::Cap s_cd{40};
+        static long s_out = 0, s_plays = 0, s_ports = 0;
+        WebDoor door[24];
+        for (int i = 0, n = web_door(door, 24); i < n; i++) {
+            const WebDoor& d = door[i];
+            (d.left_out ? s_out : d.ours ? s_ports : s_plays)++;
+            if (!s_cd.take(now)) continue;
+            char by[24] = "";
+            if (d.clip != 0) std::snprintf(by, sizeof by, " by 0x%x", d.clip);
+            LOGI("vr: 1.0.3 web sound in the game's engine: %s at %.3f, %.2f s after the port's last web shot, asked by %s (from 0x%x%s): %s", d.name, d.at,
+                 d.at - g_web_sound_at, d.ours ? "the port" : d.clip != 0 ? (d.his ? "his own animation" : "an animation of another body") : "the game's code",
+                 d.from, by, d.left_out ? "LEFT OUT (the port has played this web)" : "PLAYS");
+        }
+        static double s_web10 = 0;
+        if (now - s_web10 > 10.0) {
+            s_web10 = now;
+            if (s_out + s_plays + s_ports > 0) LOGI("vr: 1.0.3 web sounds of the game's engine over 10 s: left out %ld, played for the game %ld, for the port %ld", s_out, s_plays, s_ports);
+            s_out = s_plays = s_ports = 0;
+        }
     }
     if (now - s_line > 10.0) {
         s_line = now;

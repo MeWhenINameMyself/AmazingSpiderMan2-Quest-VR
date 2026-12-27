@@ -146,6 +146,8 @@ struct SpaceWarpFrame {
 struct FrameInfo {
     bool should_render = false;  // the headset will show this frame
     bool recentred = false;      // the runtime moved the room (the headset's own recentre, its button held)
+    bool origin_known = false;   // 1.0.3: ... and said where its new origin is, in the old one's numbers: `origin`
+    Pose origin;
     bool focused = false;        // the app has input (the Quest's system menu takes it away)
     bool views_valid = false;
     std::int64_t display_time = 0;

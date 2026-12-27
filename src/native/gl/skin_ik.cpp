@@ -692,6 +692,14 @@ constexpr float kUpperShare = 1.25f;    // the upper arm's part of the stretch (
 // the thumb on the side of the shoulder, and the elbow's own swing takes what is past that, as people do it). Forearms wound
 // past 95 degrees: 4.6% of the arms -> 0.4%; the elbow nearer theirs too (99 of 100 within 22 cm, 25 before).
 constexpr float kHandPull = 1.5f, kThumbPull = 0.8f;
+// 1.0.3 (session 113; his 1.0.1 log: the wrist 10 to 48 cm short of the controller in fast swings, runs and punches, the hand's way right all
+// the while): the game's animation has his shoulder where the player's is not, or a punch swings the way to the hand on by more than
+// kReachTurn in one of the fight's long frames. What is left over is given at the shoulder: the whole arm goes along by it, so the hand is
+// at the controller in every frame (arms_always; off: the arm stops short, as before). His clavicle takes a part, kGiveClav cm at most.
+constexpr float kGiveClavShare = 0.35f, kGiveClav = 8.0f;
+long g_gave[2] = {0, 0}, g_gave_from = 0;  // (the log: the frames since the last line, how far)
+float g_gave_sum[2] = {0, 0}, g_gave_most[2] = {0, 0};
+float g_give_k[2] = {1, 1};  // (a hand that lost its tracking: eased out over 0.12 s, and in again)
 float g_reach_k = kStretchFirst;
 float g_reach_cal = 0;                  // 0.6.9 (menus F): the calibrated stretch this frame (Targets.span_m; 0: learned)
 bool g_reach_ok = false;                // his shoulders are where the player's are this frame: the reach may be learned
@@ -1214,6 +1222,17 @@ void solve_arm(Fr* N, const Fr* G, float sc, float dt, int side, const Hand& hd,
     g_elbow[side] = pp;
     V E, W, hinge;
     two_bone(sh, l1, l2, tw_arm, pp, 0.0f, E, W, hinge);  // (past the longest arm's reach: kept at kStraight, above)
+    V give{0, 0, 0};  // 1.0.3: how far the arm goes along with the hand
+    const bool seen = g_t.hand[g_t.mirrored ? 1 - side : side].valid;  // (`hd` is the held one while the headset has lost it)
+    g_give_k[side] += ((seen ? 1.0f : 0.0f) - g_give_k[side]) * (1.0f - std::exp(-dt / 0.12f));
+    if (!(g_give_k[side] >= 0) || (seen && g_give_k[side] > 0.98f)) g_give_k[side] = 1.0f;
+    if (g_t.arms_always && finite(W) && finite(tw)) {
+        // (none for a fist right at his own shoulder, nearer than an arm folds: that pose is as it was)
+        const float out = len(tw - sh) / (kFoldLeast * reach);
+        give = (tw - W) * (g_give_k[side] * smooth(std::clamp(out - 1.0f, 0.0f, 1.0f)));
+    }
+    g_status.give[side] = len(give) / sc;
+    if (const float cm = 100.0f * len(give) / scale(); cm > 1.0f) g_gave[side]++, g_gave_sum[side] += cm, g_gave_most[side] = std::max(g_gave_most[side], cm);
     const M3 ru = mul(basis(unit(E - sh), -hinge), s.c_upper);
     const M3 rf = mul(basis(unit(W - E), -hinge), s.c_fore);
     // the hand turned as the controller (kept as his arm carried it when the directions say nothing)
@@ -1253,7 +1272,11 @@ void solve_arm(Fr* N, const Fr* G, float sc, float dt, int side, const Hand& hd,
     g_status.twist[side] = std::fabs(tau) / kDeg;
     g_status.twist_step[side] = std::fabs(wrap(raw - tau * (2.0f / 3.0f))) / kDeg;
     const V xa{1, 0, 0};
-    N[s.upper] = {ru, sh};
+    if (const float g = len(give); g > 1e-4f) {
+        N[s.clav].p = N[s.clav].p + give * (std::min(kGiveClavShare * g, kGiveClav * sc) / g);
+        E = E + give, W = W + give;
+    }
+    N[s.upper] = {ru, sh + give};
     N[s.fore] = {rf, E};
     N[s.ft] = {mul(mul(rf, axis_angle(xa, tau * (1.0f / 3.0f))), s.rel_ft), E};
     N[s.ft1] = {mul(mul(rf, axis_angle(xa, tau * (2.0f / 3.0f))), s.rel_ft1),
@@ -2469,13 +2492,24 @@ Status status() { return g_status; }
 void begin_frame(long frame) {
     // 1.0.1 (item 37): the frame before ended in first person (the eyes' targets) with no palette of his posed: why
     if (g_t.on && g_t.hide_head && g_status.state == kFollowing && !g_main && frame != g_frame) {
-        if (g_miss_why < 0) g_status.miss_none++;
+        // (1.0.3: the nearest one's head metres away is another person's: the game drew none of him)
+        if (g_miss_why < 0 || (g_miss_why == kWhyHead && g_miss_off > 10.0f * scale())) g_status.miss_none++;
         else if (g_miss_why == kWhyHead) g_status.miss_head++, g_status.miss_off = g_miss_off;
         else if (g_miss_why == kWhyBones) g_status.miss_bones++;
         else g_status.miss_scale++;
     }
     g_miss_why = -1;
     g_miss_off = 1e30f;
+    if (frame - g_gave_from >= 360 || frame < g_gave_from) {  // 1.0.3: what the arms gave at the shoulder (about every 10 s)
+        if (g_gave[0] + g_gave[1] > 0) {
+            LOGI("ik: his hands kept at the controllers where the arm fell short, over %ld frames: left %ld (%.0f cm on average, %.0f at most), right %ld "
+                 "(%.0f, %.0f)", frame - g_gave_from, g_gave[0], static_cast<double>(g_gave_sum[0] / static_cast<float>(std::max(1L, g_gave[0]))),
+                 static_cast<double>(g_gave_most[0]), g_gave[1], static_cast<double>(g_gave_sum[1] / static_cast<float>(std::max(1L, g_gave[1]))),
+                 static_cast<double>(g_gave_most[1]));
+        }
+        g_gave_from = frame;
+        for (int i = 0; i < 2; i++) g_gave[i] = 0, g_gave_sum[i] = g_gave_most[i] = 0;
+    }
     g_frame = frame;
     g_main = false;
     g_map_n = 0;

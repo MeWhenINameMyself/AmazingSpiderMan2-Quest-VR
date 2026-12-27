@@ -131,4 +131,26 @@ inline float voice_gain(int voice, float effects) {
     return (voice == kVoiceShot ? 0.3548f : 0.3162f) * e;
 }
 
+// 1.0.3: what stands above of a slow engine is wrong. His 1.0.1 video, measured again: at the trigger 0 of 50 shots were heard (an ask
+// of the port's is not audible in the game's engine); the one late sound was the game's swing start clip's, 121 ms (median) after that
+// swing began. (his 1.0.2 test: "I shoot it once and I hear it again"): on his video every shot that began a swing of the game's was
+// followed by a second web_fly recording, 86 to 486 ms after the swing's start, where the start clips have their web sound (66 to
+// 467 ms in); the one shot into a swing already going had none. The clip's event was left out (drop, above) and still heard, so the
+// game's copy is stopped where every sound of its engine begins, 0x4ddf00 (its engine's play has that one caller), whoever asks.
+// Never the port's own ask (it goes that way while the recordings are not read yet), never while a web of his has not sounded.
+inline bool fly_copy(const char* name, bool copies_now, bool the_ports_own) {
+    return copies_now && !the_ports_own && name != nullptr && std::strcmp(name, kShot) == 0;
+}
+// The same for a zip out of a fight: the port sounds it at the pull; the web shot of the clip that carries him is its copy for
+// kZipCopy s. A fight ends it at once (end): there a web shot is another web.
+struct ZipCopies {
+    static constexpr double kZipCopy = 1.0;
+    double until = -1;
+    void zipped(double now, bool sounded, bool fight) { until = sounded && !fight ? now + kZipCopy : -1; }
+    void end() { until = -1; }
+    bool on(double now) const { return now < until; }
+};
+// A web sound of the game's engine by its name (for the log: every one is told)
+inline bool web_name(const char* name) { return name != nullptr && std::strncmp(name, "ev_mc_web", 9) == 0; }
+
 }  // namespace web_sound

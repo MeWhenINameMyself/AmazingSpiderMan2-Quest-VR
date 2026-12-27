@@ -158,7 +158,7 @@ HeadFix player_head_now(long frame) {
 namespace {
 // 0.6.10 (body64, player_model_culling: vr/model_cull.h)
 ModelCull g_cull;
-char g_cull_text[200] = "";
+char g_cull_text[320] = "";
 
 bool write_u32(std::uint32_t address, std::uint32_t v) {
     auto* dst = guest_ptr<std::uint8_t>(address);
@@ -176,16 +176,18 @@ void player_model_culling(bool keep_drawn, long frame) {
     if (first && !g_cull.first_told) {
         g_cull.first_told = true;
         LOGI("vr: 0.6.10 his model is never culled by the game in first person (option body_always): %d of its nodes the "
-             "culler would test by the game's own box made always drawn (type 0)", g_cull.n);
+             "culler would test by the game's own box made always drawn (type 0), 1.0.3 and the pieces of %d meshes, which the game "
+             "tests on their own (%d classes looked at)", g_cull.n, g_cull.pieces, g_cull.classes);
     }
 }
 
 const char* player_culling_text() {
     std::snprintf(g_cull_text, sizeof g_cull_text,
                   "never culled by the game: %d nodes always drawn, %ld walks, the game set a type again %ld times, given "
-                  "back %ld, never-drawn (type 5) seen %ld",
-                  g_cull.on ? g_cull.n : 0, g_cull.walks, g_cull.again, g_cull.back, g_cull.never);
-    g_cull.walks = g_cull.again = g_cull.back = g_cull.never = 0;
+                  "back %ld, never-drawn (type 5) seen %ld; 1.0.3 the pieces of %d meshes always drawn too (set again %ld times)",
+                  g_cull.on ? g_cull.n : 0, g_cull.walks, g_cull.again, g_cull.back, g_cull.never,
+                  g_cull.on ? g_cull.pieces : 0, g_cull.piece_again);
+    g_cull.walks = g_cull.again = g_cull.back = g_cull.never = g_cull.piece_again = 0;
     return g_cull_text;
 }
 

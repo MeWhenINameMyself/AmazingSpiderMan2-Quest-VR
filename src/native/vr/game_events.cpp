@@ -342,6 +342,41 @@ bool web_shot_heard();  // 1.0.1 (item 77; below, with the web taps)
 // 0.6.10 (web_sound.h): the game's own swing web sound is a copy now (web_sound_copies, each frame); its events left out
 std::atomic<bool> g_web_sound_copies{false};
 std::atomic<int> g_web_sounds_left_out{0};
+// 1.0.3 (web_sound.h fly_copy, ZipCopies; WebDoor)
+std::atomic<double> g_zip_copies{-1};
+std::mutex g_door_m;
+WebDoor g_door[24];
+int g_door_n = 0;
+thread_local std::uint32_t t_clip_from = 0;  // the clips' sound player 0x2e1168 runs on this thread: who called it
+thread_local bool t_clip_his = false;
+
+// 0x2e1168 (vtable +0xac; push {r4-r11, lr}; sub sp): plays an animation's sound event, r0 whose, r1 "audio-p-<sound>". Only read.
+bool clip_sound_hook(Cpu& cpu) {
+    const std::uint32_t* r = guest_regs(cpu);
+    if (r == nullptr) return false;
+    t_clip_from = r[14];
+    t_clip_his = r[0] != 0 && r[0] == rd(kPlayerPtr + kBias);
+    return false;
+}
+
+// At the door: true = this web sound is a copy of one the port has played: its name is to be read as empty
+bool web_door_hook(const std::uint32_t* r, const char* n) {
+    if (!web_sound::web_name(n)) return false;
+    const bool ours = port_sound_playing(), copies = g_web_sound_copies.load(std::memory_order_relaxed);
+    const double now = now_seconds();
+    const bool zip = !ours && now < g_zip_copies.load(std::memory_order_relaxed) &&
+                     (std::strcmp(n, web_sound::kShotName) == 0 || std::strcmp(n, web_sound::kShot) == 0);
+    const bool out = web_sound::fly_copy(n, copies, ours) || zip;
+    const std::uint32_t from = r[14];
+    const bool by_clip = from >= 0x2e1168u + kBias && from < 0x2e1d50u + kBias;
+    std::lock_guard<std::mutex> lock(g_door_m);
+    if (g_door_n < static_cast<int>(sizeof g_door / sizeof *g_door)) {
+        WebDoor& d = g_door[g_door_n++];
+        std::snprintf(d.name, sizeof d.name, "%s", n);
+        d.at = now, d.from = from - kBias, d.clip = by_clip ? t_clip_from - kBias : 0, d.his = by_clip && t_clip_his, d.ours = ours, d.left_out = out;
+    }
+    return out;
+}
 
 bool anim_event_hook(Cpu& cpu) {
     std::uint32_t* r = guest_regs(cpu);
@@ -364,6 +399,11 @@ bool anim_event_hook(Cpu& cpu) {
         g_web_sounds_left_out.fetch_add(1, std::memory_order_relaxed);
         TVR_LOG_LIMITED(1, kInfo, "vr: the game's swing web sound left out: the port played it as the web left his hand "
                         "(one web, one sound, at the shot)");
+        return true;
+    }
+    // 1.0.3: the zip's clip: the port sounded the zip as he pulled
+    if (web_sound::shot_event(n) && now_seconds() < g_zip_copies.load(std::memory_order_relaxed)) {
+        g_web_sounds_left_out.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
     // 1.0.1 (item 77; session 93, web_hold.h): the web shot of a pull whose long web was heard and let go at once: one pull, one sound
@@ -1171,6 +1211,15 @@ namespace {
 std::atomic<int> g_crime_seen{0};
 
 bool sound_event_hook(Cpu& cpu) {
+    {   // 1.0.3 (web_sound.h fly_copy): one web, one sound: the game's copy of a web the port has sounded is read as no name
+        std::uint32_t* w = guest_regs(cpu);
+        const char* n = w != nullptr && w[2] >= 0x10000u ? guest_ptr<const char>(w[2]) : nullptr;
+        if (n != nullptr && n[0] == 'e' && web_door_hook(w, n)) {
+            w[2] += static_cast<std::uint32_t>(std::strlen(n));
+            g_web_sounds_left_out.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+    }
     // 1.0.1 (item 77, web_sound.h): the game's own "web tension" on a web of the port's that sounded: its name is read as empty
     // (0x4ddf3c..0x4ddf50: an empty name makes an empty handle, as the game's own callers without a sound get)
     if (g_web_sound_copies.load(std::memory_order_relaxed)) {
@@ -1909,6 +1958,7 @@ std::vector<guest::HookSpec> make_list() {
     // an AOT entry, both words movable, +4 no entry and nothing points or branches at it, 8 bytes or more from each of
     // RedMemories' own hooks (tools/hook_check.py; the proof: vis3's report, session 34)
     list.push_back({0x4ddf00, "the game's sounds (felt)", &sound_event_hook, 0xe92d4ff0, 0xe1a06001});
+    list.push_back({0x2e1168, "a clip's sound (who asks)", &clip_sound_hook, 0xe92d4ff0, 0xe24ddf57});  // 1.0.3
     // 1.0.1 (item 107): where the city's things are culled, once a picture: what houses hide is counted (house_count.h), nothing changed.
     // An AOT entry, both words movable, +4 no entry and no branch into it, none of RedMemories' hooks within 0x400
     list.push_back({0x4c2198, "what houses hide (counted)", &house_list_hook, 0xe92d4ff0, 0xe1a08000});
@@ -2709,6 +2759,19 @@ GameEvents take_game_events() {
 void threat_watch(bool on) { g_threat_on.store(on, std::memory_order_relaxed); }
 
 void web_sound_copies(bool on) { g_web_sound_copies.store(on, std::memory_order_relaxed); }  // 0.6.10 (web_sound.h)
+void web_sound_zip(double now, bool sounded, bool fight) {  // 1.0.3
+    web_sound::ZipCopies z;
+    z.zipped(now, sounded, fight);
+    g_zip_copies.store(z.until, std::memory_order_relaxed);
+}
+void web_sound_fight() { g_zip_copies.store(-1, std::memory_order_relaxed); }
+int web_door(WebDoor* out, int most) {
+    std::lock_guard<std::mutex> lock(g_door_m);
+    const int n = std::min(g_door_n, most);
+    std::copy(g_door, g_door + n, out);
+    g_door_n = 0;
+    return n;
+}
 
 void event_feel_watch(bool on) {  // (1.0.1: and the crime alerts' flag: the hook reads while either is on)
     g_feel_on.store(on, std::memory_order_relaxed);

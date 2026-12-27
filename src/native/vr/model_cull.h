@@ -12,6 +12,11 @@
 // taken over again (counted). 5 (the game hiding him) is never touched. Walked again every kCullEvery frames, bounded
 // (kMaxCulled nodes, the game's own walk: children's ring at +0xd4, a child's link at +4, its parent at +0xd0); only nodes
 // in his model's tree as it is at that moment are ever written, and never a node of a model that is gone.
+//
+// 1.0.3 (session 113; his 1.0.1 log: no body and no arms in up to 47 % of the frames of fast swings, 113 nodes always drawn all the
+// while): a node kept is not all. Each PIECE of a mesh is tested on its own (0x50ef58), by the type its class answers at vtable +0xc0
+// (0: always drawn), and a mesh class keeps that one in a field of its own (+0x194, +0x114, +0x108, +0x128), not in the node's
+// flags. The field is read out of the class's own answer (ldr r0, [r0, #field]; bx lr) and treated as the node's type is.
 #pragma once
 
 #include <cstdint>
@@ -26,13 +31,25 @@ inline std::uint32_t cull_kept_flags(std::uint32_t flags) {
 
 struct ModelCull {
     static constexpr std::uint32_t kLink = 0x4, kParent = 0xd0, kChildren = 0xd4, kFlags = 0xf4;
-    static constexpr int kMaxCulled = 400;
+    static constexpr std::uint32_t kPieceTypeOf = 0xc0;  // 1.0.3: in the class's table: the culling type of a piece
+    static constexpr int kMaxCulled = 400, kMaxPieces = 64, kClasses = 16;
     static constexpr long kCullEvery = 36;
     struct Culled {
         std::uint32_t node = 0;
         std::uint32_t type = 0;
     };
+    struct Piece {
+        std::uint32_t at = 0;  // the field's address
+        std::uint32_t node = 0, type = 0;
+    };
+    struct Class {
+        std::uint32_t table = 0, field = 0;  // field 0: its pieces go by the node's flags
+    };
     Culled culled[kMaxCulled];
+    Piece piece[kMaxPieces];
+    Class known[kClasses];
+    int pieces = 0, classes = 0;
+    long piece_again = 0;
     int n = 0;
     std::uint32_t root = 0;
     long next = -1;
@@ -47,6 +64,39 @@ struct ModelCull {
             if (culled[i].node == node) return &culled[i];
         }
         return nullptr;
+    }
+
+    // 1.0.3 where `node` keeps its pieces' own culling type (0: nowhere of its own)
+    template <typename Rd>
+    std::uint32_t piece_field(std::uint32_t node, Rd rd) {
+        std::uint32_t table = 0, answer = 0, code[2] = {0, 0};
+        if (!rd(node, table) || table == 0) return 0;
+        for (int i = 0; i < classes; i++) {
+            if (known[i].table == table) return known[i].field;
+        }
+        std::uint32_t field = 0;
+        if (rd(table + kPieceTypeOf, answer) && (answer & 3u) == 0 && rd(answer, code[0]) && rd(answer + 4, code[1]) &&
+            (code[0] & 0xfffff000u) == 0xe5900000u && code[1] == 0xe12fff1eu) {
+            field = code[0] & 0xfffu;
+            if (field <= kFlags || field > 0x400u || (field & 3u) != 0) field = 0;
+        }
+        if (classes < kClasses) known[classes++] = Class{table, field};
+        return field;
+    }
+    template <typename Rd, typename Wr>
+    void keep_pieces(std::uint32_t node, bool first, Rd rd, Wr wr) {
+        const std::uint32_t field = piece_field(node, rd);
+        std::uint32_t type = 0;
+        if (field == 0 || !rd(node + field, type) || !(type == 1u || type == 2u || type == 4u)) return;
+        Piece* p = nullptr;
+        for (int i = 0; i < pieces && p == nullptr; i++) p = piece[i].node == node ? &piece[i] : nullptr;
+        if (p == nullptr) {
+            if (pieces >= kMaxPieces) return;
+            p = &piece[pieces++];
+        }
+        if (!first) piece_again++;
+        *p = Piece{node + field, node, type};
+        wr(node + field, 0u);
     }
 
     // Every node under `top` (itself too) as the game's walk finds them, at most kMaxCulled. `rd(address, value&)`.
@@ -81,6 +131,7 @@ struct ModelCull {
             // another model (a suit, a new game): the old one's nodes may be gone; never written again
             root = model_root;
             n = 0;
+            pieces = classes = 0;
             on = false;
             next = -1;
         }
@@ -95,8 +146,13 @@ struct ModelCull {
                 if (c != nullptr && rd(node + kFlags, flags) && (flags & 7u) == 0u && wr(node + kFlags, (flags & ~7u) | c->type)) {
                     back++;
                 }
+                std::uint32_t type = 0;
+                for (int i = 0; i < pieces; i++) {
+                    if (piece[i].node == node && rd(piece[i].at, type) && type == 0) wr(piece[i].at, piece[i].type);
+                }
             });
             n = 0;
+            pieces = 0;
             return false;
         }
         if (on && frame < next) return false;
@@ -108,6 +164,7 @@ struct ModelCull {
             std::uint32_t flags = 0;
             if (!rd(node + kFlags, flags)) return;
             if ((flags & 7u) == 5u) never++;
+            else keep_pieces(node, first, rd, wr);
             const std::uint32_t want = cull_kept_flags(flags);
             if (want == flags) return;
             Culled* c = of(node);

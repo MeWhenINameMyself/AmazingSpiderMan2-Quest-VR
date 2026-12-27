@@ -50,7 +50,7 @@
 #include "vr/view_edge.h"      // 0.6.10 (vis67)
 #include "vr/white_triangle.h" // 1.0.1
 #include "vr/still_picture.h"  // 1.0.1
-#include "vr/card_follow.h"    // 1.0.1
+#include "vr/still_screen.h"   // 1.0.3
 #include "vr/load_card.h"      // 1.0.1 (item 59 D)
 #include "vr/world_told.h"     // 1.0.1 (item 59 D)
 #include "vr/crime_places.h"
@@ -3286,7 +3286,22 @@ bool corr_before_draws(const glx::Camera& cam, Mat4 corr[2]) {
 // ---------------------------------------------------------------------------------------------------------------
 // Placing the screens
 
-void recentre(const Pose& head) {
+// 1.0.3: the screens stand still; `by`: who had them placed (his sticks, the menu's Recentre, the run's first place ...).
+FirstPlace g_first_place;
+bool g_screens_flat = true;   // the last frame showed the game's 2D (no 3D play or cutscene round him) or the VR menu
+// (these four stood further down: recentre and carry_screens place them)
+bool g_opts_shown = false;
+Pose g_opts_pose;
+quest::PanelLayer g_load_panel;   // the loading's card as it was shown last (a menu's frame)
+bool g_menu_placed = false;
+float g_menu_yaw = 0;
+Vec3 g_menu_head;
+// The VR menu's place: ahead of the eyes, level, facing them, held still in the room while open.
+Pose options_place(const Pose& head) {
+    const Quat q = quest::yaw_quat(quest::tracking_yaw(head.orientation));
+    return Pose{head.position + quest::rotate(q, Vec3{0, -0.06f, -1.3f}), q};
+}
+void recentre(const Pose& head, const char* by) {
     g_anchor_serial++;
     g_anchor_pos = head.position;
     g_anchor_yaw = quest::tracking_yaw(head.orientation);
@@ -3294,36 +3309,31 @@ void recentre(const Pose& head) {
     g_anchored = true;
     g_cutscene_placed = false;
     g_cine_origin_set = false;  // 0.6.2: a cutscene around him counts again from here
-    LOGI("vr: recentred");
+    g_menu_placed = false;  // 1.0.3: the pause too, before him anew
+    if (g_opts_shown) g_opts_pose = options_place(head);
+    LOGI("vr: recentred (by %s)", by);
+}
+
+// 1.0.3 (still_screen.h): the headset counts the room from a new origin: every standing screen stays where it stands.
+void carry_screens(const Pose& origin) {
+    g_anchor_serial++;
+    const Pose a = carried(origin, Pose{g_anchor_pos, quest::yaw_quat(g_anchor_yaw)});
+    g_anchor_pos = a.position;
+    g_anchor_yaw = quest::tracking_yaw(a.orientation);
+    g_hud_follow.centre(g_anchor_yaw);
+    g_cutscene_pose = carried(origin, g_cutscene_pose);
+    g_opts_pose = carried(origin, g_opts_pose);
+    g_load_panel.pose = carried(origin, g_load_panel.pose);
+    const Pose m = carried(origin, Pose{g_menu_head, quest::yaw_quat(g_menu_yaw)});
+    g_menu_head = m.position;
+    g_menu_yaw = quest::tracking_yaw(m.orientation);
+    LOGI("vr: the headset counts the room from a new place (%.2f m, %.0f deg off): the screens stay where they stand",
+         static_cast<double>(quest::length(origin.position)), static_cast<double>(quest::tracking_yaw(origin.orientation) * 57.2958f));
 }
 
 Pose screen_pose() {
     const Quat q = quest::yaw_quat(g_anchor_yaw);
     return Pose{g_anchor_pos + quest::rotate(q, Vec3{0, -0.05f, -g_settings.screen_distance}), q};
-}
-
-// 1.0.1 (item 5, vr/card_follow.h): the game's 2D out of play (the loading, the title, the main menu) comes before him, whole,
-// once he looks away from it. `follow` false (3D, the big screen he chose): where he was recentred, as before.
-CardFollow g_card_follow;
-Pose card_pose(const Pose& head, bool follow, bool pointed, bool pressed, double now, double dt) {
-    static float s_yaw = 0;
-    static Vec3 s_pos{};
-    const Vec3 went = g_anchor_pos - s_pos;
-    if (!follow || s_yaw != g_anchor_yaw || dot(went, went) > 0.0f) g_card_follow.reset();
-    s_yaw = g_anchor_yaw, s_pos = g_anchor_pos;
-    if (!follow) return screen_pose();
-    const Vec3 ahead = quest::rotate(head.orientation, Vec3{0, 0, -1});
-    const float look = quest::wrap_angle(quest::tracking_yaw(head.orientation) - g_anchor_yaw);
-    if (g_card_follow.step(look, std::asin(std::clamp(ahead.y, -1.0f, 1.0f)), pointed, pressed, now, static_cast<float>(dt))) {
-        static int s_told = 0;
-        if (++s_told <= 20) {
-            LOGI("vr: 1.0.1 the game's card (the loading or a menu) comes before him: he looks %.0f deg aside, %.0f up",
-                 static_cast<double>(look * 57.2958f), static_cast<double>(std::asin(std::clamp(ahead.y, -1.0f, 1.0f)) * 57.2958f));
-        }
-    }
-    const Quat q = quest::yaw_quat(quest::wrap_angle(g_anchor_yaw + g_card_follow.yaw));
-    const float d = g_settings.screen_distance;
-    return Pose{g_anchor_pos + quest::rotate(q, Vec3{0, -0.05f + d * std::tan(g_card_follow.pitch), -d}), q};
 }
 
 // The cutscene's screen: the big screen's distance, level, before the head as it was when the cutscene began.
@@ -3391,7 +3401,6 @@ MenuCard g_menu_card;  // 0.6.10 (menu_guard.h): no picture without a menu on th
 long g_card_hidden = 0, g_card_kept = 0, g_card_lines = 0;
 // 1.0.1 (item 59 D, vr/load_card.h): a loading's last picture kept on its card until the game's first drawn picture in 3D
 LoadCard g_load_card;
-quest::PanelLayer g_load_panel;   // that card as it was shown last (a menu's frame)
 long g_load_frames[3] = {0, 0, 0};  // its frames: the game's black "Loading...", a wait, under the 3D's cover
 char g_load_menu[48] = {};  // the menu's screen named last since 3D play ("" none yet, "-" play since)
 long g_stage_frames = 0, g_stage_curved = 0, g_stage_snap = 0;  // the 10 s line: frames with the backdrop, curved, the
@@ -3688,8 +3697,6 @@ constexpr int kOptMeasure = 16;  // 0.6.9 (menus F): the VR setup's Body step me
 constexpr float kOptionsWidth = 1.15f;  // metres
 
 bool g_opts_broken = false;
-bool g_opts_shown = false;
-Pose g_opts_pose;
 std::vector<std::uint8_t> g_opts_java;  // Java's picture (top row first), its direct buffer's memory
 std::vector<std::uint8_t> g_opts_gl;    // the same, first row the bottom (GL's)
 jobject g_opts_buffer = nullptr;
@@ -3782,6 +3789,10 @@ bool web_voice(const char* event) {
                     plays ? "the game's own recording, played by the port as he pulls" : "not ready: the game's own way is asked (heard later)");
     return plays;
 }
+
+// 1.0.3: a web's sound he really hears: true only when the port plays the recording itself. What the port asks of the game's engine is
+// not heard (his 1.0.1 video: 0 of 50 shots at the trigger): counted as heard, it would silence the game's own copy, and the web with it.
+bool web_heard(const char* event) { return web_voice(nullptr) && game_sound(event); }
 
 jobject direct_buffer(JNIEnv* env, std::vector<std::uint8_t>& memory, size_t size) {
     memory.assign(size, 0);
@@ -4191,8 +4202,7 @@ bool options_open(JNIEnv* env, const quest::FrameInfo& fi, const char* by) {
         }
     }
     // ahead of the eyes, level, facing them, held still in the room while open
-    const Quat q = quest::yaw_quat(quest::tracking_yaw(fi.head.orientation));
-    g_opts_pose = Pose{fi.head.position + quest::rotate(q, Vec3{0, -0.06f, -1.3f}), q};
+    g_opts_pose = options_place(fi.head);
     g_opts_shown = true;
     g_opts_trigger[0] = g_opts_trigger[1] = true;  // (a trigger held now is not a click)
     g_opts_nav_held = -1;
@@ -4431,13 +4441,10 @@ void options_frame(JNIEnv* env, const quest::FrameInfo& fi, double now, quest::P
 // other hand's finger taps it, the holding hand's stick scrolls it (a finger drawn across its glass), the grip let go
 // puts it away and closes the game's menu (Start, then B while it stays). (The wrist keeps only the map, its option.)
 
-bool g_menu_placed = false;
 double g_menu_since = 0;
-float g_menu_yaw = 0;
-Vec3 g_menu_head;
 long g_menus_placed = 0;
 
-Pose menu_pose(const Pose& head, double now, double dt) {
+Pose menu_pose(const Pose& head, double now) {  // 1.0.3: it stands where it opened; his sticks alone place it anew
     const float look = quest::tracking_yaw(head.orientation);
     if (!g_menu_placed) {
         g_menu_placed = true;
@@ -4445,12 +4452,6 @@ Pose menu_pose(const Pose& head, double now, double dt) {
         g_menu_yaw = look;
         g_menu_head = head.position;
         if (++g_menus_placed <= 50) LOGI("vr: a menu in play: before him, where he looks (%.0f deg)", look * 57.2958f);
-    }
-    const float off = quest::wrap_angle(look - g_menu_yaw);
-    constexpr float kFollowPast = 0.87f;  // 50 degrees
-    if (std::fabs(off) > kFollowPast) {
-        const float step = std::min(std::fabs(off) - kFollowPast, static_cast<float>(dt) * 3.0f);
-        g_menu_yaw = quest::wrap_angle(g_menu_yaw + std::copysign(step, off));
     }
     const float t = std::clamp(static_cast<float>((now - g_menu_since) / 0.25), 0.0f, 1.0f);
     const float s = t * t * (3.0f - 2.0f * t);
@@ -8066,7 +8067,7 @@ void phys_webs_pulled(const MotionEvents& mev, bool play, double now) {
         // 1.0.1 (item 77, web_sound.h ShotSound): the shot sounds in the step of the frame its web is first seen in
         if (mev.web_shot[h] && play && g_first_person && g_physics_on && !g_at_game_cam && g_frame_hands_valid &&
             g_frame_hand[h].valid) {
-            p.sound.trigger(now, game_sounds_work() && game_sound(web_sound::kShot));
+            p.sound.trigger(now, web_heard(web_sound::kShot));
         }
         if (mev.web_let_go[h]) {
             if (!hand_over(h)) {
@@ -8107,7 +8108,7 @@ void phys_webs_pulled(const MotionEvents& mev, bool play, double now) {
                     for (float& v : z) v *= speed / std::max(l, 1.0f);
                     if (l > sc) swing_drive_zip(z);
                 }
-                if (launch || l > sc) game_sound("ev_mc_web_shot");  // 1.0.1 (item 77: a pull off the ground or a wall was silent)
+                if (launch || l > sc) web_sound_zip(now, web_heard("ev_mc_web_shot"), in_combat(now) || player_fighting());  // 1.0.1 (item 77: a pull off the ground or a wall was silent)
                 g_yank[h].clear();
                 g_yank[h].last = now;  // (this pull is spent)
                 g_look_from = now + kYankWithin + kYankBrace;  // 0.6.11 (nor is it the zip where he looks, once he is up)
@@ -8286,13 +8287,13 @@ void phys_webs_frame(const quest::FrameInfo& fi, const MotionEvents& mev, bool s
             g_ps.shots[h]++;
             // 0.6.10 (web_sound.h, the owner's point 6): the swing's own web sound as it leaves the hand (a miss too); the
             // game's copy as its swing starts on it is left out while it is out (if it could play: else the game's stays)
-            p.sounded = p.sound.leaves(now, 0.35) || (game_sounds_work() && game_sound(web_sound::kShot));
+            p.sounded = p.sound.leaves(now, 0.35) || (web_heard(web_sound::kShot));
             p.sound.left(now, p.sounded);
             g_ps.sounded += p.sounded ? 1 : 0;
             g_web_sound_at = p.sounded ? now : g_web_sound_at;
             shot_told(h, p.sounded ? "heard as it left" : "NOT heard as it left (asked again)", now);  // 1.0.1 (item 88)
         }
-        if (!p.sounded && p.sound.retry(now) && game_sounds_work() && game_sound(web_sound::kShot)) {  // 1.0.1 (item 77)
+        if (!p.sounded && p.sound.retry(now) && web_heard(web_sound::kShot)) {  // 1.0.1 (item 77)
             p.sounded = true;
             p.sound.left(now, true);
             g_ps.sounded++;
@@ -8607,7 +8608,7 @@ bool look_zip(const quest::FrameInfo& fi, const WorldFromRoom& w, float y, doubl
     }
     g_look_yank.clear();
     g_look_from = now + kYankBrace;
-    game_sound("ev_mc_web_shot");
+    web_sound_zip(now, web_heard("ev_mc_web_shot"), in_combat(now) || player_fighting());
     if (both) {
         g_ps.look_two++;
         TVR_LOG_LIMITED(40, kInfo, "vr: 1.0.1 zip: two hands as one where he looks (%.1f m/s at the peak): thrown at %.1f m/s (he went "
@@ -8933,7 +8934,7 @@ void phys_web_hands(const quest::FrameInfo& fi, const MotionEvents& mev, bool se
                 if (zipped) {
                     web.rope.tug_at = now;
                     web.rope.tug = 1;
-                    if (!together) game_sound("ev_mc_web_shot");  // 1.0.1 (item 77: both hands together are one zip, one crack)
+                    if (!together) web_sound_zip(now, web_heard("ev_mc_web_shot"), in_combat(now) || player_fighting());  // 1.0.1 (item 77: both hands together are one zip, one crack)
                     g_ps.zips++;
                     g_ps.zip_most = std::max(g_ps.zip_most, speed);
                 }
@@ -10089,8 +10090,20 @@ void j_step(JNIEnv* env, jclass cls) {
     g_frames++;
     crash::set_frame(g_frames);
     mark("vr: the frame's views and input");
-    if (fi.views_valid && (!g_anchored || fi.recentred)) {
-        recentre(fi.head);
+    // 1.0.3 (still_screen.h): the run's one first place; the headset's own new origin moves no screen (3D play: as before)
+    static Pose s_head_before;
+    static bool s_head_known = false;
+    if (fi.views_valid) {
+        if (!g_anchored) recentre(fi.head, "the run's first head pose, nothing shown yet");
+        if (g_first_place.step(fi.should_render, true, fi.head, now)) {
+            recentre(fi.head, "the run's first place: the headset shows the game, his head is still");
+        } else if (fi.recentred && g_screens_flat) {
+            carry_screens(fi.origin_known ? fi.origin : s_head_known ? origin_from_heads(s_head_before, fi.head) : Pose{});
+        } else if (fi.recentred) {
+            recentre(fi.head, "the headset's own recentre, in 3D play");
+        }
+        s_head_before = fi.head;
+        s_head_known = true;
     }
     const bool menus = !static_bool(env, g_gl_activity, g_fid_action, false);
     mark("vr: the Menu button (the VR options)");
@@ -10156,13 +10169,13 @@ void j_step(JNIEnv* env, jclass cls) {
     height_frame(env, fi, floor_known, now);  // 1.0.1 (item 76)
     if (g_recentre_asked && fi.views_valid) {
         g_recentre_asked = false;
-        recentre(fi.head);
+        recentre(fi.head, "the VR menu's Recentre");
         menu::note("Recentred: this is straight ahead.");
         haptic(0, 0.4f, 0.04f, kFeelMenu);
         haptic(1, 0.4f, 0.04f, kFeelMenu);
     }
     if (qa.recentre && fi.views_valid) {
-        recentre(fi.head);
+        recentre(fi.head, "both sticks clicked");
         g_menu.note("View recentred", 2.0, now);
         haptic(0, 0.4f, 0.04f, kFeelMenu);
         haptic(1, 0.4f, 0.04f, kFeelMenu);
@@ -10237,7 +10250,7 @@ void j_step(JNIEnv* env, jclass cls) {
         g_cutscene_seconds += cine.seconds;
         LOGI("vr: the cutscene is over (%.1f s %s, %ld camera cuts): play again", cine.seconds,
              g_cine_this_3d ? "around him in 3D" : "on the screen", g_cine_cuts);
-        if (!g_cine_this_3d && fi.views_valid) recentre(fi.head);  // (the screen's way: play from where he faces)
+        if (!g_cine_this_3d && fi.views_valid) recentre(fi.head, "the end of a cutscene on the screen: play");  // (the screen's way: play from where he faces)
         g_blink = 1.0f + dt / 0.12f;  // (black on this frame, then the snap turn's fade)
         g_cine_this_3d = false;
     }
@@ -10483,8 +10496,9 @@ void j_step(JNIEnv* env, jclass cls) {
     // the phone's drawing failed)
     const Pose screen = phone ? (phone_body ? phone_menu_at : phone_pose(fi, phone_hand))
                         : cine_screen ? cutscene_pose(fi.head)
-                        : play_menu && !cine.screen ? menu_pose(fi.head, now, dt)
-                        : card_pose(fi.head, !three_d && !phone && !g_big_screen && fi.views_valid, g_on_screen, g_touch_down, now, dt);
+                        : play_menu && !cine.screen ? menu_pose(fi.head, now)
+                        : screen_pose();  // 1.0.3: it stands still
+    g_screens_flat = !three_d || g_opts_shown;
     const float screen_w = phone ? (phone_body ? kPhoneGameWidth : g_settings.phone_width) : g_settings.screen_width;
     const float screen_h = cutscene_screen_height(screen_w, glx::game_width(), glx::game_height(),
                                                   cine_screen && kCutsceneWide);
@@ -11339,6 +11353,7 @@ void j_step(JNIEnv* env, jclass cls) {
         if (mev.tap_late[0] || mev.tap_late[1]) s_copies.none();  // 1.0.1 (session 93)
         const bool copies = s_copies.frame(live, sounded, now);
         web_sound_copies(play_3d && g_first_person && g_physics_on && copies);
+        if (in_combat(now) || player_fighting()) web_sound_fight();  // 1.0.3 (web_sound.h ZipCopies)
     }
     hit_stop_allow(g_settings.hit_stop && play_3d && !g_opts_shown);
     {  // 1.0.1 (item 51, cfx; combat_feel.h): his blow on its way for this step (first person 3D play; no menu, VR options,
@@ -12383,7 +12398,7 @@ void j_step(JNIEnv* env, jclass cls) {
                 blit_to(glx::target_framebuffer(glx::kLeft), gw, gh, g_headset->acquire(quest::kTargetPanel), pw, ph);
             }
             panel.keep = card_keep;
-            panel.visible = !cine.black && !cine_wait && !card_hide;  // (0.6.2: black while a cutscene waits to go round him)
+            panel.visible = !cine.black && !cine_wait && !card_hide && (g_first_place.done || !fi.should_render || !fi.views_valid);  // (0.6.2: black while a cutscene waits to go round him)
             if (card_hide || load_hold) layers = quest::PointerLayers{};  // (no beam to a card that is gone, or to a loading's)
             if (card_hide) g_card_hidden++;
             if (card_keep) g_card_kept++;
@@ -12407,7 +12422,10 @@ void j_step(JNIEnv* env, jclass cls) {
             panel.curve = g_curve_now.on ? g_curve_now.radius : 0.0f;  // 0.6.9 (menus G): as the pointer meets it
             if (g_curve_now.on && panel.visible) g_stage_curved++;
             if (load_hold) {  // 1.0.1 (item 59 D): where the loading's card was; from the phone: before him, the menus' size
-                if (menus && phone) {
+                static double s_phone_load = -100;  // 1.0.3: placed once as the loading begins, not on every frame
+                const bool placed = now - s_phone_load < 0.5;
+                if (menus && phone) s_phone_load = now;
+                if (menus && phone && !placed) {
                     const Quat q = quest::yaw_quat(quest::tracking_yaw(fi.head.orientation));
                     g_load_panel.pose = Pose{fi.head.position + quest::rotate(q, Vec3{0, -0.05f, -g_settings.screen_distance}), q};
                     g_load_panel.width = g_settings.screen_width;

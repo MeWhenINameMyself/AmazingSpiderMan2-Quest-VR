@@ -83,7 +83,7 @@ def wiring():
             ("tasm2vr.cpp", cpp, "const bool card_hide = card == kCardHide && (eyes || stage) && !load_hold;"),
             ("tasm2vr.cpp", cpp, "const bool card_keep = load_hold || (!card_hide && card != kCardShow);"),
             ("tasm2vr.cpp", cpp, "panel.keep = card_keep;"),
-            ("tasm2vr.cpp", cpp, "panel.visible = !cine.black && !cine_wait && !card_hide;"),
+            ("tasm2vr.cpp", cpp, "panel.visible = !cine.black && !cine_wait && !card_hide && (g_first_place.done || !fi.should_render || !fi.views_valid);"),
             ("xr_openxr.cpp", (ROOT / "src/native/xr/xr_openxr.cpp").read_text(encoding="utf8"),
              "(panel.keep && m_targets[kTargetPanel].released)")):
         if want not in text:

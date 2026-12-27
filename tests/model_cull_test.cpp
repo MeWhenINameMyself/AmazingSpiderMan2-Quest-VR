@@ -110,6 +110,28 @@ int main() {
     check(g_writes.empty() && (flags(root) & 7) == 0, "his model changed: the old model's nodes are never written again");
     c.step(root2, true, 202, rd, wr);
     check((flags(root2) & 7) == 0, "  and the new one is taken over in first person");
+    // 1.0.3: a mesh whose class keeps its pieces' culling type in a field of its own (the game's 0x8e0570: ldr r0, [r0, #0x194]; bx lr)
+    {
+        const std::uint32_t top = 0x400000, skin = 0x401000, never = 0x402000, joint = 0x403000, odd = 0x404000;
+        const std::uint32_t own = 0x500000, flagged = 0x501000, other = 0x502000, f_own = 0x600000, f_flags = 0x600100, f_other = 0x600200;
+        for (std::uint32_t at : {top, skin, never, joint, odd}) node(at, 0x18 | 2), g_mem[at] = flagged, g_mem[at + 0x194] = 2;
+        g_mem[skin + 0x194] = 1, g_mem[skin] = own;
+        g_mem[never] = own, g_mem[never + 0x194] = 5;   // (a piece the game never draws: left)
+        g_mem[odd] = other;                             // (an answer that is not a plain field: left)
+        kids(top, {skin, never, joint, odd});
+        g_mem[own + 0xc0] = f_own, g_mem[f_own] = 0xe5900194, g_mem[f_own + 4] = 0xe12fff1e;
+        g_mem[flagged + 0xc0] = f_flags, g_mem[f_flags] = 0xe59000f4, g_mem[f_flags + 4] = 0xe2000007;
+        g_mem[other + 0xc0] = f_other, g_mem[f_other] = 0xe5903000, g_mem[f_other + 4] = 0xe92d4010;
+        ModelCull p;
+        p.step(top, true, 1, rd, wr);
+        check(p.pieces == 1 && g_mem[skin + 0x194] == 0 && g_mem[never + 0x194] == 5 && g_mem[joint + 0x194] == 2 && g_mem[odd + 0x194] == 2,
+              "1.0.3: the pieces' own type is made always drawn too, only in the field the class itself answers from");
+        g_mem[skin + 0x194] = 4;
+        p.step(top, true, 1 + ModelCull::kCullEvery, rd, wr);
+        check(g_mem[skin + 0x194] == 0 && p.piece_again == 1, "  one the game set again is taken over again (counted)");
+        p.step(top, false, 90, rd, wr);
+        check(g_mem[skin + 0x194] == 4 && g_mem[never + 0x194] == 5, "  and given back when first person ends");
+    }
     // no model (a menu): nothing
     g_writes.clear();
     c.step(0, true, 300, rd, wr);

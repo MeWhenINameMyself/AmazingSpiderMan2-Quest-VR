@@ -561,7 +561,40 @@ void the_quick_way() {
           "a slider not read, or nonsense: a sane loudness");
 }
 
+// 1.0.3 the owner's video of 1.0.2 (session112/test2/findings.md; log times): his shots, when each web took hold and the game's swing began,
+// and when a second web_fly was heard. Every one of those is the game's, asked for while his web that sounded is out: left out now. The
+// port's own ask on the game's way, a web that could not sound, and any other sound go through.
+void his_video_of_102() {
+    const struct { double shot, swing, second; } v[] = {{96.802, 97.361, 97.447}, {101.998, 102.531, 102.665}, {104.124, 104.674, 104.905},
+        {106.498, 107.140, 107.433}, {108.204, 108.698, 108.873}, {110.239, 110.653, 110.889}, {112.479, 112.995, 113.481}};
+    for (const auto& s : v) {
+        web_sound::Copies c;
+        const bool live[2] = {true, false}, yes[2] = {true, true}, no[2] = {false, false};
+        bool copies = false, bare = true;
+        for (double t = s.shot; t <= s.second; t += 1.0 / 72) copies = c.frame(live, yes, t);
+        web_sound::Copies c2;
+        for (double t = s.shot; t <= s.second; t += 1.0 / 72) bare = c2.frame(live, no, t);
+        check(web_sound::fly_copy("ev_mc_web_fly", copies, false), "the second web at %.3f is left out", s.second);
+        check(!web_sound::fly_copy("ev_mc_web_fly", copies, true), "the port's own ask is heard (%.3f)", s.shot);
+        check(!web_sound::fly_copy("ev_mc_web_fly", bare, false), "a web that could not sound keeps the game's (%.3f)", s.shot);
+        for (const char* other : {"ev_mc_web_shot", "ev_mc_web_pellet_shot", "ev_mc_web_fast_shot", "ev_sfx_punch", ""}) {
+            check(!web_sound::fly_copy(other, copies, false), "%s is not touched", other);
+        }
+    }
+    web_sound::ZipCopies z;
+    z.zipped(10, true, false);
+    check(z.on(10.2) && z.on(10.95) && !z.on(11.05), "a zip's clip is its copy for a second");
+    z.zipped(20, true, true);
+    check(!z.on(20.1), "never in a fight");
+    z.zipped(30, false, false);
+    check(!z.on(30.1), "nor for a zip that did not sound");
+    z.zipped(40, true, false), z.end();
+    check(!z.on(40.1), "a fight ends it");
+    check(web_sound::web_name("ev_mc_web_fly") && web_sound::web_name("ev_mc_web_tension") && !web_sound::web_name("ev_sfx_web_trap_impact"), "the names told");
+}
+
 int main() {
+    his_video_of_102();
     the_quick_way();
     the_decision();
     the_shot_sounds_in_its_own_frame();

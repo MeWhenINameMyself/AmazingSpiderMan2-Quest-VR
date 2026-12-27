@@ -405,8 +405,35 @@ int main() {
         check(all_finite(g_tout, kSlots_n * 16) && on > 0.995f && len(W - sh) > (kStraight - 0.002f) * most_reach &&
                   len(W - sh) < (kStraight + 0.002f) * most_reach,
               "a hand out of reach: the arm toward it at its longest, kStraight of its reach (the elbow not locked), no NaN");
-        check(len(g_f[s.clav].p - g_w[s.clav].p) < 0.01f && rot_err(g_f[s.clav].r, g_w[s.clav].r) > 0.05f,
+        check(len(g_f[s.clav].p - g_w[s.clav].p) < (t.arms_always ? 8.01f : 0.01f) && rot_err(g_f[s.clav].r, g_w[s.clav].r) > 0.05f,
               "a far hand turns the clavicle toward it");
+        // 1.0.3: arms always his: the hand itself is at the controller all the same, the arm as long as before; off: it stops short
+        for (bool always : {true, false}) {
+            for (float out : {50.0f, 85.0f, 100.0f, 200.0f}) {
+                fresh();
+                t = base_targets(face0);
+                t.arms_always = always;
+                const V to = g_w[s.upper].p + face0 * out;
+                t.hand[1] = hand_at(1, to, M3{}, 0);
+                for (int i = 0; i < 40; i++) frame(t);
+                const float off = len(g_f[s.hand].p - to), arm = len(g_f[s.hand].p - g_f[s.upper].p);
+                check(always ? off < 0.05f && arm < kStretchMost * (s.l_upper + s.l_fore) + 0.1f : (out < 65.0f) == (off < 0.05f),
+                      always ? "1.0.3: a hand past the arm's reach: his hand is at the controller, the arm no longer than it was" : "1.0.3: arms_always off: a hand past the reach stops short, as before");
+            }
+            // a punch at 30 frames a second: the way to the hand swings on by more than the arm turns in a frame
+            fresh();
+            t = base_targets(face0);
+            t.arms_always = always;
+            float worst = 0;
+            for (int i = 0; i < 60; i++) {
+                const float a = i < 40 ? 0.0f : std::min(1.0f, (i - 40) / 3.0f);
+                const V to = g_w[s.upper].p + (face0 * a - V{0, 0, 1} * (1.0f - a)) * 40.0f;
+                t.hand[1] = hand_at(1, to, M3{}, 1);
+                frame(t);
+                if (i > 38) worst = std::max(worst, len(g_f[s.hand].p - to));
+            }
+            check(always ? worst < 0.05f : true, "1.0.3: a fast punch: his hand is at the controller in every frame of it");
+        }
     }
 
     // ---- the ease: in and out without jumps (0.6.9's way, arms_always off; 0.6.10 below)

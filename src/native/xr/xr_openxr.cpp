@@ -3016,8 +3016,18 @@ private:
                     log_profiles();
                     break;
                 case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING:
-                    m_recentred = true;
+                {   // 1.0.3: of the space the game counts in alone, from the frame it is true (the event comes before it)
+                    const auto* moved = reinterpret_cast<const XrEventDataReferenceSpaceChangePending*>(&event);
+                    const bool ours = moved->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL;
+                    warn("[openxr] the headset moves the room's origin (" + std::string(ours ? "LOCAL: ours" : "not the space the game counts in") +
+                         (moved->poseValid ? ", its new place given)" : ", its new place not given)"));
+                    if (!ours) break;
+                    m_moved_due = true;
+                    m_moved_at = moved->changeTime;
+                    m_moved_known = moved->poseValid == XR_TRUE;
+                    if (m_moved_known) m_moved_origin = pose_of(moved->poseInPreviousSpace);
                     break;
+                }
                 case XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB:  // 1.0.1 (item 107)
                     rate_is(reinterpret_cast<const XrEventDataDisplayRefreshRateChangedFB*>(&event)->toDisplayRefreshRate, true);
                     break;
@@ -3036,8 +3046,10 @@ private:
     }
 
     void locate_views(FrameInfo& out) {
-        out.recentred = m_recentred;
-        m_recentred = false;
+        out.recentred = m_moved_due && m_frame_time >= m_moved_at;
+        out.origin_known = out.recentred && m_moved_known;
+        out.origin = m_moved_origin;
+        const auto taken = [this, &out] { if (out.recentred) m_moved_due = false; };  // (once the views are there: never lost)
         XrViewLocateInfo locate{XR_TYPE_VIEW_LOCATE_INFO};
         locate.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
         locate.displayTime = m_frame_time;
@@ -3054,6 +3066,7 @@ private:
         if (!m_views_valid) {
             return;
         }
+        taken();
         for (int eye = 0; eye < 2; ++eye) {
             out.eye[eye] = pose_of(m_views[eye].pose);
             out.fov[eye][0] = m_views[eye].fov.angleLeft;
@@ -3755,7 +3768,9 @@ private:
     bool m_views_valid = false;
     XrTime m_frame_time = 0;
     XrView m_views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
-    bool m_recentred = false;
+    bool m_moved_due = false, m_moved_known = false;  // 1.0.3: the room's origin moves at m_moved_at (REFERENCE_SPACE_CHANGE)
+    XrTime m_moved_at = 0;
+    Pose m_moved_origin;
     XrPosef m_drawn_pose[2]{};  // where the eyes' pictures were taken, kept with them when they are shown again
     XrFovf m_drawn_fov[2]{};
     bool m_custom_views = false;  // drawn_views told the eyes' poses and fields (Jak's)

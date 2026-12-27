@@ -53,6 +53,14 @@ def option_checks():
         no_webs = "    if (no_webs_on()) {  // 1.0.1 (item 103): he has no webs: what one sounds like is not heard of him"
         if "\nbool no_webs_on() { return g_nw.on.load(std::memory_order_relaxed); }\n" not in (ROOT / "src/native/vr/no_webs_game.inl").read_text(encoding="utf8"):
             bad.append("no_webs_game.inl: no_webs_on is more than one relaxed read")
+        # 1.0.3: first of all the game's copy of a web already heard: one look at the name's first letter, whatever the options
+        door = "    {   // 1.0.3 (web_sound.h fly_copy)"
+        if lines and lines[0].startswith(door):
+            if "        if (n != nullptr && n[0] == 'e' && web_door_hook(w, n)) {" not in lines[:6]:
+                bad.append("sound_event_hook: the web's door looks at more than the name's first letter")
+            lines = lines[lines.index("    }") + 1:]
+        else:
+            bad.append("sound_event_hook: the web's door is not first")
         for flag in (load % "g_web_sound_copies", load % "g_wd.quiet", no_webs, load % "g_names_on"):
             if lines and lines[0] == flag:
                 lines = lines[lines.index("    }") + 1:] if "    }" in lines else []

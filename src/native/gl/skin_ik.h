@@ -226,6 +226,7 @@ struct Status {
     // 0.6.8, his left and right forearm this frame (0: not posed): degrees it is turned (a third at the elbow, two at its
     // middle, all at the hand), and the turn between its middle and his hand (more than a third of it: wound up)
     float twist[2] = {0, 0}, twist_step[2] = {0, 0};
+    float give[2] = {0, 0};        // 1.0.3: how far each arm went along with the hand at the shoulder (the bind's cm)
     // 0.6.8 this frame: degrees his head was turned to the player's look (where it is drawn: the selfie lens's frame)
     float head_turn = 0;
     // 0.6.10 (arms_always), counted since the context began: frames his palette was known only by his head's speed (a

@@ -1,8 +1,10 @@
-1.0.2 (experimental): a quick patch for 1.0.1: you hear your web as you pull the trigger, and no stray web comes out of your other hand
+1.0.3 (experimental): the menu screen stands still, one web makes one sound, right as you pull the trigger, and no stray web comes out of your other hand
 
-• You hear your web the moment you pull the trigger. The game's sound engine played it a third of a second to a whole second late; now the port plays the game's own web recordings itself, right as you shoot, zip or tap a web in a fight. It follows the game's own effects volume.
+• Coming from 1.0.0 or 1.0.1? Install this one by hand, once: download the update APK and sideload it over your game (your saves stay). Those versions find an update but cannot fetch it ("Trust anchor for certification path not found"). From this version on the launcher can download updates by itself.
+• The loading, title and menu screens stand still. In 1.0.1 they slid after your head when you looked away. Now the screen gets one place in front of you as the game starts and stays there, and so do the pause screen and the VR menu. Click both sticks together to bring them to where you look.
+• You hear your web the moment you pull the trigger, and once. What you heard before came with the game's own swing animation, up to a second after the shot; now the port plays the game's own web recordings itself, right as you shoot, zip or tap a web in a fight, and the animation's copy stays silent. It follows the game's own effects volume.
+• Your body and hands stay with you in fast swings. The game could leave your whole body out of the picture for moments at a time, so a web ended in the air with no hand on it. And where the game's own movement carries your shoulders away (a fast swing, a run, a hard punch), your hands no longer stop short of your controllers.
 • The stray straight web is gone. After a zip with one hand, a dead straight web could come out of the other hand for a moment, though that hand had shot nothing.
-• The launcher can download updates by itself now. Until this version it found them but could not fetch them ("Trust anchor for certification path not found"), so this one update has to be installed by hand.
 • The log tells a fight in full: every move by its name, your combos, the signs you answered or missed, and one line that sums the fight up. Fights themselves are untouched.
 • Everything else is 1.0.1 as it was; its news follows.
 
