@@ -1,17 +1,17 @@
 <p align=center><img src="docs/images/banner.png" alt="The Amazing Spider-Man 2 Quest VR" width="100%"></p>
 
 <p align=center>
-  <img alt="Experimental: 1.0.2" src="https://img.shields.io/badge/experimental-1.0.2-c8102e?style=for-the-badge">
+  <img alt="Experimental: 1.0.1" src="https://img.shields.io/badge/experimental-1.0.1-c8102e?style=for-the-badge">
   <img alt="Meta Quest 3, 3S, 2, Pro" src="https://img.shields.io/badge/Meta%20Quest-3%20%C2%B7%203S%20%C2%B7%202%20%C2%B7%20Pro-1c3faa?style=for-the-badge">
   <img alt="Standalone" src="https://img.shields.io/badge/standalone-no%20PC%20needed-0a1340?style=for-the-badge">
   <br>
-  <img alt="Version" src="https://img.shields.io/badge/version-1.0.2-c8102e?style=flat-square">
+  <img alt="Version" src="https://img.shields.io/badge/version-1.0.1-c8102e?style=flat-square">
   <img alt="Built on TASM2 Revived" src="https://img.shields.io/badge/built%20on-TASM2%20Revived-1c3faa?style=flat-square">
   <img alt="OpenXR" src="https://img.shields.io/badge/OpenXR-1.0-0a1340?style=flat-square">
   <img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-555?style=flat-square">
 </p>
 
-<p align=center><b>1.0.2 is the newest version, and an experimental one: 1.0.1's many new things, played on a Quest 3, with two quick fixes.<br>Coming from 1.0.0 or 1.0.1, install the small update APK by hand once; from 1.0.2 on the launcher does it. If you want the calmer version, <a href="../../releases/tag/v1.0.0">1.0.0</a> stays up. Feedback, logs and videos are welcome.</b></p>
+<p align=center><b>1.0.1 is the newest version, and an experimental one: a lot of new things at once, played on a Quest 3 so far.<br>If you want the calmer version, <a href="../../releases/tag/v1.0.0">1.0.0</a> stays up. Feedback, logs and videos are welcome.</b></p>
 
 <p align=center><b>Swing through Manhattan with your own hands. Look down and see his body. Fight with your own fists.</b><br>
 <sub>Unofficial fan port · standalone on Meta Quest · free, open source, logs welcome</sub></p>
@@ -45,8 +45,8 @@ Daxter). Everyone is credited in [Credits](#credits).
 > port's own code: building it needs your own copy of that TASM2 Revived APK, see [docs/BUILDING.md](docs/BUILDING.md).
 
 > [!IMPORTANT]
-> **Status: <!--v-->1.0.2<!--/v-->.** It is made on a **Quest 3** (1.0.0 and 1.0.1 were played there; the two fixes of
-> 1.0.2 have been checked on a PC only). On the 3S, 2 and Pro it should run, but nothing has been tested there. If something looks or feels off, a log helps most
+> **Status: <!--v-->1.0.1<!--/v-->.** It is made on a **Quest 3** (1.0.0 and 1.0.1 were
+> played there). On the 3S, 2 and Pro it should run, but nothing has been tested there. If something looks or feels off, a log helps most
 > ([Reporting a problem](#reporting-a-problem)).
 
 <table>
@@ -71,7 +71,7 @@ Daxter). Everyone is credited in [Credits](#credits).
 
 ## Contents
 
-[Install and play](#install-and-play) · [Features](#features) · [What's new](#whats-new-in-102) ·
+[Install and play](#install-and-play) · [Features](#features) · [What's new](#whats-new-in-101) ·
 [Planned](#planned) · [Known issues](#known-issues-and-planned-fixes) · [Controls](#controls) · [Options](#options) · [Reporting a problem](#reporting-a-problem) ·
 [Troubleshooting](#troubleshooting) · [Building](#building) · [Credits](#credits) · [License](#license)
 
@@ -93,11 +93,8 @@ or `adb` from a PC. About 3.5 GB free on the headset (the APK, and the game's da
    that a short setup asks how you play (standing or seated, your reach, your main hand) and shows the controls. The
    menus are on a big curved screen: point with either controller and pull the trigger.
 
-**Updating from 1.0.0 or 1.0.1**: install the small `-update.apk` from the [Releases](../../releases) page by hand this once: the launcher of
-those versions finds the update but cannot download it.
-
-**Updating** (from 1.0.2 on): the launcher looks for a newer release itself (Play page, Updates), takes the small update APK and installs
-it over this one; your saves and options stay. No need to uninstall first. If you ever do: every save slot is
+**Updating**: install the small `-update.apk` from the [Releases](../../releases) page by hand over the version you have; your saves and options
+stay. The launcher (Play page, Updates) finds a newer release, but in 1.0.0 and 1.0.1 it cannot download it; the next version mends that. No need to uninstall first. If you ever do: every save slot is
 copied to **Download/TASM2 Quest VR** by itself, and after a fresh install **Find my saves** (Play page, Game saves)
 puts your slots back.
 
@@ -217,13 +214,6 @@ Each VR feature has an off switch or a choice in the options; the defaults are t
 - **An updater**: the launcher asks this repository's latest release for its APK (the small update one when the game's
   data is already there), checks its size, GitHub's SHA-256 digest, the package and the signer, and installs it.
 - **Eye test** (Support): one eye's picture in both, or the game's own picture, to pin down any 3D fault.
-
-## What's new in 1.0.2
-
-- **You hear your web as you pull the trigger.** The game's sound engine played it a third of a second to a whole second late; the port
-  now plays the game's own web recordings itself, at once.
-- **The launcher downloads updates itself** from this version on.
-- **No stray web from your other hand.** A dead straight web could come out of it for a moment after a zip with one hand.
 
 ## What's new in 1.0.1
 
