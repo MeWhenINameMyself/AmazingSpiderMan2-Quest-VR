@@ -78,20 +78,22 @@ def wiring():
         bad.append("tasm2vr.cpp: the shot plays the swing's web sound (web_sound::kShot) and notes that it did")
     if 'game_sound("ev_mc_web_shot")' in shot:
         bad.append("tasm2vr.cpp: the shot still plays the combat/zip shot sound")
-    # (0.6.11: and once as the zip where he looks, look_zip; 1.0.1, item 77: and the pull off the ground or a wall)
-    if tasm2vr.count('web_heard("ev_mc_web_shot")') != 3 or 'game_sound("ev_mc_web_shot")' in tasm2vr:
-        bad.append("tasm2vr.cpp: the zip, the zip where he looks and the pull off the ground have \"ev_mc_web_shot\"")
     # 1.0.1 (item 77): the shot's sound is asked for before the game's step, in phys_webs_pulled, which runs before it
     pulled = body_of(tasm2vr, "void phys_webs_pulled(const MotionEvents& mev, bool play, double now) {")
     if "p.sound.trigger(now, web_heard(web_sound::kShot));" not in pulled:
         bad.append("tasm2vr.cpp: the shot's sound at the trigger (phys_webs_pulled)")
-    if "if (launch || l > sc) web_sound_zip(now, web_heard(\"ev_mc_web_shot\"), in_combat(now) || player_fighting());" not in pulled:
-        bad.append("tasm2vr.cpp: the pull off the ground or a wall sounds")
+    if "if (launch || l > sc) web_sound_zip(now, in_combat(now) || player_fighting());" not in pulled:
+        bad.append("tasm2vr.cpp: the pull off the ground or a wall leaves its clip's web shot out")
+    # 1.0.4 (the owner: "web sound should just play when you click trigger to shoot the web, and NO other times"): the port plays a web's
+    # sound at the trigger, as that web leaves the hand if it was not heard yet, and at the second asking: nowhere else
+    if len(re.findall(r"(?<![a-z_])web_heard\(", tasm2vr)) != 4 or tasm2vr.count("web_heard(web_sound::kShot)") != 3 or '"ev_mc_web_shot"' in tasm2vr:
+        bad.append("tasm2vr.cpp: a web sounds at its trigger only (three asks, all of the shot; none at a pull)")
+    people = (Path(__file__).resolve().parent.parent / "src/native/vr/people_play.inl").read_text(encoding="utf8")
+    if "case people_play::kPulled: continue;" not in people:
+        bad.append("people_play.inl: a pull on somebody's web is felt, not heard")
     call, step = tasm2vr.find("phys_webs_pulled(mev, play_3d, now);"), tasm2vr.find("const double t_step0 = now_seconds();")
     if call < 0 or step < 0 or call > step:
         bad.append("tasm2vr.cpp: phys_webs_pulled runs before the game's step")
-    if "if (!together) web_sound_zip(now, web_heard(\"ev_mc_web_shot\"), in_combat(now) || player_fighting());" not in tasm2vr:
-        bad.append("tasm2vr.cpp: both hands' zip cracks once")
     if "if (!p.sounded && p.sound.retry(now) && web_heard(web_sound::kShot))" not in tasm2vr:
         bad.append("tasm2vr.cpp: a shot whose sound could not play is tried again")
     if tasm2vr.count("game_sound(web_sound::kTension);") != 2:
@@ -105,11 +107,11 @@ def wiring():
     if "if (n != nullptr && n[0] == 'e' && web_door_hook(w, n)) {" not in door or \
             door.find("web_door_hook(w, n)") > door.find("g_web_sound_copies.load"):
         bad.append("game_events.cpp: the game's copy of a web that sounded is stopped at the door (sound_event_hook, first)")
-    if "web_sound::fly_copy(n, copies, ours) || zip" not in body_of(events, "bool web_door_hook(const std::uint32_t* r, const char* n) {"):
+    if "web_sound::fly_copy(n, copies, ours) || web_sound::shot_copy(n, g_shot_copies.load(std::memory_order_relaxed), ours) || zip" not in body_of(events, "bool web_door_hook(const std::uint32_t* r, const char* n) {"):
         bad.append("game_events.cpp: web_door_hook goes by web_sound::fly_copy")
-    if tasm2vr.count("web_sound_zip(now, web_heard(\"ev_mc_web_shot\"), in_combat(now) || player_fighting());") != 3 or \
-            "if (in_combat(now) || player_fighting()) web_sound_fight();" not in tasm2vr:
-        bad.append("tasm2vr.cpp: each of the three zips says it sounded, and a fight ends its copies")
+    if tasm2vr.count("web_sound_zip(now, in_combat(now) || player_fighting());") != 3 or \
+            "const bool fight = in_combat(now) || player_fighting() || now - s_tap_at < web_sound::kTapSounds;\n        web_sound_copies(" not in tasm2vr or "if (fight) web_sound_fight();" not in tasm2vr:
+        bad.append("tasm2vr.cpp: each of the three zips leaves its clip's web shot out, and a fight ends that")
     told = (SRC / "vr/play_told.inl").read_text(encoding="utf8") if "SRC" in globals() else (Path(__file__).resolve().parent.parent / "src/native/vr/play_told.inl").read_text(encoding="utf8")
     if "vr: 1.0.3 web sound in the game's engine: %s" not in told or "after > 1.2) continue;" not in told:
         bad.append("play_told.inl: every web sound of the game's engine is told, up to 1.2 s after the shot")
@@ -144,7 +146,7 @@ def wiring():
             bad.append("the game's file: its volume of a sound group (0x4dab10) and the names SFX and master")
     if "bool sounded = false;" not in tasm2vr[tasm2vr.find("struct PhysWeb {"):tasm2vr.find("PhysWeb g_phys[2];")]:
         bad.append("tasm2vr.cpp: PhysWeb.sounded")
-    flag = tasm2vr.find("web_sound_copies(play_3d && g_first_person && g_physics_on && copies);")
+    flag = tasm2vr.find("web_sound_copies(play_3d && g_first_person && g_physics_on && copies, fight);")
     step = tasm2vr.find("const double t_step0 = now_seconds();")
     if flag < 0 or step < 0 or flag > step:
         bad.append("tasm2vr.cpp: the frame's flag (first person, Physics, 3D play) before the game's step")
@@ -164,10 +166,10 @@ def wiring():
         bad.append("game_events.cpp: anim_event_hook leaves the copy out (returns before the game's handler) ahead of its compares")
     # (1.0.1, session 93: and for the web shot of a pull that was heard already, test_web_hold.py)
     # (1.0.3: and for the web shot of the clip that carries his zip, which the port sounded at the pull)
-    if hook.count("return true;") != 4 or "if (web_sound::shot_event(n) && now_seconds() < g_zip_copies.load(std::memory_order_relaxed)) {" not in hook or "if (web_sound::shot_event(n) && web_shot_heard()) return true;" not in hook or "if (web_sound::shot_event(n) && game_sound_quick(web_sound::kShotName)) return true;" not in hook:
+    if hook.count("return true;") != 4 or "if (web_sound::shot_event(n) && (g_shot_copies.load(std::memory_order_relaxed) || now_seconds() < g_zip_copies.load(std::memory_order_relaxed))) {" not in hook or "if (web_sound::shot_event(n) && web_shot_heard()) return true;" not in hook or "if (web_sound::shot_event(n) && game_sound_quick(web_sound::kShotName)) return true;" not in hook:
         bad.append("game_events.cpp: anim_event_hook skips the game's handler for those two sounds alone")
-    if "void web_sound_copies(bool on) { g_web_sound_copies.store(on, std::memory_order_relaxed); }" not in events or \
-            "void web_sound_copies(bool on);" not in events_h:
+    if "g_web_sound_copies.store(on, std::memory_order_relaxed);\n    g_shot_copies.store(on && !fight, std::memory_order_relaxed);" not in events or \
+            "void web_sound_copies(bool on, bool fight);" not in events_h:
         bad.append("game_events: web_sound_copies")
     if "e.web_sounds_left_out = g_web_sounds_left_out.exchange(0, std::memory_order_relaxed);" not in events:
         bad.append("game_events.cpp: the count reaches the frame")

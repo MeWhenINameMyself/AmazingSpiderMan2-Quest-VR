@@ -1,17 +1,17 @@
 <p align=center><img src="docs/images/banner.png" alt="The Amazing Spider-Man 2 Quest VR" width="100%"></p>
 
 <p align=center>
-  <img alt="Experimental: 1.0.3" src="https://img.shields.io/badge/experimental-1.0.3-c8102e?style=for-the-badge">
+  <img alt="Experimental: 1.0.4" src="https://img.shields.io/badge/experimental-1.0.4-c8102e?style=for-the-badge">
   <img alt="Meta Quest 3, 3S, 2, Pro" src="https://img.shields.io/badge/Meta%20Quest-3%20%C2%B7%203S%20%C2%B7%202%20%C2%B7%20Pro-1c3faa?style=for-the-badge">
   <img alt="Standalone" src="https://img.shields.io/badge/standalone-no%20PC%20needed-0a1340?style=for-the-badge">
   <br>
-  <img alt="Version" src="https://img.shields.io/badge/version-1.0.3-c8102e?style=flat-square">
+  <img alt="Version" src="https://img.shields.io/badge/version-1.0.4-c8102e?style=flat-square">
   <img alt="Built on TASM2 Revived" src="https://img.shields.io/badge/built%20on-TASM2%20Revived-1c3faa?style=flat-square">
   <img alt="OpenXR" src="https://img.shields.io/badge/OpenXR-1.0-0a1340?style=flat-square">
   <img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-555?style=flat-square">
 </p>
 
-<p align=center><b>1.0.3 is the newest version, and an experimental one: 1.0.1's many new things, with a few quick fixes.<br>Coming from 1.0.0 or 1.0.1, install the small update APK by hand once; from 1.0.3 on the launcher does it. If you want the calmer version, <a href="../../releases/tag/v1.0.0">1.0.0</a> stays up. Feedback, logs and videos are welcome.</b></p>
+<p align=center><b>1.0.4 is the newest version, and an experimental one: 1.0.1's many new things, with a few quick fixes.<br>Coming from 1.0.0 or 1.0.1, install the small update APK by hand once; from 1.0.3 on the launcher does it. If you want the calmer version, <a href="../../releases/tag/v1.0.0">1.0.0</a> stays up. Feedback, logs and videos are welcome.</b></p>
 
 <p align=center><b>Swing through Manhattan with your own hands. Look down and see his body. Fight with your own fists.</b><br>
 <sub>Unofficial fan port · standalone on Meta Quest · free, open source, logs welcome</sub></p>
@@ -45,8 +45,8 @@ Daxter). Everyone is credited in [Credits](#credits).
 > port's own code: building it needs your own copy of that TASM2 Revived APK, see [docs/BUILDING.md](docs/BUILDING.md).
 
 > [!IMPORTANT]
-> **Status: <!--v-->1.0.3<!--/v-->.** It is made on a **Quest 3** (1.0.0 and 1.0.1 were played there; the fixes of
-> 1.0.3 have been checked on a PC only). On the 3S, 2 and Pro it should run, but nothing has been tested there. If something looks or feels off, a log helps most
+> **Status: <!--v-->1.0.4<!--/v-->.** It is made on a **Quest 3** (up to 1.0.3 it was played there; the one fix of
+> 1.0.4 has been checked on a PC only). On the 3S, 2 and Pro it should run, but nothing has been tested there. If something looks or feels off, a log helps most
 > ([Reporting a problem](#reporting-a-problem)).
 
 <table>
@@ -71,7 +71,7 @@ Daxter). Everyone is credited in [Credits](#credits).
 
 ## Contents
 
-[Install and play](#install-and-play) · [Features](#features) · [What's new](#whats-new-in-103) ·
+[Install and play](#install-and-play) · [Features](#features) · [What's new](#whats-new-in-104) ·
 [Planned](#planned) · [Known issues](#known-issues-and-planned-fixes) · [Controls](#controls) · [Options](#options) · [Reporting a problem](#reporting-a-problem) ·
 [Troubleshooting](#troubleshooting) · [Building](#building) · [Credits](#credits) · [License](#license)
 
@@ -217,6 +217,10 @@ Each VR feature has an off switch or a choice in the options; the defaults are t
 - **An updater**: the launcher asks this repository's latest release for its APK (the small update one when the game's
   data is already there), checks its size, GitHub's SHA-256 digest, the package and the signer, and installs it.
 - **Eye test** (Support): one eye's picture in both, or the game's own picture, to pin down any 3D fault.
+
+## What's new in 1.0.4
+
+- **Your web sounds when you shoot it, and only then.** A pull on it, for a zip or on somebody, is felt but silent.
 
 ## What's new in 1.0.3
 

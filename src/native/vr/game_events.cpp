@@ -344,6 +344,7 @@ std::atomic<bool> g_web_sound_copies{false};
 std::atomic<int> g_web_sounds_left_out{0};
 // 1.0.3 (web_sound.h fly_copy, ZipCopies; WebDoor)
 std::atomic<double> g_zip_copies{-1};
+std::atomic<bool> g_shot_copies{false};  // 1.0.4 (web_sound.h shot_copy)
 std::mutex g_door_m;
 WebDoor g_door[24];
 int g_door_n = 0;
@@ -366,7 +367,7 @@ bool web_door_hook(const std::uint32_t* r, const char* n) {
     const double now = now_seconds();
     const bool zip = !ours && now < g_zip_copies.load(std::memory_order_relaxed) &&
                      (std::strcmp(n, web_sound::kShotName) == 0 || std::strcmp(n, web_sound::kShot) == 0);
-    const bool out = web_sound::fly_copy(n, copies, ours) || zip;
+    const bool out = web_sound::fly_copy(n, copies, ours) || web_sound::shot_copy(n, g_shot_copies.load(std::memory_order_relaxed), ours) || zip;
     const std::uint32_t from = r[14];
     const bool by_clip = from >= 0x2e1168u + kBias && from < 0x2e1d50u + kBias;
     std::lock_guard<std::mutex> lock(g_door_m);
@@ -401,8 +402,8 @@ bool anim_event_hook(Cpu& cpu) {
                         "(one web, one sound, at the shot)");
         return true;
     }
-    // 1.0.3: the zip's clip: the port sounded the zip as he pulled
-    if (web_sound::shot_event(n) && now_seconds() < g_zip_copies.load(std::memory_order_relaxed)) {
+    // 1.0.3: the zip's clip; 1.0.4: any web shot of the game's while his own web is out, out of a fight: that web was heard at the trigger
+    if (web_sound::shot_event(n) && (g_shot_copies.load(std::memory_order_relaxed) || now_seconds() < g_zip_copies.load(std::memory_order_relaxed))) {
         g_web_sounds_left_out.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
@@ -2758,10 +2759,13 @@ GameEvents take_game_events() {
 
 void threat_watch(bool on) { g_threat_on.store(on, std::memory_order_relaxed); }
 
-void web_sound_copies(bool on) { g_web_sound_copies.store(on, std::memory_order_relaxed); }  // 0.6.10 (web_sound.h)
-void web_sound_zip(double now, bool sounded, bool fight) {  // 1.0.3
+void web_sound_copies(bool on, bool fight) {  // 0.6.10 (web_sound.h)
+    g_web_sound_copies.store(on, std::memory_order_relaxed);
+    g_shot_copies.store(on && !fight, std::memory_order_relaxed);  // 1.0.4
+}
+void web_sound_zip(double now, bool fight) {  // 1.0.3
     web_sound::ZipCopies z;
-    z.zipped(now, sounded, fight);
+    z.zipped(now, fight);
     g_zip_copies.store(z.until, std::memory_order_relaxed);
 }
 void web_sound_fight() { g_zip_copies.store(-1, std::memory_order_relaxed); }

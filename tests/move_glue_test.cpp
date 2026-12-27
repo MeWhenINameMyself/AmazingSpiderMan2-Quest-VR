@@ -100,7 +100,7 @@ void set_swing_anchor(bool on, const float*) { g_anchored = on; }
 bool player_fighting() { return false; }
 bool in_combat(double) { return false; }
 bool web_heard(const char* e) { return game_sound(e); }  // (1.0.3: the port's own playing; here: whether it was asked)
-void web_sound_zip(double, bool, bool) {}
+void web_sound_zip(double, bool) {}
 bool game_sounds_work() { return false; }
 bool g_at_game_cam = false;
 struct { bool out[2]; bool web_out(int h) const { return out[h]; } } g_motion;

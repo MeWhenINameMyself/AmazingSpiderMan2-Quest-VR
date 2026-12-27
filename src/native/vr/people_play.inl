@@ -95,7 +95,7 @@ void people_carry_out(JNIEnv* env, const people_play::Out& out, double now) {
         switch (out.sound[k]) {
             case people_play::kShot: ok = game_sound(name = web_sound::kShot); break;
             case people_play::kTight: ok = game_sound(name = web_sound::kTension); break;
-            case people_play::kPulled: ok = game_sound(name = "ev_mc_web_shot"); break;
+            case people_play::kPulled: continue;  // 1.0.4: felt, not heard: that web was heard at the trigger (web_sound.h shot_copy)
             case people_play::kGrabbed: ok = port_sound(env, name = "grab", 0.8f); break;
             case people_play::kChomp: ok = port_sound(env, name = "chomp", 1.0f); break;
             case people_play::kGulp: ok = port_sound(env, name = "gulp", 0.9f); break;

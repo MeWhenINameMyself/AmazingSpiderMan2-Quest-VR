@@ -582,19 +582,35 @@ void his_video_of_102() {
         }
     }
     web_sound::ZipCopies z;
-    z.zipped(10, true, false);
+    z.zipped(10, false);
     check(z.on(10.2) && z.on(10.95) && !z.on(11.05), "a zip's clip is its copy for a second");
-    z.zipped(20, true, true);
+    z.zipped(20, true);
     check(!z.on(20.1), "never in a fight");
-    z.zipped(30, false, false);
-    check(!z.on(30.1), "nor for a zip that did not sound");
-    z.zipped(40, true, false), z.end();
+    z.zipped(40, false), z.end();
     check(!z.on(40.1), "a fight ends it");
     check(web_sound::web_name("ev_mc_web_fly") && web_sound::web_name("ev_mc_web_tension") && !web_sound::web_name("ev_sfx_web_trap_impact"), "the names told");
 }
 
+// 1.0.4 his log of 1.0.3 (74.198 the shot, 74.874 the game's own web shot as its swing began on that web; not in a fight): left out now.
+void his_log_of_103() {
+    web_sound::Copies c;
+    const bool live[2] = {true, false}, gone[2] = {false, false}, yes[2] = {true, true}, no[2] = {false, false};
+    bool copies = false;
+    for (double t = 74.198; t <= 74.874; t += 1.0 / 72) copies = c.frame(live, yes, t);
+    check(web_sound::shot_copy("ev_mc_web_shot", copies, false), "the game's web shot on his web that sounded is left out");
+    check(!web_sound::shot_copy("ev_mc_web_shot", copies, true), "the port's own ask is heard");
+    for (const char* other : {"ev_mc_web_fly", "ev_mc_web_pellet_shot", "ev_mc_web_fast_shot", "ev_sfx_punch", ""}) check(!web_sound::shot_copy(other, copies, false), "%s is not its", other);
+    check(!web_sound::shot_copy(nullptr, copies, false), "no name");
+    check(!web_sound::shot_copy("ev_mc_web_shot", false, false), "with no web of his out (or in a fight) the game's is heard");
+    for (double t = 74.874; t <= 75.6; t += 1.0 / 72) copies = c.frame(gone, no, t);
+    check(!copies, "and again once his web is gone for a while");
+    web_sound::Copies d;
+    check(!d.frame(live, no, 1.0), "a web that could not sound keeps the game's");
+}
+
 int main() {
     his_video_of_102();
+    his_log_of_103();
     the_quick_way();
     the_decision();
     the_shot_sounds_in_its_own_frame();

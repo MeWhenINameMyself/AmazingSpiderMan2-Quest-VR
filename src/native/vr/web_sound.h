@@ -141,12 +141,21 @@ inline float voice_gain(int voice, float effects) {
 inline bool fly_copy(const char* name, bool copies_now, bool the_ports_own) {
     return copies_now && !the_ports_own && name != nullptr && std::strcmp(name, kShot) == 0;
 }
-// The same for a zip out of a fight: the port sounds it at the pull; the web shot of the clip that carries him is its copy for
-// kZipCopy s. A fight ends it at once (end): there a web shot is another web.
+// 1.0.4 (his 1.0.3 test: "when i am swinging and pull the web ... it plays the web sound again ... web sound should just play when you
+// click trigger to shoot the web, and NO other times when said web is being used"). His log: the port played "ev_mc_web_shot" at each of
+// his 15 zips (since 1.0.1, item 77), and once the game's own code (0x2f0128) did, 0.67 s after his shot, as its swing began on that
+// web. So a pull has no sound, by one hand or both, on a wall, in the air or on somebody; and out of a fight the game's web shot is left
+// out while a web of his that sounded is out. In a fight a web shot of the game's is another web, by another trigger: as it was.
+inline bool shot_copy(const char* name, bool copies_out_of_a_fight, bool the_ports_own) {
+    return copies_out_of_a_fight && shot_sound(name, the_ports_own);
+}
+inline constexpr double kTapSounds = 1.0;  // (s) after a tap of the trigger the game's web shot is that tap's: heard
+// ... and out of a fight the web shot of the clip that carries him on a zip, for kZipCopy s after the pull (the web may be let go by
+// then). A fight ends it at once (end).
 struct ZipCopies {
     static constexpr double kZipCopy = 1.0;
     double until = -1;
-    void zipped(double now, bool sounded, bool fight) { until = sounded && !fight ? now + kZipCopy : -1; }
+    void zipped(double now, bool fight) { until = fight ? -1 : now + kZipCopy; }
     void end() { until = -1; }
     bool on(double now) const { return now < until; }
 };

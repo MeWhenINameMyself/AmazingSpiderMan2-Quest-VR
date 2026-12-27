@@ -56,9 +56,9 @@ struct GameEvents {
 
 // 0.6.10 (web_sound.h): each VR frame before the game's step: whether the game's own swing web sound is a copy now (a web of
 // the port's is out whose sound played as it left the hand); his animation event of that sound is then left out
-void web_sound_copies(bool on);
-// 1.0.3: a zip of the port's has sounded (web_sound.h ZipCopies); `fight`: he fights now (ends it)
-void web_sound_zip(double now, bool sounded, bool fight);
+void web_sound_copies(bool on, bool fight);
+// 1.0.3: he pulls on his web (1.0.4: silent; web_sound.h ZipCopies); `fight`: he fights now (ends it)
+void web_sound_zip(double now, bool fight);
 void web_sound_fight();
 // 1.0.3: every web sound asked of the game's engine, for the log: when, by whom, played or left out
 struct WebDoor {

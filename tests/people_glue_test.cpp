@@ -265,7 +265,7 @@ static void frames_of_play() {
             CHECK(p.ov.web[1].on && !p.ov.web[0].on, "his web is drawn, from that hand");
             if (first) CHECK(p.off_web(1, c) < 0.45f, "... to him: %g m off", p.off_web(1, c));
             p.fi.controls.right_grip = 1, p.run(3), p.run(12, 1, {0, 0.6f, 4.0f}), p.run(4);
-            CHECK(his(c) && at_of(c).y < 6.6f && s_clips > 1 && s_game_sounds > 1, "pulled, he comes: %g", at_of(c).y);
+            CHECK(his(c) && at_of(c).y < 6.6f && s_clips > 1 && s_game_sounds == 1, "pulled, he comes: %g; one web, one sound (1.0.4): %ld", at_of(c).y, long(s_game_sounds));
             p.run(6, 1, {3.0f, 1, 0}), p.fi.controls.right_grip = p.fi.controls.right_trigger = 0, p.run(2);
             CHECK(!g_hand_full[1], "the open hand is the player's again");
             const long full = p.full[1];

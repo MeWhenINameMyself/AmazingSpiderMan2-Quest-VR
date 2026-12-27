@@ -8108,7 +8108,7 @@ void phys_webs_pulled(const MotionEvents& mev, bool play, double now) {
                     for (float& v : z) v *= speed / std::max(l, 1.0f);
                     if (l > sc) swing_drive_zip(z);
                 }
-                if (launch || l > sc) web_sound_zip(now, web_heard("ev_mc_web_shot"), in_combat(now) || player_fighting());  // 1.0.1 (item 77: a pull off the ground or a wall was silent)
+                if (launch || l > sc) web_sound_zip(now, in_combat(now) || player_fighting());  // 1.0.4 (no sound of its own: his web was heard at the trigger)
                 g_yank[h].clear();
                 g_yank[h].last = now;  // (this pull is spent)
                 g_look_from = now + kYankWithin + kYankBrace;  // 0.6.11 (nor is it the zip where he looks, once he is up)
@@ -8608,7 +8608,7 @@ bool look_zip(const quest::FrameInfo& fi, const WorldFromRoom& w, float y, doubl
     }
     g_look_yank.clear();
     g_look_from = now + kYankBrace;
-    web_sound_zip(now, web_heard("ev_mc_web_shot"), in_combat(now) || player_fighting());
+    web_sound_zip(now, in_combat(now) || player_fighting());  // 1.0.4 (silent, as every pull)
     if (both) {
         g_ps.look_two++;
         TVR_LOG_LIMITED(40, kInfo, "vr: 1.0.1 zip: two hands as one where he looks (%.1f m/s at the peak): thrown at %.1f m/s (he went "
@@ -8934,7 +8934,7 @@ void phys_web_hands(const quest::FrameInfo& fi, const MotionEvents& mev, bool se
                 if (zipped) {
                     web.rope.tug_at = now;
                     web.rope.tug = 1;
-                    if (!together) web_sound_zip(now, web_heard("ev_mc_web_shot"), in_combat(now) || player_fighting());  // 1.0.1 (item 77: both hands together are one zip, one crack)
+                    web_sound_zip(now, in_combat(now) || player_fighting());  // 1.0.4 (silent: "web sound should just play when you click trigger to shoot the web")
                     g_ps.zips++;
                     g_ps.zip_most = std::max(g_ps.zip_most, speed);
                 }
@@ -11352,8 +11352,11 @@ void j_step(JNIEnv* env, jclass cls) {
         const bool sounded[2] = {g_phys[0].sounded, g_phys[1].sounded};
         if (mev.tap_late[0] || mev.tap_late[1]) s_copies.none();  // 1.0.1 (session 93)
         const bool copies = s_copies.frame(live, sounded, now);
-        web_sound_copies(play_3d && g_first_person && g_physics_on && copies);
-        if (in_combat(now) || player_fighting()) web_sound_fight();  // 1.0.3 (web_sound.h ZipCopies)
+        static double s_tap_at = -100;  // 1.0.4: a tap is a new web by a new pull of the trigger, also before the fight has begun
+        if (mev.web_tap[0] || mev.web_tap[1]) s_tap_at = now;
+        const bool fight = in_combat(now) || player_fighting() || now - s_tap_at < web_sound::kTapSounds;
+        web_sound_copies(play_3d && g_first_person && g_physics_on && copies, fight);
+        if (fight) web_sound_fight();  // 1.0.3 (web_sound.h ZipCopies)
     }
     hit_stop_allow(g_settings.hit_stop && play_3d && !g_opts_shown);
     {  // 1.0.1 (item 51, cfx; combat_feel.h): his blow on its way for this step (first person 3D play; no menu, VR options,
