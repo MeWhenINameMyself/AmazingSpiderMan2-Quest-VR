@@ -368,6 +368,8 @@ bool anim_event_hook(Cpu& cpu) {
     }
     // 1.0.1 (item 77; session 93, web_hold.h): the web shot of a pull whose long web was heard and let go at once: one pull, one sound
     if (web_sound::shot_event(n) && web_shot_heard()) return true;
+    // 1.0.2: a web of his fight leaves his hand now, as the game says: the same recording, by the port's quick way (it cannot: the game's own)
+    if (web_sound::shot_event(n) && game_sound_quick(web_sound::kShotName)) return true;
     if (std::strcmp(n, "landing_sound") == 0) g_landings.fetch_add(1, std::memory_order_relaxed);
     else if (std::strcmp(n, "swing_web_shoot") == 0) {
         g_swing_webs.fetch_add(1, std::memory_order_relaxed);

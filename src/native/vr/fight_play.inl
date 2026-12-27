@@ -79,7 +79,8 @@ int fight_button(int teach, int enemy, double now) {
 void fight_done(int teach, int enemy, double now, const char* how) {
     const double ms = g_signs.offers.done(teach, enemy, now);
     if (ms < 0) return;
-    TVR_LOG_LIMITED(60, kInfo, "vr: 1.0.1 fight signs: %s answered %.0f ms after its sign, by %s (enemy %d)", signs::kTeachRows[teach].key, ms, how, enemy);
+    g_tale.met++;
+    TVR_LOG_LIMITED(600, kInfo, "vr: 1.0.1 fight signs: %s answered %.0f ms after its sign, by %s (enemy %d)", signs::kTeachRows[teach].key, ms, how, enemy);
 }
 
 void fight_wrapped(int id, const char* by, double now);
@@ -218,7 +219,7 @@ bool fight_wrap_offered(int h) {
     const bool gives_up = from >= 0 && s.foes_at - from > signs::kWrapGivesUp;
     if (from >= 0 && s.foes_at - from > signs::kWrapHold && s.wrap_for[h] != (gives_up ? -from : from)) {
         s.wrap_for[h] = gives_up ? -from : from;
-        TVR_LOG_LIMITED(60, kInfo, "vr: 1.0.1 fight signs: the %s hand's held web %s (enemy %d, dazed, %.1f m off)", h == 0 ? "left" : "right",
+        TVR_LOG_LIMITED(300, kInfo, "vr: 1.0.1 fight signs: the %s hand's held web %s (enemy %d, dazed, %.1f m off)", h == 0 ? "left" : "right",
                         gives_up ? "was not taken by the game as a wrap: it goes to whom it points at" : "is the wrap of a dazed one, no web on a person", near->id, static_cast<double>(near->dist));
     }
     return !gives_up;
@@ -233,7 +234,7 @@ void fight_wrapped(int id, const char* by, double now) {
         const float k = s.held_by == h ? 1.0f : 0.45f;
         clip(h, now, 0.50f * k, 0.05f, 0.04f, kFeelCombat), clip(h, now + 0.12, 0.70f * k, 0.05f, 0.04f, kFeelCombat), clip(h, now + 0.26, 0.95f * k, 0.09f, 0.20f, kFeelCombat);
     }
-    TVR_LOG_LIMITED(60, kInfo, "vr: 1.0.1 fight signs: enemy %d is wrapped (%s; the web held %.0f ms by %s)", id, by, s.held_for * 1000.0, s.held_by == 2 ? "B" : s.held_by == 0 ? "the left hand" : s.held_by == 1 ? "the right hand" : "nobody now");
+    TVR_LOG_LIMITED(300, kInfo, "vr: 1.0.1 fight signs: enemy %d is wrapped (%s; the web held %.0f ms by %s)", id, by, s.held_for * 1000.0, s.held_by == 2 ? "B" : s.held_by == 0 ? "the left hand" : s.held_by == 1 ? "the right hand" : "nobody now");
 }
 void fight_began(int skill, double now) {  // (an attack of his begins: combat_begins_frame)
     if (skill == 78) fight_wrapped(-1, "the game's wrap began", now);
@@ -270,7 +271,7 @@ void fight_signs_pad(const MotionEvents& mev, const quest::FrameInfo& fi, double
         }
         if (!any && s.over_missed && now - s.over_at < 0.8) {
             s.over_missed = false;
-            TVR_LOG_LIMITED(30, kInfo, "vr: 1.0.1 fight signs: %s came %.0f ms after the blow's window had closed", how, (now - s.over_at) * 1000.0);
+            TVR_LOG_LIMITED(300, kInfo, "vr: 1.0.1 fight signs: %s came %.0f ms after the blow's window had closed", how, (now - s.over_at) * 1000.0);
         }
     }
 }
@@ -356,7 +357,8 @@ int fight_signs_marks(CombatMark* m, int n, const marks::MarkIn& in, const quest
     const int k = s.offers.sweep(now, !gate && !danger && g_fm.mash < 0 && g_fd.on < 0, e, signs::Offers::kMost);
     for (int i = 0; i < k; i++) {
         if (e[i].done) continue;
-        TVR_LOG_LIMITED(60, kInfo, "vr: 1.0.1 fight signs: %s on enemy %d stood %.0f ms and was not answered", signs::kTeachRows[e[i].teach].key, e[i].enemy, e[i].lasted * 1000.0);
+        g_tale.missed++;
+        TVR_LOG_LIMITED(600, kInfo, "vr: 1.0.1 fight signs: %s on enemy %d stood %.0f ms and was not answered", signs::kTeachRows[e[i].teach].key, e[i].enemy, e[i].lasted * 1000.0);
     }
     fight_lessons_save(now);
     s.marks_at = now;

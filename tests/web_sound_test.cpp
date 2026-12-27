@@ -548,7 +548,21 @@ void the_shot_sounds_in_its_own_frame() {
               !drop_tension(nullptr, true, false), "no other sound is left out");
 }
 
+// 1.0.2: which of the game's sounds the port plays itself at the trigger, and how loud (his video: 0.268 of the recording at 85 %)
+void the_quick_way() {
+    using namespace web_sound;
+    check(voice_of("ev_mc_web_fly") == kVoiceFly && voice_of("ev_mc_web_shot") == kVoiceShot, "the web shot and the zip have a voice");
+    check(voice_of("ev_mc_web_tension") == kVoiceNone && voice_of("ev_sfx_mc_spider_sense") == kVoiceNone && voice_of("") == kVoiceNone && voice_of(nullptr) == kVoiceNone,
+          "nothing else of the game's has");
+    check(std::fabs(voice_gain(kVoiceFly, 0.85f) - 0.268f) < 0.003f, "as loud as the game played it on his video: %.3f", static_cast<double>(voice_gain(kVoiceFly, 0.85f)));
+    check(voice_gain(kVoiceShot, 0.85f) > voice_gain(kVoiceFly, 0.85f), "the zip a decibel louder, as in the game's list");
+    check(voice_gain(kVoiceFly, 0) == 0 && voice_gain(kVoiceShot, 0) == 0, "the effects slider all the way down: silent");
+    check(voice_gain(kVoiceFly, -1) == voice_gain(kVoiceFly, kEffectsUnknown) && voice_gain(kVoiceFly, 7) == voice_gain(kVoiceFly, 1) && voice_gain(kVoiceFly, NAN) == voice_gain(kVoiceFly, kEffectsUnknown),
+          "a slider not read, or nonsense: a sane loudness");
+}
+
 int main() {
+    the_quick_way();
     the_decision();
     the_shot_sounds_in_its_own_frame();
     a_shot_while_the_game_holds_its_play();

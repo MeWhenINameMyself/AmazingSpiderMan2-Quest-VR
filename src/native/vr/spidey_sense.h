@@ -728,6 +728,12 @@ bool hit_stop_froze();         // the game has frozen for a hard punch in this r
 // them: "ev_mc_web_shot" for a zip, 0.6.10 "ev_mc_web_fly" (web_sound.h) for a web the port shoots. Nothing while the game
 // has no sound yet. 0.6.10: true when it was taken (false: four already wait for this step).
 bool game_sound(const char* event);
+// 1.0.2 (web_sound.h voice_of): the port's quick way for one of the game's sounds, asked first by game_sound: true = it plays now.
+// nullptr asks whether it can play at all. Unset, or false: the game's own way, as before.
+using SoundVoice = bool (*)(const char* event);
+void game_sound_voice(SoundVoice play);
+bool game_sound_quick(const char* event);  // only the quick way: false = it cannot play, nothing was asked of the game
+float game_effects_volume();  // the game's own effects slider times its master one, 0 .. 1 (-1: not read yet)
 playlog::Sounds& sounds_told();  // 1.0.1 (item 88, play_log.h): what became of each
 // 0.6.10: the port's calls of the game's sounds can play now (the game's sound manager made, the calls not off after a crash,
 // the game's steps taking the queue: within the last half second)

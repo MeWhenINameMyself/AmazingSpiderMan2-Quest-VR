@@ -104,6 +104,27 @@ def wiring():
     play = body_of(sense, "bool play_event(const char* name) {")
     if not re.search(r"t_port_sound = true;\n    game_call\(kPlayEvent, args, 7\);\n    t_port_sound = false;", play):
         bad.append("spidey_sense.cpp: the port's own sound calls are marked")
+    # 1.0.2: the port's quick way first (WebSound.java: the game's own recordings), the game's own when it cannot
+    ask = body_of(sense, "bool game_sound(const char* event) {")
+    if "if (game_sound_quick(event)) {" not in ask or ask.find("game_sound_quick(event)") > ask.find("for (auto& s : g_sounds)"):
+        bad.append("spidey_sense.cpp: game_sound asks the port's quick way first")
+    if "play != nullptr && play(nullptr)) return true;" not in body_of(sense, "bool game_sounds_work() {"):
+        bad.append("spidey_sense.cpp: game_sounds_work knows the quick way")
+    voice = body_of(tasm2vr, "bool web_voice(const char* event) {")
+    if "g_webless" not in voice or "web_sound::voice_gain(voice, game_effects_volume())" not in voice or "game_sound_voice(&web_voice);" not in tasm2vr:
+        bad.append("tasm2vr.cpp: web_voice, as loud as the game's sliders say, nothing for one without webs")
+    if 'find(g_web_sound_cls, "play", "(IF)Z")' not in tasm2vr:
+        bad.append("tasm2vr.cpp: WebSound.play found")
+    java = (ROOT / "src/java/io/github/moistman42069/tasm2revr/vr/WebSound.java").read_text(encoding="utf8")
+    if "public static boolean play(final int kind, final float gain)" not in java or '{"fly", "shot"}' not in java or "RATE = 48000" not in java:
+        bad.append("WebSound.java: play(int, float), its two kinds, the headset's own rate")
+    if 'WEB_SOUNDS = "web_sounds"' not in (ROOT / "tools/build.py").read_text(encoding="utf8"):
+        bad.append("build.py: the recordings are packed")
+    game = game_file()
+    if game is not None:
+        # her get-volume: ldr r0, [r0, #0x2a0]; b 0xbd4024; the two groups' names; softfp (the float comes back in r0)
+        if word(game, 0x4dab10) != 0xe59002a0 or branch_target(game, 0x4dab14) != 0xbd4024 or at(game, 0x1191424, 4) != b"SFX\0" or at(game, 0x1192004, 7) != b"master\0":
+            bad.append("the game's file: its volume of a sound group (0x4dab10) and the names SFX and master")
     if "bool sounded = false;" not in tasm2vr[tasm2vr.find("struct PhysWeb {"):tasm2vr.find("PhysWeb g_phys[2];")]:
         bad.append("tasm2vr.cpp: PhysWeb.sounded")
     flag = tasm2vr.find("web_sound_copies(play_3d && g_first_person && g_physics_on && copies);")
@@ -125,7 +146,7 @@ def wiring():
     if drop < 0 or first < 0 or drop > first or "return true;" not in hook[drop:first]:
         bad.append("game_events.cpp: anim_event_hook leaves the copy out (returns before the game's handler) ahead of its compares")
     # (1.0.1, session 93: and for the web shot of a pull that was heard already, test_web_hold.py)
-    if hook.count("return true;") != 2 or "if (web_sound::shot_event(n) && web_shot_heard()) return true;" not in hook:
+    if hook.count("return true;") != 3 or "if (web_sound::shot_event(n) && web_shot_heard()) return true;" not in hook or "if (web_sound::shot_event(n) && game_sound_quick(web_sound::kShotName)) return true;" not in hook:
         bad.append("game_events.cpp: anim_event_hook skips the game's handler for those two sounds alone")
     if "void web_sound_copies(bool on) { g_web_sound_copies.store(on, std::memory_order_relaxed); }" not in events or \
             "void web_sound_copies(bool on);" not in events_h:

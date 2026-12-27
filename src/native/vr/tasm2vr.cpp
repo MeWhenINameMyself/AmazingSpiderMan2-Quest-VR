@@ -39,6 +39,7 @@
 #include "vr/combat_colours.h"  // 1.0.1 (item 83)
 #include "vr/fight_signs.h"     // 1.0.1 (item 99)
 #include "vr/fight_arm.h"       // 1.0.1 (item 99)
+#include "vr/fight_tale.h"      // 1.0.2: a fight told in the log
 #include "vr/web_colour.h"     // 0.6.11 (v68)
 #include "vr/character_web.h"  // 1.0.1 (item 87)
 #include "vr/web_line_life.h"  // 1.0.1 (item 35)
@@ -218,6 +219,7 @@ bool in_combat(double now) { return now < g_combat_until; }
 web_taps::FightLatch g_fight;
 long g_fight_bridged = 0;  // (its count at the last 10 s line)
 bool player_fighting() { return g_fight.on; }
+tale::Tale g_tale;  // 1.0.2 (vr/fight_tale.h): his moves, combos and signs, for the log alone
 bool fight_step(bool play, double now) {
     web_taps::FightNow n;
     n.play = play;
@@ -231,6 +233,16 @@ bool fight_step(bool play, double now) {
             if (g_fight.on) LOGI("vr: a fight begins (his state type %d, the game's own word %d)", n.type, n.flag);
             else LOGI("vr: the fight ends after %.1f s: %s (his state type %d, the game's own word %d)", now - g_fight.since,
                       web_taps::fight_end(g_fight.why), n.type, n.flag);
+        }
+        if (g_fight.on) g_tale.begin(now);
+        else if (g_tale.on) {
+            LOGI("vr: 1.0.2 the fight told: %s", g_tale.told(now).c_str());
+            g_tale.on = false;
+        }
+    }
+    if (g_tale.on) {
+        if (const int c = g_tale.count(hud_combo()); c > 0) {
+            TVR_LOG_LIMITED(600, kInfo, "vr: 1.0.2 combat: the combo of %d ended, %.2f s after his last move began", c, now - g_tale.moved);
         }
     }
     return in;
@@ -3747,6 +3759,28 @@ bool port_sound_at(JNIEnv* env, const char* name, float gain, const float at[3],
     const bool played = java_ok(env, "a placed sound of the port's", s_broken);
     TVR_LOG_LIMITED(60, kInfo, "vr: 1.0.1 the port's own sound %s, placed: left %.2f, right %.2f: %s", name, static_cast<double>(g.left), static_cast<double>(g.right), played ? "asked" : "FAILED");
     return played;
+}
+
+// 1.0.2 (web_sound.h voice_of; WebSound.java): his web's sound at the trigger: the game's own recordings, by Android's quick way.
+// Asked by game_sound for every sound of the game's (nullptr: could it?); no: the game's own way, hundreds of milliseconds later.
+jclass g_web_sound_cls = nullptr;
+jmethodID g_web_sound_play = nullptr;
+long g_voiced[2] = {0, 0}, g_unvoiced = 0;  // the 10 s log
+bool web_voice(const char* event) {
+    static bool s_broken = false;
+    const int voice = web_sound::voice_of(event);
+    if (s_broken || g_vm == nullptr || g_web_sound_play == nullptr || g_webless || (event != nullptr && voice == web_sound::kVoiceNone)) return false;
+    JNIEnv* env = nullptr;
+    if (g_vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK || env == nullptr) return false;
+    const float gain = web_sound::voice_gain(voice, game_effects_volume());
+    const bool plays = env->CallStaticBooleanMethod(g_web_sound_cls, g_web_sound_play, static_cast<jint>(voice), static_cast<jfloat>(gain)) == JNI_TRUE;
+    if (!java_ok(env, "his web's sound", s_broken)) return false;
+    if (event == nullptr) return plays;
+    if (plays) g_voiced[voice]++;
+    else g_unvoiced++;
+    TVR_LOG_LIMITED(6, kInfo, "vr: 1.0.2 his web's sound: %s, at %.2f: %s", event, static_cast<double>(gain),
+                    plays ? "the game's own recording, played by the port as he pulls" : "not ready: the game's own way is asked (heard later)");
+    return plays;
 }
 
 jobject direct_buffer(JNIEnv* env, std::vector<std::uint8_t>& memory, size_t size) {
@@ -7493,7 +7527,7 @@ void combat51_after_pad(const MotionEvents& mev, const quest::FrameInfo& fi, dou
     if (mev.finisher_by != 0) {
         s.finishers++;
         s.used_finisher = s.used_finisher || mev.finisher_by != moves::kFinPunch;
-        TVR_LOG_LIMITED(60, kInfo, "vr: 1.0.1 combat: the finisher (the game's A prompt, up %.2f s) by %s",
+        TVR_LOG_LIMITED(300, kInfo, "vr: 1.0.1 combat: the finisher (the game's A prompt, up %.2f s) by %s",
                         s.fin_since >= 0 ? now - s.fin_since : 0.0, moves::finisher_name(mev.finisher_by));
     }
     if (mev.finisher_wait) {
@@ -7524,10 +7558,10 @@ void combat51_after_pad(const MotionEvents& mev, const quest::FrameInfo& fi, dou
             s.circles_met++;
             circle_bonus_ask(k.enemy, moves::kCircleShare, now);
             c51_cue(kCueCircle, true, h, k.enemy);
-            TVR_LOG_LIMITED(40, kInfo, "vr: 1.0.1 combat: a strike circle met (the %s fist on enemy %d's %s)", h == 0 ? "left" : "right",
+            TVR_LOG_LIMITED(300, kInfo, "vr: 1.0.1 combat: a strike circle met (the %s fist on enemy %d's %s)", h == 0 ? "left" : "right",
                             k.enemy, part);
         }
-        TVR_LOG_LIMITED(40, kInfo, "vr: 1.0.1 combat: the %s fist met enemy %d's %s at %.1f m/s, %.0f cm in (a %s; his body from %s)%s",
+        TVR_LOG_LIMITED(600, kInfo, "vr: 1.0.1 combat: the %s fist met enemy %d's %s at %.1f m/s, %.0f cm in (a %s; his body from %s)%s",
                         h == 0 ? "left" : "right", k.enemy, part, k.speed, k.depth * 100.0f, moves::stroke_name(k.stroke),
                         k.joints ? "his joints" : "his place", mev.contact_punch[h] ? ": the punch, at once" : "");
     }
@@ -7549,7 +7583,7 @@ void combat51_after_pad(const MotionEvents& mev, const quest::FrameInfo& fi, dou
         s.blocks += block ? 1 : 0;
         s.used_counter = true;
         if (g_settings.strike_circles && s.gate && !combat_enemy_boss(mev.counter_enemy)) s.circles.open(mev.counter_enemy, now, 2);
-        TVR_LOG_LIMITED(40, kInfo, "vr: 1.0.1 combat: countered enemy %d by %s toward him (Y)", mev.counter_enemy,
+        TVR_LOG_LIMITED(400, kInfo, "vr: 1.0.1 combat: countered enemy %d by %s toward him (Y)", mev.counter_enemy,
                         block ? "a block" : "a blow");
     }
     if (mev.guard) {
@@ -7597,21 +7631,24 @@ void combat_begins_frame() {
     static long s_took_lines = 0;
     for (int i = 0; i < nt; i++) {
         fight_began(begun[i].skill, now_seconds());  // (item 99)
+        g_tale.move(begun[i].skill, now_seconds());
         g_blows.begun(begun[i].skill, begun[i].from, begun[i].waited, begun[i].at, g_settings.combat_speed <= 0 || !g_first_person);
         if (begun[i].other) {
             if (blows::counter_skill(begun[i].skill) || blows::finisher_skill(begun[i].skill))
                 TVR_LOG_LIMITED(40, kInfo, "vr: 1.0.1 combat: the game's %s begins (skill %d)",
                                 blows::counter_skill(begun[i].skill) ? "counter" : "finisher", begun[i].skill);
+            TVR_LOG_LIMITED(1000, kInfo, "vr: 1.0.2 combat: %s begins (skill %d; combo %d)", tale::move_name(begun[i].skill), begun[i].skill, g_tale.combo);
             continue;
         }
-        if (s_took_lines >= 400) continue;
+        if (s_took_lines >= 1500) continue;
         s_took_lines++;
         if (begun[i].waited >= 0) {
-            LOGI("vr: a punch became an attack (skill %d) %.0f ms after the throw (%.0f ms of it the game busy), by %s",
-                 begun[i].skill, begun[i].waited * 1000.0, std::max(0.0, begun[i].waited - begun[i].ready) * 1000.0,
+            LOGI("vr: a punch became an attack (skill %d, %s; combo %d) %.0f ms after the throw (%.0f ms of it the game busy), by %s",
+                 begun[i].skill, tale::move_name(begun[i].skill), g_tale.combo, begun[i].waited * 1000.0, std::max(0.0, begun[i].waited - begun[i].ready) * 1000.0,
                  combat_speed::from_text(begun[i].from));
         } else {
-            LOGI("vr: an attack began with no throw of his (skill %d): the game's own (his state type %d)", begun[i].skill,
+            LOGI("vr: an attack began with no throw of his (skill %d, %s; combo %d): the game's own (his state type %d)", begun[i].skill,
+                 tale::move_name(begun[i].skill), g_tale.combo,
                  player_move_type());
         }
     }
@@ -7634,7 +7671,7 @@ void combat_blow_landed(int hits_given, double now) {
     if (!g_blow_first || t.kind == blows::kWeb) return;
     g_c51.not_newest += other ? 1 : 0;
     static const char* const kKinds[4] = {"blow", "web", "counter", "finisher"};
-    TVR_LOG_LIMITED(80, kInfo, "vr: 1.0.1 combat: the %s's %s (a %s, %.1f m/s) landed %.0f ms after the throw%s", t.hand == 0
+    TVR_LOG_LIMITED(1000, kInfo, "vr: 1.0.1 combat: the %s's %s (a %s, %.1f m/s) landed %.0f ms after the throw%s", t.hand == 0
                     ? "left hand" : t.hand == 1 ? "right hand" : "two hands", kKinds[t.kind], moves::stroke_name(t.stroke), t.peak,
                     (now - t.at) * 1000.0, other ? " (another was thrown since: until 1.0.1 it was felt as that one's)" : "");
 }
@@ -7740,7 +7777,7 @@ void combat51_after_step(const GameEvents& ev, const quest::FrameInfo& fi, doubl
         s.warns.add(a);
         s.warns_seen++;
         if (s.warns.n != was) {
-            TVR_LOG_LIMITED(40, kInfo, "vr: 1.0.1 combat: the Spider-Sense warns of enemy %d (its side %d; %s)", a.enemy, a.side,
+            TVR_LOG_LIMITED(400, kInfo, "vr: 1.0.1 combat: the Spider-Sense warns of enemy %d (its side %d; %s)", a.enemy, a.side,
                             quest::length(a.way) > 0.5f ? "placed" : "not placed: no counter by a blow toward him");
         }
     }
@@ -7810,7 +7847,7 @@ void combat51_after_step(const GameEvents& ev, const quest::FrameInfo& fi, doubl
             }
             if (s.flow.run_done() && g_settings.strike_circles && s.gate && !combat_enemy_boss(id)) {  // (a boss: the game's own)
                 s.circles.open(id, now, 1);
-                TVR_LOG_LIMITED(30, kInfo, "vr: 1.0.1 combat: three blows the arrows' way: a strike circle on enemy %d", id);
+                TVR_LOG_LIMITED(300, kInfo, "vr: 1.0.1 combat: three blows the arrows' way: a strike circle on enemy %d", id);
             }
         }
         // the blow landed with no touch (his fist short of the body: the lunge carried it): where it was going, as it was armed before
@@ -7834,7 +7871,7 @@ void combat51_after_step(const GameEvents& ev, const quest::FrameInfo& fi, doubl
                     s.aim_circles++;
                     circle_bonus_ask(id, moves::kCircleShare, now, health);
                     c51_cue(kCueCircle, true, h, id);
-                    TVR_LOG_LIMITED(40, kInfo, "vr: 1.0.1 combat: a strike circle met by the blow's line (the %s fist stopped %.0f cm "
+                    TVR_LOG_LIMITED(300, kInfo, "vr: 1.0.1 combat: a strike circle met by the blow's line (the %s fist stopped %.0f cm "
                                     "short of enemy %d; the lunge carried it)", h == 0 ? "left" : "right", gap * 100.0f, id);
                 }
             }
@@ -8982,6 +9019,7 @@ void phys_web_strands(OverlayFrame& ov, double now, float dt) {
 
 // 0.6.3 his webs for the eyes (web_strand.h): from each wrist's shooter to where the game's line ends, both in the room.
 // (`other`, item 104: the world's place in the room for the grapple's cable in third person, where the port draws no web)
+long g_lone_lines[2] = {0, 0};  // 1.0.2: pictures a line of the game's was at that hand and no web of his: not drawn (the 10 s log)
 void web_strands(WebStrand out[2], bool own, double now, const WorldFromRoom* other = nullptr) {
     static int s_state[2] = {0, 0};
     static double s_shot[2] = {-10, -10}, s_gone[2] = {-10, -10}, s_held[2] = {-10, -10};
@@ -8992,7 +9030,14 @@ void web_strands(WebStrand out[2], bool own, double now, const WorldFromRoom* ot
     for (int h = 0; h < 2; h++) {
         out[h] = WebStrand{};
         WebLine line;
-        const bool seen = w.valid && engine_camera_web_line(h, line) && line.state <= 2;
+        const bool there = w.valid && engine_camera_web_line(h, line) && line.state <= 2;
+        const bool seen = there && web_line_life::game_line_drawn(own && g_physics_on, g_phys[h].rope.state != RopeState::kNone);  // 1.0.2
+        if (there && !seen) {
+            g_lone_lines[h]++;
+            if (s_state[h] != 0) s_state[h] = 0;
+            s_gone[h] = -10;  // (nor does it fade out from there)
+            continue;
+        }
         if (!w.valid) {
             s_state[h] = 0;
             s_gone[h] = -10;
@@ -10025,6 +10070,7 @@ void j_step(JNIEnv* env, jclass cls) {
         usleep(10000);
         return;
     }
+    if (static int s_ask = 0; s_ask < 100000 && s_ask++ % 60 == 0 && web_voice(nullptr)) s_ask = 100000;  // 1.0.2: the web's sounds read before his first
     if (g_headset->wants_exit()) {
         leave(env, g_headset->exit_why());
         game_step(env, cls);
@@ -13094,6 +13140,12 @@ void j_step(JNIEnv* env, jclass cls) {
                          kWebReach, q.held_far, q.held_farthest, kLeftBehindPast, kLeftBehindLeast, q.left_behind[0],
                          q.left_behind[1]);
                 }
+                if (g_voiced[0] + g_voiced[1] + g_unvoiced + g_lone_lines[0] + g_lone_lines[1] > 0) {
+                    LOGI("vr: 1.0.2 webs over 10 s: heard as he pulled (the game's recordings, the port's quick way): %ld shots, %ld zips and webs of a fight; by the "
+                         "game's own way instead %ld; lines of the game's at a hand with no web of his: %ld pictures left, %ld right: not drawn",
+                         g_voiced[0], g_voiced[1], g_unvoiced, g_lone_lines[0], g_lone_lines[1]);
+                    g_voiced[0] = g_voiced[1] = g_unvoiced = g_lone_lines[0] = g_lone_lines[1] = 0;
+                }
                 if (q.shots[0] + q.shots[1] + q.sound_left_out > 0) {
                     LOGI("vr: 0.6.10 the web sound over 10 s: %ld of %ld shots sounded as the web left his hand, the game's "
                          "copy at its swing start left out %ld times", q.sounded, q.shots[0] + q.shots[1], q.sound_left_out);
@@ -13264,6 +13316,7 @@ bool on_load(JavaVM* vm, JNIEnv* env) {
     // 0.6.4 the phone's screen and the port's own sounds
     g_phone_cls = global_class(env, "io/github/moistman42069/tasm2revr/vr/PhoneUi");
     g_sound_cls = global_class(env, "io/github/moistman42069/tasm2revr/vr/VrSound");
+    g_web_sound_cls = global_class(env, "io/github/moistman42069/tasm2revr/vr/WebSound");  // 1.0.2
     g_house_cls = global_class(env, "io/github/moistman42069/tasm2revr/vr/HouseFile");  // 1.0.1 (item 107)
     {
         const auto find = [&](jclass cls, const char* name, const char* sig) -> jmethodID {
@@ -13301,6 +13354,8 @@ bool on_load(JavaVM* vm, JNIEnv* env) {
         g_sound_wind = find(g_sound_cls, "wind", "(FF)V");  // 1.0.1 (item 67)
         g_sound_jet = find(g_sound_cls, "jet", "(FFF)V");   // 1.0.1 (item 80; left, right, rate)
         g_sound_ears = find(g_sound_cls, "play", "(Ljava/lang/String;FF)V");  // 1.0.1 (item 97)
+        if (g_web_sound_cls != nullptr) g_web_sound_play = find(g_web_sound_cls, "play", "(IF)Z");  // 1.0.2
+        game_sound_voice(&web_voice);
     }
     g_menu.set_card(&note_card);
     // 0.6.4 GameHooks (ours, in the game's process): the stall watchdog's clock, and its lines into this log (the

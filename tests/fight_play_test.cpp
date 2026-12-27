@@ -25,6 +25,7 @@
 #include "vr/combat_feel.h"
 #include "vr/enemy_hurt.h"
 #include "vr/fight_signs.h"
+#include "vr/fight_tale.h"
 #include "vr/game_events.h"
 #include "vr/motion.h"
 #include "vr/overlay.h"
@@ -172,6 +173,7 @@ enum Feel : int { kFeelCombat = 0 };
 void clip(int, double, float, float, float, Feel = kFeelCombat) { t_clips++; }
 blows::Ledger g_blows;
 blows::Throw* g_blow_now = nullptr;
+tale::Tale g_tale;  // 1.0.2: the fight told in the log
 bool g_blow_first = false;
 // ... what the moves ask of the port: his hands (claims_body), the powers' charge and rest, the game's damage, the sounds
 claims::BodyNow g_claims_body;

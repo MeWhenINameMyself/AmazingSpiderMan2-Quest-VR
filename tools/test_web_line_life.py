@@ -74,6 +74,9 @@ def wiring():
     m = re.search(r"void web_strands\(WebStrand out\[2\], bool own, double now(?:, const WorldFromRoom\* other(?: = nullptr)?)?\) \{(.*?)\n\}", tv, re.S)
     if not m or "engine_camera_web_line(h, line) && line.state <= 2" not in m.group(1):
         bad.append("tasm2vr.cpp web_strands no longer draws by engine_camera_web_line")
+    elif not re.search(r"const bool seen = there && web_line_life::game_line_drawn\(own && g_physics_on, g_phys\[h\]\.rope\.state != RopeState::kNone\);"
+                       r".*?\n        if \(there && !seen\) \{.*?s_gone\[h\] = -10;.*?continue;", m.group(1), re.S):
+        bad.append("tasm2vr.cpp web_strands: with Physics swinging a line of the game's is drawn at a hand with no web of his (1.0.2)")
     # his own webs: the guard in phys_webs_pulled (each hand, after its let-go and hand-over), by the motion's web out
     m = re.search(r"void phys_webs_pulled\(const MotionEvents& mev, bool play, double now\) \{(.*?)\n\}", tv, re.S)
     pw = m.group(1) if m else ""

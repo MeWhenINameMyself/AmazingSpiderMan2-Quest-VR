@@ -39,6 +39,7 @@ struct JNIEnv {
     void DeleteLocalRef(jclass) {}
 };
 void usleep(int us) { g_slept_ms += us / 1000; }
+bool web_voice(const char*) { return true; }  // 1.0.2 (the web sound, read before his first)
 namespace quest {
 struct XrSettings {};
 struct Headset {

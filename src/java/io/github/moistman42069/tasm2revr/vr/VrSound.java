@@ -205,6 +205,7 @@ public final class VrSound {
     /** The game quits: the tracks given back. */
     static void release() {
         released = true;
+        WebSound.release();
         try {
             handler().post(new Runnable() {
                 @Override

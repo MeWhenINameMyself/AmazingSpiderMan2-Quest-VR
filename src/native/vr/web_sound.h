@@ -68,6 +68,8 @@ inline bool shot_sound(const char* name, bool the_ports_own) {
     return !the_ports_own && name != nullptr && std::strcmp(name, kShotName) == 0;
 }
 
+inline constexpr float kEffectsUnknown = 0.85f;  // 1.0.2: the game's effects slider while it cannot be read
+
 // 1.0.1 (item 77): the game's own swing line (hidden in first person: his web is the port's strand) plays its "web tension"
 // (0x2c313c, its state 2) when its own start clip is over, after the port's web took hold and sounded so: one catch was heard
 // twice. The game's is left out while his webs out are the port's (copies above); never the port's own.
@@ -112,5 +114,21 @@ struct Takers {
     }
     bool fresh(double now) const { return now - taken_at < kFresh; }  // (game_sounds_work's part)
 };
+
+// 1.0.2 (his 1.0.1 test: "as soon as I shoot the web, like and I click trigger, I should hear it, but it still doesn't seem to be
+// synced up"). Asked for at the trigger, the game's sound was still heard 340 to 1000 ms later (his video, 50 shots against the
+// game's own recordings; median 650): its sound engine loads the recording and hands it on in its own time. What the port plays
+// itself is heard after 8 to 21 ms. So the port plays the game's OWN recordings of the two (tools/web_sounds.py takes them out of the
+// game's audio.bin as the APK is built, WebSound.java plays them); while they cannot play, the game's way is asked as before.
+inline constexpr int kVoiceNone = -1, kVoiceFly = 0, kVoiceShot = 1;  // (WebSound.java's)
+inline int voice_of(const char* event) {
+    return event == nullptr ? kVoiceNone : std::strcmp(event, kShot) == 0 ? kVoiceFly : std::strcmp(event, kShotName) == 0 ? kVoiceShot : kVoiceNone;
+}
+// As loud as the game plays them: its sound list's -10 dB and -9 dB, times its effects and master sliders (his video: 0.268 of the
+// recording, with the effects at 85 %).
+inline float voice_gain(int voice, float effects) {
+    const float e = effects >= 0.0f && effects <= 1.0f ? effects : effects > 1.0f ? 1.0f : kEffectsUnknown;
+    return (voice == kVoiceShot ? 0.3548f : 0.3162f) * e;
+}
 
 }  // namespace web_sound

@@ -27,6 +27,9 @@ local.properties
 *.smali
 *.lang
 *.mp4
+*.pcm
+*.mpc
+/assets/web_sounds/
 
 # Python, editors, OS
 __pycache__/

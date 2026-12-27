@@ -30,6 +30,8 @@ constexpr std::uint32_t kSoundManager = 0x13530fc;  // (a pointer; 0 until the g
 constexpr std::uint32_t kPlayEvent = 0x4ddf00;      // (out handle, manager, name, vec3 (zeros: not placed), 0, 1, 1)
 constexpr std::uint32_t kReleaseHandle = 0xb84214;  // (the handle): the sound plays on
 constexpr std::uint32_t kGlobalNew = 0x1a63ac;      // (bytes)
+constexpr std::uint32_t kGroupVolume = 0x4dab10;    // 1.0.2 (manager, a group's name): its slider, a float in r0 (the options read it so)
+constexpr std::uint32_t kGroupEffects = 0x1191424, kGroupMaster = 0x1192004;  // ... "SFX", "master"
 constexpr const char* kSenseEvent = "ev_sfx_mc_spider_sense";
 
 using CallFn = std::uint32_t (*)(std::uint32_t, const std::uint32_t*, unsigned long);
@@ -116,10 +118,35 @@ SlowNow slow_now() {
     return s;
 }
 
+// 1.0.2 (web_sound.h voice_gain): the game's own effects slider, read about once a second in its step
+std::atomic<SoundVoice> g_voice{nullptr};
+std::atomic<float> g_effects{-1.0f};
+void effects_volume_step() {
+    static double s_at = -10;
+    const double now = hit_stop_clock();
+    const std::uint32_t manager = rd(kSoundManager + kBias);
+    if (now - s_at < 1.0 || manager == 0 || !calls_allowed()) return;
+    s_at = now;
+    float v[2];
+    const std::uint32_t names[2] = {kGroupEffects + kBias, kGroupMaster + kBias};
+    for (int i = 0; i < 2; i++) {
+        const std::uint32_t args[2] = {manager, names[i]};
+        const std::uint32_t bits = game_call(kGroupVolume, args, 2);
+        std::memcpy(&v[i], &bits, sizeof v[i]);
+        if (!(v[i] >= 0.0f && v[i] <= 1.5f)) return;  // (no volume: what was known stays)
+    }
+    const float all = std::min(1.0f, v[0]) * std::min(1.0f, v[1]);
+    if (std::fabs(all - g_effects.load(std::memory_order_relaxed)) > 0.005f) {
+        TVR_LOG_LIMITED(20, kInfo, "vr: 1.0.2 the game's own sliders: effects %.0f %%, master %.0f %%: his web's sound goes by them", 100.0 * static_cast<double>(v[0]), 100.0 * static_cast<double>(v[1]));
+    }
+    g_effects.store(all, std::memory_order_relaxed);
+}
+
 // The port's sounds asked for this step, played (the game's thread: the gameplay's step hook, or 1.0.1 the HUD's update in a
 // step whose gameplay the game skipped)
 int take_sounds() {
     int played = 0;
+    effects_volume_step();
     for (auto& s : g_sounds) {
         const char* name = s.exchange(nullptr, std::memory_order_relaxed);
         if (name == nullptr) continue;
@@ -275,7 +302,20 @@ HitStopCount hit_stop_stats() {
     return c;
 }
 
+void game_sound_voice(SoundVoice play) { g_voice.store(play, std::memory_order_relaxed); }
+float game_effects_volume() { return g_effects.load(std::memory_order_relaxed); }
+bool game_sound_quick(const char* event) {
+    const SoundVoice play = g_voice.load(std::memory_order_relaxed);
+    return event != nullptr && play != nullptr && play(event);
+}
+
 bool game_sound(const char* event) {
+    if (game_sound_quick(event)) {  // 1.0.2: heard at once
+        const double now = hit_stop_clock();
+        g_sounds_told.asked(event, true);
+        g_sounds_told.begun(event, now, now, true);
+        return true;
+    }
     for (auto& s : g_sounds) {
         const char* none = nullptr;
         if (s.load(std::memory_order_relaxed) == nullptr) g_sound_at[&s - g_sounds].store(hit_stop_clock(), std::memory_order_relaxed);
@@ -314,6 +354,7 @@ bool ear_hook(Cpu& cpu) {
 }
 
 bool game_sounds_work() {
+    if (const SoundVoice play = g_voice.load(std::memory_order_relaxed); play != nullptr && play(nullptr)) return true;  // 1.0.2
     // (and the game's steps take the queue: its hook ran within the last half second)
     return calls_allowed() && rd(kSoundManager + kBias) != 0 &&
            hit_stop_clock() - g_drained_at.load(std::memory_order_relaxed) < 0.5;

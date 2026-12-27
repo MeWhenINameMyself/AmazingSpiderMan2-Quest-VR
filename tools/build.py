@@ -517,6 +517,7 @@ def patch_runtime():
 TEXT_ASSETS = ["whats_new.txt", "credits.txt", "controls.txt", "hints.txt", "third_party_notices.txt", "suits.txt",
                "pictures.txt"]
 ROSTER = "roster"  # assets/roster: characters.txt (the one list), cNN.bin, *.pic: read by vr/characters.cpp and the menus
+WEB_SOUNDS = "web_sounds"  # assets/web_sounds: read by WebSound.java
 PICTURES = ["roster/icons", "suit_icons"]  # KEY.png of characters.txt and suits.txt (tools/test_menu_pages.py: one for each)
 # The game's data files, as GameFiles.java and RedMemories' SetupActivity know them.
 PATCH_OBB = "assets/obb/patch.obb"
@@ -557,6 +558,16 @@ def make_patch_obb():
         # (session 62: the base APK too, for its main.obb's Iphone5_Ingame.xxx: the skill card's press frame upright)
         run([sys.executable, "-I", ROOT / "tools/vr_data.py", orig, made, BASE_APK])
     return made
+
+
+def web_sounds():
+    """1.0.2: the game's own web recordings (tools/web_sounds.py), made once out of the base APK's game data: never published
+    with the source, as nothing of the game's is."""
+    folder = ROOT / "assets" / WEB_SOUNDS
+    names = [f"web_{kind}_{i}.pcm" for kind in ("fly", "shot") for i in range(1, 6)]
+    if not all((folder / n).is_file() for n in names):
+        run([sys.executable, "-I", ROOT / "tools/web_sounds.py", BASE_APK, folder])
+    return [folder / n for n in names]
 
 
 def assemble(base_apk, dex3, libs, ver_name):
@@ -611,6 +622,10 @@ def assemble(base_apk, dex3, libs, ver_name):
                 zi = zipfile.ZipInfo(f"assets/vr/{ROSTER}/{p.name}", date_time=(2026, 1, 1, 0, 0, 0))
                 zi.compress_type = zipfile.ZIP_DEFLATED
                 out.writestr(zi, p.read_bytes())
+        for p in web_sounds():  # 1.0.2: in both APKs
+            zi = zipfile.ZipInfo(f"assets/vr/{WEB_SOUNDS}/{p.name}", date_time=(2026, 1, 1, 0, 0, 0))
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            out.writestr(zi, p.read_bytes())
         for folder in PICTURES:  # 1.0.1: the lists' small faces (Tables.picture), in both APKs
             for p in sorted((ROOT / "assets" / folder).glob("*.png")):
                 zi = zipfile.ZipInfo(f"assets/vr/{folder}/{p.name}", date_time=(2026, 1, 1, 0, 0, 0))

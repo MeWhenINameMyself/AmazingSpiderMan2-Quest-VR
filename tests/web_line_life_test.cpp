@@ -365,7 +365,20 @@ void his_own_webs() {
 
 }  // namespace
 
+// 1.0.2 (his video 0:46.4 to 0:46.8): the left hand zips where he looks and its web lets go; the game swings on for 0.43 s from the
+// right hand, its line held: no strand from the right hand, which has shot nothing. In the game's own swing style its line is his web.
+void no_lone_line() {
+    struct Moment { bool left_out, right_out; bool left_drawn, right_drawn; };
+    const Moment physics[] = {{true, false, true, false}, {false, false, false, false}, {false, true, false, true}, {true, true, true, true}};
+    for (const Moment& m : physics) {
+        check(game_line_drawn(true, m.left_out) == m.left_drawn, "Physics: the left hand's line only with a web of his there");
+        check(game_line_drawn(true, m.right_out) == m.right_drawn, "Physics: the right hand's line only with a web of his there");
+    }
+    check(game_line_drawn(false, false) && game_line_drawn(false, true), "the game's own swing style: its line is his web");
+}
+
 int main() {
+    no_lone_line();
     normal_shots();
     stuck_flying();
     stuck_visible_reshot();

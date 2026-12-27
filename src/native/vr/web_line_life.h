@@ -90,6 +90,13 @@ struct Lives {
 // 1.0.1 (item 35) a web of his own (Physics, tasm2vr.cpp g_phys) lives while that hand's trigger holds it (Motion::web_out)
 // or the other hand's grip took it (by_grip): one live with neither is left on his wrist (it would go only once he left
 // it 65 m behind, web_swing.h web_left_behind): it lets go.
+// 1.0.2 (his 1.0.1 test: "when I zip with one hand, there's like a weird lone web that's just super like a straight web coming out of
+// the other hand ... every now and then with like either hand"; his video 0:46.4 to 0:46.8). A zip lets his web go at once, and the
+// game's own swing under it goes on for up to half a second more, from the hand the GAME chose: its line, dead straight as a
+// held one is, was drawn as a strand from a hand that had shot nothing. With Physics swinging his webs are the port's alone (web_haptics
+// has known it since 0.6.5): a line of the game's is drawn only where a web of the port's is out of that hand (it may stand in for it).
+inline bool game_line_drawn(bool physics, bool his_web_out) { return !physics || his_web_out; }
+
 inline bool his_web_orphaned(bool rope_live, bool by_grip, bool trigger_holds) { return rope_live && !by_grip && !trigger_holds; }
 
 }  // namespace web_line_life

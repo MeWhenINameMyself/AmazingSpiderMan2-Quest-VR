@@ -16,6 +16,7 @@ them is ever committed here.
 | Android NDK | **29.0.14206865** | `SDK/ndk/29.0.14206865` |
 | OpenXR loader for Android | the Khronos AAR, unpacked (`prefab/modules/headers/include`, `jni/arm64-v8a/libopenxr_loader.so`) | `OPENXR` at the top of build.py |
 | apktool | 3.0.x (`apktool.jar`) | `toolchain/apktool.jar` in the repository root (ignored by git) |
+| ffmpeg | any recent, with the Musepack decoder (most have it) | on the PATH, `FFMPEG`, or `pip install imageio-ffmpeg`; tools/web_sounds.py takes the web's sounds out of your own APK with it, once |
 | glslangValidator | any recent | `GLSLANG` in tools/shader_check.py and tools/port_shader_check.py |
 | LLVM for Windows (PC tests only) | clang++ | `C:/Program Files/LLVM/bin` |
 

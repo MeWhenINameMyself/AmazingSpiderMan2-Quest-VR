@@ -99,6 +99,7 @@ struct Call {
 std::vector<Call> g_calls;
 std::uint32_t cpu_call(std::uint32_t address, const std::uint32_t* args, unsigned long n) {
     const std::uint32_t f = address - 0x1000000u;
+    if (f == 0x4dab10) return 0x3f59999au;  // 1.0.2: a sound group's slider READ (0.85), about once a second: it changes nothing of the game's
     g_calls.push_back({g_now, f, n > 0 ? static_cast<int>(args[0]) : 0, n > 1 ? static_cast<int>(args[1]) : 0});
     if (f == 0x330f70) g_game->set(static_cast<int>(args[0]), static_cast<int>(args[1]));
     else if (f == 0x3310e0) g_game->end();

@@ -3,6 +3,13 @@
 
 What each version changed, as the launcher's **What's new** tells it (newest first). 1.0.0 is the first release; the versions before it were test builds.
 
+1.0.2 (experimental): a quick patch for 1.0.1: you hear your web as you pull the trigger, and no stray web comes out of your other hand
+
+- You hear your web the moment you pull the trigger. The game's sound engine played it a third of a second to a whole second late; now the port plays the game's own web recordings itself, right as you shoot, zip or tap a web in a fight. It follows the game's own effects volume.
+- The stray straight web is gone. After a zip with one hand, a dead straight web could come out of the other hand for a moment, though that hand had shot nothing.
+- The log tells a fight in full: every move by its name, your combos, the signs you answered or missed, and one line that sums the fight up. Fights themselves are untouched.
+- Everything else is 1.0.1 as it was; its news follows.
+
 1.0.1 (experimental): play as 45 characters, real VR combat, a mask you can really wear and pull off, a clearer picture, a map and crime alerts on your phone, save slots that survive an uninstall, a bigger two-hand web zip
 
 - This is an experimental release, a work in progress: a lot is new at once, and it goes on growing. Something feels off? Hold Menu and press A at that moment, then send the log (Logs page).
