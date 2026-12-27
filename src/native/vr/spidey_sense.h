@@ -632,11 +632,16 @@ struct SenseStep {
 // The game's side: once a game step, at the entry of the game's slow-motion update, before it counts the step off.
 class SenseRun {
 public:
+    // 1.0.1 (item 101): whose: the Spider-Sense's, or the Flash's (vr/flash_time.h) with speeds of its own, by which each knows its own.
+    explicit SenseRun(int factor = kSenseFactor, int ramp = kSenseRampFactor) : m_factor(factor), m_ramp(ramp) {}
+    void factor(int f) { m_factor = f; }  // (before it begins)
+    int factor() const { return m_factor; }
+    int ramp() const { return m_ramp; }
     // `ask`: begin one of `ask_ms` (0: until he ends it). `can_call()`: the calls may be made (asked only when one is wanted).
     template <class Can>
     SenseStep step(const SlowNow& s, bool freeze, bool ask, int ask_ms, SenseHold hold, Can&& can_call) {
-        if (m_ours && (s.ms <= 0 || s.factor != kSenseFactor)) m_ours = false;  // over, or the game's own now
-        if (m_easing && (s.ms <= 0 || s.factor != kSenseRampFactor)) m_easing = false;
+        if (m_ours && (s.ms <= 0 || s.factor != m_factor)) m_ours = false;  // over, or the game's own now
+        if (m_easing && (s.ms <= 0 || s.factor != m_ramp)) m_easing = false;
         if (ask) {
             if (!spidey_may_start(s.ms, s.frames, freeze) || !can_call()) return {};
             m_until = ask_ms <= 0;
@@ -663,7 +668,7 @@ public:
     }
     // After kStart or kAgain: what the game has now. False: it did not take it.
     bool began(const SlowNow& s, SenseDo what) {
-        m_ours = s.ms > 0 && s.factor == kSenseFactor;
+        m_ours = s.ms > 0 && s.factor == m_factor;
         m_easing = false;
         if (!m_ours && what == SenseDo::kStart) m_until = false;
         return m_ours;
@@ -675,6 +680,7 @@ private:
     bool m_ours = false;    // the one running is the port's
     bool m_easing = false;  // its last part
     bool m_until = false;   // until he ends it
+    int m_factor, m_ramp;
 };
 
 }  // namespace tvr
@@ -682,6 +688,7 @@ private:
 #ifdef __ANDROID__
 #include "core/host.h"
 #include "xr.h"
+#include "vr/play_log.h"
 
 namespace tvr {
 
@@ -712,7 +719,7 @@ bool spidey_slowmo_hook(Cpu& cpu);
 // 0.6.5 the hit-stop (option hit_stop; hit_stop.h). Each frame before the game's step: whether it may be (the option on,
 // 3D play). A hard punch that landed asks for one; the game's next step begins it, after the Spider-Sense's turn.
 void hit_stop_allow(bool on);
-void hit_stop_ask();
+void hit_stop_ask(int ms = kHitStopMs);  // 1.0.1: how long (combat_feel.h stop_ms; 1.0.0's 60 ms by default)
 void hit_stop_step();  // (game_events.cpp step_hook, after spidey_slowmo_hook)
 HitStopCount hit_stop_stats();  // since the last call
 bool hit_stop_froze();         // the game has frozen for a hard punch in this run (its hint waits for that)
@@ -721,9 +728,31 @@ bool hit_stop_froze();         // the game has frozen for a hard punch in this r
 // them: "ev_mc_web_shot" for a zip, 0.6.10 "ev_mc_web_fly" (web_sound.h) for a web the port shoots. Nothing while the game
 // has no sound yet. 0.6.10: true when it was taken (false: four already wait for this step).
 bool game_sound(const char* event);
+playlog::Sounds& sounds_told();  // 1.0.1 (item 88, play_log.h): what became of each
 // 0.6.10: the port's calls of the game's sounds can play now (the game's sound manager made, the calls not off after a crash,
 // the game's steps taking the queue: within the last half second)
 bool game_sounds_work();
+
+// 1.0.1 (item 97): the listener of the game's 3D sound (0x4da898, its sound step: r0 = the sound manager). The game puts it at its own
+// camera, every fifth step; in first person that is the camera behind him, so turning the head did not turn the sound.
+struct Ears {
+    bool on = false;                       // first person (or a cutscene round him): his real head
+    float eye[3] = {}, fwd[3] = {}, up[3] = {};  // world; unit
+};
+void ears_say(const Ears& ears);
+bool ear_hook(Cpu& cpu);
+long ears_heard();                         // steps heard from his head, for the log
+bool port_sound_playing();  // 1.0.1 (item 77): the game's sound call now running on this thread is the port's own
+// 1.0.1 (web_sound.h Takers): the HUD's update (game_events.cpp hud_clips_hook, every step the HUD is up) takes the queue in a
+// step whose gameplay the game skipped (it holds its play: the tutorial's cards after a load), so a web shot then sounds at once
+void game_sounds_hud_step();
+
+// 1.0.1 (item 101) THE FLASH'S: the same slow motion of the game's, with a speed of its own (vr/flash_time.h), without the Spider-Sense's
+// sound. The frame says each time what it wants; the hook answers in the game's step. Nothing of it runs until one was asked for.
+void world_slow_say(int factor, bool ask, SenseHold hold);
+int world_slow_answer();  // since the last call: 1 it began, -1 the game has one of its own (or the calls are off)
+bool world_slow_on();     // it is not over yet (its last part included)
+long world_slow_again();  // since the last call: begun again after one of the game's own
 
 // The game clock's speed now (1 normal; the slow motion's, whoever started it); 1 when unreadable.
 float spidey_game_time_scale();

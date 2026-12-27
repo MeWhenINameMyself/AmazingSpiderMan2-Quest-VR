@@ -120,13 +120,18 @@ def read_options():
     val = Values(consts)
     for m in re.finditer(r"private static final String\[\] (\w+) = (\{[^}]*\});", text):
         consts[m.group(1)] = val("new String[] " + m.group(2))
-    pages = val("new String[] " + re.search(r"String\[\] PAGES = (\{[^}]*\})", text).group(1))
+    order_java = strip_comments((OPTIONS_JAVA.parent / "Pages.java").read_text(encoding="utf8"))
+    pages = [consts[c] for c in re.findall(r"new Page\(Options\.(\w+),", order_java)]  # (a page without options is left out below)
     options = {}
     for m in re.finditer(r"static final Option (\w+) = new Option\(", text):
         args = [val(a) for a in split_top(call_args(text, m.end() - 1))]
         if len(args) == 8:
             page, key, label, help_, store, default, names, values = args
             opt = dict(kind="choice", names=names, values=values)
+        elif len(args) == 9 and "Store" in str(args[4]):  # a list from a table (Tables.java): its first entries, then everybody in it
+            page, key, label, help_, store, default, names, values, table = args
+            more = {"playable": "every character", "outfits": "every suit", "suits": "every suit"}.get(str(table), "the list")
+            opt = dict(kind="choice", names=list(names) + [more], values=list(values) + [None])
         elif len(args) == 9:
             page, key, label, help_, default, lo, hi, step, unit = args
             store = "Store.VR"
@@ -148,6 +153,7 @@ def read_options():
     version = int(re.search(r"DEFAULTS_VERSION = (\d+);", text).group(1))
     for o in options.values():
         o["next"] = None if next_pages is None else (o["page"] in next_pages and o["const"] not in at_once)
+    pages = [p for p in pages if any(o["page"] == p for o in options.values())]
     return pages, [options[c] for c in order], version
 
 

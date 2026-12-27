@@ -121,9 +121,9 @@ def phone_checks(bad):
 def zip_checks(bad):
     # 0.6.9 (inputs J): the zip in the air grows with the pull (swing_physics.h ZipGrow), begun as it is given
     src = (ROOT / "src/native/vr/tasm2vr.cpp").read_text(encoding="utf8")
-    for text, what in (("g_zip_grow[h].begin(now, y, speed, g_settings.zip_strength);", "the zip's growth begun with the zip"),
+    for text, what in (("g_zip_grow[h].begin(now, y, speed, g_settings.zip_now());", "the zip's growth begun with the zip"),
                        ("const float more = g_zip_grow[h].step(now,", "the zip's growth stepped while the web is held"),
-                       ("speed = air ? boost_speed(y, g_settings.zip_strength) : zip_speed(y, g_settings.zip_strength);",
+                       ("speed = air ? boost_speed(y, g_settings.zip_now()) : zip_speed(y, g_settings.zip_now());",
                         "the zip's size from the yank's strength")):
         if text not in src:
             bad.append("tasm2vr.cpp: " + what)

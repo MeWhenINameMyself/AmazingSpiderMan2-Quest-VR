@@ -76,6 +76,7 @@
 #include <cstring>
 
 #include "minimap.h"
+#include "world_told.h"
 #include "xr.h"
 
 namespace tvr {
@@ -152,10 +153,17 @@ struct PadAsks {
     int point = kPointNone;   // a web point the game offers
     bool point_left = false;  // ... which only L1 takes
     bool chase = false;       // the chase from car to car: no jump, no web there, a trigger has nothing else to do
-    bool falling = false;     // a quest has someone (a bag) fall and lets him web to them: their button (HUD 3) is A's
+    bool falling = false;     // a quest has someone (a bag) fall and lets him web to them: their button (HUD 3, up now) is A's
     bool at_known = false;    // the point's place in the game's world
     float at[3] = {0, 0, 0};
     bool boss_target = false; // a boss's target
+    int boss_fight = 0;       // 1.0.1 (item 60): the boss whose own fight he is in (the player's +0x4ac): 0 none, 1 Electro
+    bool boss_live = true;    // ... the game would take the sign's press now (Electro's: his special state 512); not: a sign left standing
+    std::int32_t boss_id = -1;  // ... whom the sign is on (its object's id)
+    int boss_bar = 0;         // ... whose blood bar is up (kBossNames; 0 none)
+    int control = 0;          // ... the player's control type (20 Electro's finish: ObjControlType)
+    std::uint32_t taken = 0;  // ... what the running quests take away (8 the jump, 16 the swing, 1024 the blows)
+    bool tied = false;        // ... Venom's web holds him (special state 1024): the left stick's moves tear it
     bool items = false;       // L2 is held and a quick item shows: A takes it
     int tutorial_step = -1;   // 0.6.7 the tutorial's step that is up (-1: none)
     int tutorial = kTutNone;  // ... what it waits for from the hands (TutorialWants): the HUD pointer leaves the triggers alone
@@ -211,24 +219,66 @@ inline PadAsks read_pad_asks(R32&& r32, R8&& r8, std::uint32_t bias) {
         a.tutorial = waits ? tutorial_wants(step) : kTutNone;
     }
     const std::uint32_t player = word(0x134f4b0 + bias);
+    // 1.0.1 (item 60): which boss's own fight he is in (IsInBossFight 409, 0x306aa8: the player's +0x4ac): 1 Electro's, where his
+    // moves are MC_BossFight_Electri's alone; set as that boss comes (0x27c3cc), 0 again as the level starts over (0x32b970)
+    const std::uint32_t boss = player != 0 ? word(player + 0x4ac) : 0;
+    a.boss_fight = boss <= 9 ? static_cast<int>(boss) : 0;
+    // ... and in it whether the sign on him is a live one: the script that shows it (0x320b14) puts his special state 512
+    // (+0x30c) up, the boss's own step takes both away 0.8 s before he breaks free (0x314444), and the attack asks for both. A fight
+    // lost while the boss hangs bound clears the state alone (0x281c14): the sign stood on, and up to 1.0.0 no trigger was a web under it
+    a.boss_live = a.boss_fight != 1 || (word(player + 0x30c) & 0x200u) != 0;
+    // ... who it is, by the bar of his health (widget 56, its kind +0x78: 0x35578c), and what is told of it (log lines, cards)
+    const std::uint32_t bar = list != 0 ? word(list + 56 * 4) : 0;
+    const std::uint32_t who = bar != 0 && byte(bar + 0x2c) != 0 ? word(bar + 0x78) : 0;
+    a.boss_bar = who <= 8 ? static_cast<int>(who) : 0;
+    a.control = player != 0 ? static_cast<int>(word(player + 0x228)) : 0;
+    a.tied = player != 0 && (word(player + 0x30c) & 0x400u) != 0;
     a.photo = player != 0 && byte(player + 0x498) != 0;
     const std::uint32_t w47 = list != 0 ? word(list + 47 * 4) : 0;
     a.photo_wanted = player != 0 && !a.photo && w47 != 0 && byte(w47 + 0x2c) != 0 && word(player + 0x48c) != 0 &&
                      word(player + 0x48c) != 0xffffffffu;
     // (both: the player's byte alone could outlive a chase that was left, the quests' bits go with the quest)
+    // 1.0.1: the jump and the blows (0x400) both taken away, as only the chase's step has them (1064). A chase that failed
+    // never gives the byte back (its script's failed way leaves SetEnableMUltiDockPoint(0) out), and MainMission001's fights
+    // take the jump away too (248): up to 1.0.0 every fight after a failed chase was "the chase", and not one pull of a
+    // trigger was a web in it (a player's log: 36 pulls "the screen's" in the fight on the street)
     const std::uint32_t quests = word(0x134fa94 + bias);
+    a.taken = quests != 0 && static_cast<std::int32_t>(word(quests + 0x78)) > 0 ? word(quests + 0x15c) : 0;
     a.chase = player != 0 && byte(player + 0x3f6) != 0 && quests != 0 &&
-              static_cast<std::int32_t>(word(quests + 0x78)) > 0 && (word(quests + 0x15c) & 8u) != 0;
-    a.falling = quests != 0 && static_cast<std::int32_t>(word(quests + 0x78)) > 0 && (word(quests + 0x158) & 0x40u) != 0;
+              static_cast<std::int32_t>(word(quests + 0x78)) > 0 && (word(quests + 0x15c) & 0x408u) == 0x408u;
+    // 1.0.1 (item 60): the gift of the web to a moving point (0x40) says nothing alone: every player's log has it set from his
+    // first frame in the city to the last (a quest that gave it never takes it back), and any A button near him (the Survey sign, a
+    // talk) was then "someone falls": an open hand's trigger was A there, and no web came out of it. Someone falls for him while
+    // the game offers them: its own sign for it (widget 17, 0x571930) shows HUD button 3 for the point it has found (his +0x3e4)
+    const std::uint32_t states = word(0x134edb8 + bias);
+    const std::uint32_t at_state = states != 0 ? word(states + 0x64) : 0;
+    const std::uint32_t state = states != 0 && at_state <= 64 ? word(states + (at_state + 0xc) * 4) : 0;
+    const std::uint32_t hud = state != 0 ? word(state + 0x24) : 0;
+    const std::uint32_t hud_list = hud != 0 ? word(hud + 0xc) : 0;
+    const std::uint32_t dock = player != 0 ? word(player + 0x3e4) : 0xffffffffu;
+    // ... and that button is that point's own (world_told.h: it is the game's Manual button too, up for a thing to lift, pull or disarm
+    // beside such a point: an open hand's trigger is a web there)
+    a.falling = quests != 0 && static_cast<std::int32_t>(word(quests + 0x78)) > 0 && (word(quests + 0x158) & 0x40u) != 0 &&
+                dock != 0 && dock != 0xffffffffu && hud_list != 0 && button_up(word(hud_list + 3 * 4)) &&
+                fall_point(r32, bias) != 0;  // (unreadable: as the button says)
     const std::uint32_t pad = word(0x1350bb8 + bias);
     if (pad != 0) {
         const std::uint32_t kind_side = word(pad + 0x248);  // two shorts: what is up, its side
         const int kind = static_cast<std::int16_t>(kind_side & 0xffffu);
         a.point = kind == 2 ? kPointCar : kind == 11 ? kPointStill : kPointNone;
         a.boss_target = byte(0x1350631 + bias) != 0;
+        // 1.0.1 (item 60): the sign (widget 19) hangs on a boss by his id (+0x98); with him gone its step (0x571854) makes that -1
+        // and leaves the pad's flag as it was, for good: no sign then
+        const std::uint32_t sign = a.boss_target && list != 0 ? word(list + 19 * 4) : 0;
+        std::uint32_t whose = 0;
+        if (sign != 0 && r32(sign + 0x98, whose)) {
+            a.boss_id = static_cast<std::int32_t>(whose);
+            if (whose == 0xffffffffu) a.boss_target = false;
+        }
         a.point_left = a.point == kPointCar && static_cast<std::int16_t>(kind_side >> 16) == 1 && !a.boss_target;
     }
-    if (a.point == kPointCar && player != 0) {
+    // (1.0.1 item 48: a still point's place too, the helicopter's "Sight": CanGoToDock 0x281ce0 finds every point by this id)
+    if (a.point != kPointNone && player != 0) {
         std::uint32_t id = 0, object = 0;
         const std::uint32_t map = word(word(0x134f9f4 + bias));
         if (r32(player + 0x3e4, id) && static_cast<std::int32_t>(id) != -1 && map != 0 &&
@@ -266,6 +316,13 @@ struct HoldTrust {
         return !moved && moving < kHoldMoves;
     }
 };
+
+// 1.0.1 (item 60): the bosses by the kind of their blood bar (BossBloodBudType).
+inline const char* boss_name(int bar) {
+    constexpr const char* kBossNames[] = {"no boss", "Electro", "Venom", "Aleksei", "the Green Goblin", "Kraven", "the Green Goblin (second fight)",
+                                          "Electro (second fight)", "Rhino"};
+    return bar >= 0 && bar <= 8 ? kBossNames[bar] : "a boss";
+}
 
 // A thing that waits for a press and takes none of them: after kAskTries presses with it still up the port believes it no
 // longer (a sign left standing must not cost him the jump or the webs), until it has been down or is another one (`id`: the

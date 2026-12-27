@@ -13,14 +13,14 @@ WORK = ROOT / "build/port-shader-check"
 def main():
     WORK.mkdir(parents=True, exist_ok=True)
     found = failed = 0
-    for cpp in sorted((ROOT / "src/native").rglob("*.cpp")):
+    for cpp in sorted(p for p in (ROOT / "src/native").rglob("*.*") if p.suffix in (".cpp", ".h", ".inl")):
         text = cpp.read_text(encoding="utf-8", errors="replace")
         for i, m in enumerate(re.finditer(r'R"(\w*)\((#version[^\n]*\n.*?)\)\1"', text, re.S)):
             body = m.group(2)
             if "%" in body.split("\n", 1)[0]:
                 continue  # a printf template, filled at run time
             stage = "vert" if "gl_Position" in body else "frag"
-            path = WORK / f"{cpp.stem}_{i}.{stage}"
+            path = WORK / f"{cpp.stem}{cpp.suffix[1]}_{i}.{stage}"
             path.write_text(body, encoding="utf-8")
             r = subprocess.run([str(GLSLANG), str(path)], capture_output=True, text=True)
             found += 1

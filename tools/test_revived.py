@@ -9,7 +9,10 @@ overlay = (native / "vr/overlay.cpp").read_text()
 vr = (native / "vr/tasm2vr.cpp").read_text()
 wrap = (native / "core/wrap.cpp").read_text()
 hooks = java.read_text()
-models = dict(re.findall(r'"(silk\w*\.bdae)", 0x([a-f0-9]{6})', guest))
+# 1.0.1: the suits' web table lives in vr/web_colour.h (kSuitWebs), read by guest.cpp's silk*.bdae hook and the suit worn
+web_colour = (native / "vr/web_colour.h").read_text()
+models = dict(re.findall(r'"(silk\w*\.bdae)", 0x([a-f0-9]{6})', guest + web_colour))
+assert "for (const auto& m : kSuitWebs)" in guest, "guest.cpp's silk hook must read the shared table"
 assert models == {"silk" + suffix + ".bdae": rgb for suffix, rgb in [
     ("", "ffffff"), ("_bagman", "74d0ff"), ("_bigtime", "eeffac"), ("_endofearth", "762f2f"),
     ("_future", "ffffff"), ("_iron", "ffd79d"), ("_milesmorales", "fff8a5"),

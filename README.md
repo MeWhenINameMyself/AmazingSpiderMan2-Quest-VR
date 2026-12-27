@@ -1,15 +1,17 @@
 <p align=center><img src="docs/images/banner.png" alt="The Amazing Spider-Man 2 Quest VR" width="100%"></p>
 
 <p align=center>
-  <img alt="First release: 1.0.0" src="https://img.shields.io/badge/first%20release-1.0.0-c8102e?style=for-the-badge">
+  <img alt="Pre-release: 1.0.1" src="https://img.shields.io/badge/pre--release-1.0.1-c8102e?style=for-the-badge">
   <img alt="Meta Quest 3, 3S, 2, Pro" src="https://img.shields.io/badge/Meta%20Quest-3%20%C2%B7%203S%20%C2%B7%202%20%C2%B7%20Pro-1c3faa?style=for-the-badge">
   <img alt="Standalone" src="https://img.shields.io/badge/standalone-no%20PC%20needed-0a1340?style=for-the-badge">
   <br>
-  <img alt="Version" src="https://img.shields.io/badge/version-1.0.0-c8102e?style=flat-square">
+  <img alt="Version" src="https://img.shields.io/badge/version-1.0.1-c8102e?style=flat-square">
   <img alt="Built on TASM2 Revived" src="https://img.shields.io/badge/built%20on-TASM2%20Revived-1c3faa?style=flat-square">
   <img alt="OpenXR" src="https://img.shields.io/badge/OpenXR-1.0-0a1340?style=flat-square">
   <img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-555?style=flat-square">
 </p>
+
+<p align=center><b>1.0.1 is an experimental pre-release: a lot of new things at once, checked on a PC but not yet played on a headset.<br>The latest stable release is <a href="../../releases/tag/v1.0.0">1.0.0</a>. Feedback, logs and videos are welcome.</b></p>
 
 <p align=center><b>Swing through Manhattan with your own hands. Look down and see his body. Fight with your own fists.</b><br>
 <sub>Unofficial fan port · standalone on Meta Quest · free, open source, logs welcome</sub></p>
@@ -25,7 +27,7 @@
 <td align=center><h3>🎬</h3><b>Cutscenes around you</b><br><sub>The story's own cameras in stereo 3D all round you. Look anywhere, lean in. Or a big screen.</sub></td>
 <td align=center><h3>📳</h3><b>Feel everything</b><br><sub>The web's snap, catch and tug, landings, blows, walls, and the game's explosions shaking your hands.</sub></td>
 <td align=center><h3>📱</h3><b>Your phone</b><br><sub>A real 3D phone behind your hip: the game's menu on its glass, your own music with shuffle, a camera, and more.</sub></td>
-<td align=center><h3>⚙️</h3><b>A launcher and a VR menu</b><br><sub><!--n-->114<!--/n--> options, the same in both, most live. What's new, logs, hints and an updater built in.</sub></td>
+<td align=center><h3>⚙️</h3><b>A launcher and a VR menu</b><br><sub><!--n-->251<!--/n--> options, the same in both, most live. What's new, logs, hints and an updater built in.</sub></td>
 </tr>
 </table>
 
@@ -38,13 +40,13 @@ the work of the same author's other Quest ports (Spider-Man 2 GameCube, Silent H
 Daxter). Everyone is credited in [Credits](#credits).
 
 > [!NOTE]
-> **One APK, nothing else to download.** The release APK is made from RedMemories' TASM2 Revived release (v1.10) and
+> **One APK, nothing else to download.** The release APK is made from RedMemories' TASM2 Revived release (v1.12) and
 > carries it whole, the game's data included (about 1.5 GB), with the VR port added. This repository holds only the
 > port's own code: building it needs your own copy of that TASM2 Revived APK, see [docs/BUILDING.md](docs/BUILDING.md).
 
 > [!IMPORTANT]
-> **Status: <!--v-->1.0.0<!--/v-->, the first release.** It is made and tested on a **Quest 3**; on the 3S, 2 and Pro it
-> should run, but it has not been tested there yet. If something looks or feels off, a log helps most
+> **Status: <!--v-->1.0.1<!--/v-->.** It is made on a **Quest 3** (1.0.0 was tested there; this pre-release has not
+> been played on a headset yet). On the 3S, 2 and Pro it should run, but nothing has been tested there. If something looks or feels off, a log helps most
 > ([Reporting a problem](#reporting-a-problem)).
 
 <table>
@@ -69,8 +71,8 @@ Daxter). Everyone is credited in [Credits](#credits).
 
 ## Contents
 
-[Install and play](#install-and-play) · [Features](#features) · [What's new in 1.0.0](#whats-new-in-100) ·
-[Known issues](#known-issues-and-planned-fixes) · [Controls](#controls) · [Options](#options) · [Reporting a problem](#reporting-a-problem) ·
+[Install and play](#install-and-play) · [Features](#features) · [What's new in 1.0.1](#whats-new-in-101) ·
+[Planned](#planned) · [Known issues](#known-issues-and-planned-fixes) · [Controls](#controls) · [Options](#options) · [Reporting a problem](#reporting-a-problem) ·
 [Troubleshooting](#troubleshooting) · [Building](#building) · [Credits](#credits) · [License](#license)
 
 Guides: [docs/PLAYERS.md](docs/PLAYERS.md) (the player's guide) · [docs/CONTROLS.md](docs/CONTROLS.md) ·
@@ -91,10 +93,12 @@ or `adb` from a PC. About 3.5 GB free on the headset (the APK, and the game's da
    that a short setup asks how you play (standing or seated, your reach, your main hand) and shows the controls. The
    menus are on a big curved screen: point with either controller and pull the trigger.
 
+**Pre-releases** are not offered by the updater: take the small update APK from the [Releases](../../releases) page and install it over the version you have.
+
 **Updating**: the launcher looks for a newer release itself (Play page, Updates), takes the small update APK and installs
-it over this one; your saves and options stay. **Never uninstall to update**: your saves, your suits and the launcher's
-own save backups go with the app. To keep a copy that survives an uninstall, use the launcher's Play page, Game saves,
-**Copy to Downloads** (and **Restore from Downloads** after a fresh install).
+it over this one; your saves and options stay. No need to uninstall first. If you ever do: every save slot is
+copied to **Download/TASM2 Quest VR** by itself, and after a fresh install **Find my saves** (Play page, Game saves)
+puts your slots back.
 
 ## Features
 
@@ -170,7 +174,7 @@ Each VR feature has an off switch or a choice in the options; the defaults are t
 - **A real phone behind your hip**: reach back and hold the grip and a 3D phone comes out in that hand. Its apps:
   **Game** (the game's own menu, on its glass: map, skills, suits), **Music** (your own songs, shuffle that plays each
   once before any repeats, repeat, volume; it plays on with the phone away), **Status**, **Camera**, **Controls**,
-  **Hints**, **Settings** and the **VR menu**. Tap it with the other hand's finger; let go to put it away.
+  **Hints**, **Settings**, the **VR menu** and the **Map** (the city, crimes and your place, dragged with a finger). Tap it with the other hand's finger; let go to put it away.
 - **The VR menu** (hold the Menu button for a second): every launcher option, live where it can be, with an
   "All controls" and a "Hints" page. **Both sticks clicked** recentre the view, and nothing else.
 
@@ -207,46 +211,55 @@ Each VR feature has an off switch or a choice in the options; the defaults are t
   own GPU/CPU counters every 10 seconds. The launcher copies everything to
   **Download/TASM2 Quest VR/TASM2 Quest VR - logs.txt**.
 - A stall watchdog writes the game thread's stack to the log if it ever hangs.
-- **Save backups**: the launcher's Play page can back up your saves, restore them, and undo a restore.
+- **Save slots and backups**: each slot has its own story and suits; the launcher backs them up, restores them, undoes a
+  restore, and keeps copies in Downloads that survive an uninstall.
 - **An updater**: the launcher asks this repository's latest release for its APK (the small update one when the game's
   data is already there), checks its size, GitHub's SHA-256 digest, the package and the signer, and installs it.
 - **Eye test** (Support): one eye's picture in both, or the game's own picture, to pin down any 3D fault.
 
-## What's new in 1.0.0
+## What's new in 1.0.1
 
-- **Zip where you look**: trigger, then grip, then yank, and you are launched the way you look.
-- **Body shown**: choose how much of Spider-Man you see, from the whole body to hands only.
-- **Looking down is clean**: the collar is closed, no torn pieces and no white triangle before your eyes, and your chest
-  stays yours when you run backwards.
-- **Both eyes at once** in a way made for the Quest 3's graphics chip, with anti-aliasing on the chip and foveation of the
-  city.
-- **Shadows stay** while you swing, the selfie shows your mask's eyes, and webs have your suit's colour from the first one.
-- **His body, more natural**: real elbows and forearms, relaxed fingers that open as you reach, legs that fold when you
-  crouch, kneel or sit, hands that reach as far as yours, and arms that fade evenly close to your eyes.
-- **A calmer view**: the HUD stays centred after you turn, the cutscene's Skip button shows only when you point at it, and
-  subtitles are off by default (View > Subtitles), with bigger letters when they are on.
-- **Smooth shadows** without square steps (Game > Shadow quality).
-- **Save backups** in the launcher, and **Copy to Downloads**: a copy of your saves and suits that survives an uninstall.
+- **Play as 45 characters**, each with their own hands, body and moves: Batman with a grapple gun and his cape held in both hands to glide,
+  the Flash with super speed and a slowed world, the Green Goblin on his glider, Venom, Miles, Captain America, Doctor Strange and many
+  more. Or mix your own powers for anybody.
+- **Real VR combat**: your fist lands where it touches the enemy. Signs show what to block, dodge, wrap or finish, with the button beside
+  them until you know the move. Bosses answer your hands too.
+- **Web anybody**: pull them in, swing them round, throw them, tie them up.
+- **A mask you wear** (off until you choose it): look out through your suit's own mask, pull it off at the chin, put it back on.
+- **A clearer picture** on every Quest, cleaner edges in motion, lit windows at night, and any time of day.
+- **Your momentum is yours**: zips and drops carry into your next web. Glide with your arms, climb the web you hang from.
+- **On your phone**: the city map, crime alerts, achievements, characters. The map is on your wrist too: turn your palm up.
+- **Save slots**, saves that survive an uninstall, and your progress brought in from TASM2 Revived 1.12.
+- **Steadier**: no black picture for good, no feature switched off for good after a crash, safer saves and options.
 
-In full: [docs/release-notes/1.0.0.md](docs/release-notes/1.0.0.md) · every version: [docs/CHANGELOG.md](docs/CHANGELOG.md).
+All 105 new things: [docs/release-notes/1.0.1.md](docs/release-notes/1.0.1.md) · every version: [docs/CHANGELOG.md](docs/CHANGELOG.md).
+
+## Planned
+
+All of this is planned, and some of it is already partly built. It will come in later releases.
+
+| Planned | What it will be |
+| --- | --- |
+| **Living streets** | People crossing at the crosswalks with the game's traffic lights, cars braking for them, walk signs, and street lamps that glow at night |
+| **More characters** | Goku and Iron Man are nearly there; more costumes after them, with traits of their own such as wall running and parkour |
+| **Crew** | Any character at your side or against you, with orders to follow, guard or hold |
+| **A home** | A loft to rest, eat and patch yourself up in, with a workbench and your trophies |
+| **City work** | Emergency calls, a patrol in chapters, and a trial over the skyline |
+| **Call for backup** | Playing together: a call from your phone that others can see and join |
+| **First-person cutscenes** | The live 3D scenes from his own eyes, and marks that show where your hands aim |
+| **Smaller things** | Doctor Strange's cape as real cloth, people who cheer a hero and scream at a monster, experience points for enemies beaten with the new moves, more speed in busy streets |
 
 ## Known issues and planned fixes
 
-1.0.0 is the first release: the whole game plays through on a Quest 3, and these are the things known to be left:
-
 | What you may notice | Planned |
 | --- | --- |
-| Some people and cars in the street seem to move at a lower frame rate: the headset's SpaceWarp fills in the city between frames, but not yet them. | A fix that lets SpaceWarp follow them is designed. |
-| The very first web after a fresh install (or right after a suit change) can be white, or the old suit's colour, for a moment. | The suit's colour from the very first frame. |
-| Looking up in a swing, his boots can rise into view for a moment. | Being traced. |
-| The first web shot or two of a session can sound when the web lands instead of when it leaves your wrist. | Sounded at the shot. |
-| In fights a thin white strand can flash for a moment. | Being traced. |
-| A short stutter after some cutscenes and loads, while the headset prepares the game's shaders. | A shader cache. |
-| The game runs on one processor core, as it did on phones (36 frames a second, filled to 72 Hz by SpaceWarp), so very busy streets can drop frames. | More performance work; meanwhile see [Troubleshooting](#troubleshooting). |
-| Tested only on the Quest 3. | Reports from the 3S, 2 and Pro are welcome. |
-| Uninstalling deletes your saves and suits. | Use **Copy to Downloads** first (see [Updating](#install-and-play)). |
+| The game runs on one processor core, as it did on phones, so very busy streets can still drop frames. | More performance work; meanwhile see [Troubleshooting](#troubleshooting). |
+| In fights a thin white strand was seen to flash for a moment. One cause is closed; the log now names it if it comes back. | Please send the log if you see it. |
+| Doctor Strange's cape is still stiff: a lifted leg can go through it. | It becomes real cloth, as Batman's is. |
+| Enemies beaten with the new moves count for the fight and the combo, but may give no experience points. | Being looked at. |
+| This pre-release has not been played on a headset yet, and 1.0.0 was tested only on the Quest 3. | Reports from the 3S, 2 and Pro are welcome. |
 
-Also planned: a heartbeat in your hands when your health is low (never a pop-up), and a map and crime alerts on the phone. Found something else? See [Reporting a problem](#reporting-a-problem).
+Found something else? See [Reporting a problem](#reporting-a-problem).
 
 ## Controls
 
@@ -276,7 +289,7 @@ With Swing style on The game's own, a trigger jumps (tap) and swings (hold) inst
 
 ## Options
 
-<!--n-->114<!--/n--> options on eight pages, the same in the launcher and the headset's VR menu: **View** (camera, cutscenes, phone, HUD,
+<!--n-->251<!--/n--> options on eight pages, the same in the launcher and the headset's VR menu: **View** (camera, cutscenes, phone, HUD,
 minimap, big screen), **Controls** (turning, motion combat, dodges, punch speed, Spider-Sense, left-handed), **Swinging** (swing style, where
 webs attach, web zips, momentum, steering, flips),
 **Hands and haptics** (hands touch the world, each vibration group), **Comfort** (vignette, snap blink, hints),
@@ -305,6 +318,7 @@ Logs are what fixes things. After playing (or after a crash):
 - **Something looks wrong in 3D**: try Support, Eye test (one eye's picture in both, then the game's own), and say in
   your report which looks right. Set it back to Off to play.
 - **Low frame rate**: Performance, Resolution 100% or lower; Game, Crowds and traffic Light; keep SpaceWarp on Auto.
+- **Quest Games Optimizer**: optional: if you already use Quest Games Optimizer (QGO, a third-party app), setting its CPU and GPU levels to the maximum for TASM2 Quest VR can help on busy streets. It is not needed and not made by us; the game runs without it.
 - **Shadows cost frame rate in the sun**: Game, Shadow quality, Smooth (or The game's own).
 - **You want subtitles**: View, Subtitles On.
 - **Sick in swings**: Comfort vignette on, Neck camera (View, First-person body), or third person.
@@ -318,7 +332,7 @@ Logs are what fixes things. After playing (or after a crash):
 ## Building
 
 Windows, Python 3, JDK 17, the Android SDK and NDK 29, apktool, the OpenXR loader for Android, and **your own copy of
-RedMemories' TASM2 Revived v1.10 APK**: `python -I tools/build.py` makes `dist/TASM2QuestVR-<VERSION>.apk` in one pass
+RedMemories' TASM2 Revived v1.12 APK**: `python -I tools/build.py` makes `dist/TASM2QuestVR-<VERSION>.apk` in one pass
 (decode, rename the package, patch the manifest, compile the Java and the native wrapper, add the runtime and the
 game's data, sign, verify). PC tests: `python -I tools/test_<name>.py`. Everything, step by step:
 [docs/BUILDING.md](docs/BUILDING.md).
@@ -357,6 +371,20 @@ game's data, sign, verify). PC tests: `python -I tools/test_<name>.py`. Everythi
   [Silent Hill 3](https://github.com/moistman42069/SilentHill3-Quest-VR),
   [Ratchet & Clank](https://github.com/moistman42069/RatchetAndClank-Quest-VR) and
   [Jak and Daxter](https://github.com/moistman42069/JakAndDaxter-Quest-VR) Quest VR ports.
+- **@jasariisari (Discord)**, the creator of the fork of this VR mod: built a fork on version 1.0.0, added a lot to it, and gave this project its source and character packs. The ideas (more
+  characters to play as, their powers, gliding and more) are in 1.0.1, written anew for it. Thank you!
+- **The extra characters' models**, each one changed for this game (put on Spider-Man's skeleton, new skin weights, fewer
+  triangles, smaller pictures):
+  - [Spider-Gwen – Across the Spider-Verse](https://sketchfab.com/3d-models/spider-gwen-across-the-spider-verse-297c91b697f7428ea634ab454a598219) by Kabiidev, CC BY 4.0
+  - [Spiderman](https://sketchfab.com/3d-models/spiderman-53a321fad8e34d199005c0aa389c0c72) by daihao008, CC BY 4.0
+  - [Spiderman no way home](https://sketchfab.com/3d-models/spiderman-no-way-home-4e33ff9ba0404d3abf60cc3e069b4dcd) by gavrielbaryshnikov, CC BY 4.0
+  - [Spiderman black and golden suit](https://sketchfab.com/3d-models/spiderman-black-and-golden-suit-cde60bfa234a4c1ea3469aacc3227e41) by Ahad4940, CC BY 4.0
+  - [Symbiote Spiderman - Tobey Maguire](https://sketchfab.com/3d-models/symbiote-spiderman-tobey-maguire-b95e7b8f860748089b7784525a3e340a) by DEV STUDIOS 3D, CC BY 4.0
+  - [Spiderman Multiverse (Textured) (Rigged)](https://sketchfab.com/3d-models/spiderman-multiverse-textured-rigged-9f5e4a9caa7a49fe831bd4777b09ab07) by CAPTAAINR, CC BY 4.0
+  - [Spiderman 2099 Spiderman Across The Spider Verse](https://sketchfab.com/3d-models/spiderman-2099-spiderman-across-the-spider-verse-ebf113dae46f406388204bc283a40206) by CVRxEarth, CC BY 4.0
+  - [spiderman miles morales](https://sketchfab.com/3d-models/spiderman-miles-morales-30b16113def24e18a4378cd5d7bdba45) by eduardochelito, CC BY 4.0
+  - [Miles Morales](https://sketchfab.com/3d-models/miles-morales-1914c0450fab4ba784e4f14460c7d876) by danmars, CC BY-NC 4.0 (never for anything sold)
+  - Venom: his model comes from Ultimate Spider-Man (2005), Activision and Marvel; it is theirs.
 - Testers and everyone who sends logs.
 
 The full notices: [assets/third_party_notices.txt](assets/third_party_notices.txt) and

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "vr/motion.h"
+#include "vr/claims.h"
 
 #include <algorithm>
 #include <cmath>
@@ -35,6 +36,20 @@ constexpr float kEarlyUpDown = 0.60f;
 constexpr float kEarlyBelow = 0.50f;  // m below the neck
 constexpr double kHandCooldown = 0.25;
 constexpr double kPunchSpacing = 0.12;
+// 1.0.1 (item 39, the owner: the first fight's takedown mash "must work properly by punching in VR"): while the game's tap-fast
+// mash is up (MotionInput.tap_fast) a fist's stroke is a tap: this fast over this far, each hand its own short rest, no one-
+// throw rule and no spacing between the hands; up to kMashQueue taps wait; X down at least kMashPress and up at least
+// kMashRest for each, and each until the game has stepped twice since (MotionInput.game_steps: it has read it, however slow
+// its frame: 24 fps in the 3S player's log (23)), kMashMost at most: up to 10 taps a second at 45 steps, 6 at 24
+constexpr float kMashSpeed = 0.9f;    // (m/s and m by the smoothed speed: a 10 cm flick of the wrist in 0.07 s reads 5 cm at 1.2)
+constexpr float kMashTravel = 0.035f;
+constexpr double kMashHand = 0.10;
+constexpr int kMashQueue = 4;
+constexpr double kMashPress = 0.05;
+constexpr double kMashRest = 0.05;
+constexpr double kMashMost = 0.25;
+constexpr double kTiedMost = 15.0;  // 1.0.1 (item 60): his web holds him no longer than this (its bar is seconds)
+constexpr long kMashSteps = 2;
 // 0.6.10 (the owner: "I do one throw of a fist, it does two punches"): a throw moves the whole body, the other fist with it.
 // Until 0.6.9 that fist's stroke, held back for kPunchSpacing, counted as a second throw right after it if it still moved. Now a
 // stroke long and fast enough within kSameThrow of the other fist's throw is that throw; and for kCarried after it the fist
@@ -75,6 +90,7 @@ constexpr float kWebMinUp = -0.6f;
 // button (the line of the hand that holds it: the right, the left for the left-handed).
 constexpr double kWebShotHold = 0.40;
 // 0.6.9 (inputs O) a fight that ends while he taps: this long after the last tap, on his feet, a pull shoots no swing web.
+constexpr double kLeaveMost = 1.3;  // 1.0.1 (session 93) s: the game has not let him out of its fight by then: the long web is let go
 constexpr double kTapsOver = 0.50;
 // Dodges by the NECK's speed (quest::neck_of: it stays put when the head turns or nods; the eyes, 19 cm from it, move
 // at 1.1 m/s in a quick 6 rad/s glance, which the eyes' speed took for a lean): sideways 1.10 m/s, down 1.05 m/s (the
@@ -83,16 +99,57 @@ constexpr double kTapsOver = 0.50;
 constexpr float kDodgeSide = 1.10f;
 constexpr float kDodgeDown = 1.05f;
 constexpr double kDodgeAfterBlow = 0.30;
+// 1.0.1 (session 87): the body itself on the move (a lean, a duck: under the dodge's own marks), and the least share of a fist's
+// speed that is its own against the neck: below it the body carries it (a guard held up through a lean moves with it; a punch with
+// the body behind it is most of it the arm's)
+constexpr float kBodyMoves = 0.7f;   // m/s
+constexpr float kOwnShare = 0.33f;
+constexpr float kOwnStrikes = 0.5f;  // m/s: a fist this fast against the body strikes: no dodge (a guard held through a lean bobs under it)
+constexpr double kBodyBack = 0.60;   // s: the body comes back from a blow within this (no dodge either)
+constexpr double kBodyLag = 0.15;    // s: the hands of a leaning man follow his neck this late at most
+constexpr float kOwnTravel = 0.04f;  // m: ... and a punch's own way against the neck, at least, when it counts
 // 0.6.5 the pad's A this soon after a reach or the slingshot has pressed A is the same press (he did both at once): a second A
 // would skip what it began, or jump if the game's button went with the first.
 constexpr double kSamePress = 0.40;
 // 0.6.6 a pull at a web point that is not there yet (the next car a moment out of reach) is kept this long.
 constexpr double kPointKept = 0.40;
+// 1.0.1 the chase from car to car, made easy (two players' logs: 24 tries lost, no pull taken in 20 of them, a pull or
+// two that saved nothing in 4; the one that was won pulled again and again): an ask is kept this long for the next car, is pressed
+// again this often while a car is in reach, and is spent this long after the car it pressed for has gone (he flies to it).
+constexpr double kChaseKept = 2.5;
+constexpr double kChaseAgain = 0.18;
+constexpr double kChaseGone = 0.35;
+// 1.0.1 (item 60) a boss's sign (R1: his attack on the boss bound by his webs): the game reads its press in some of his moves
+// only (MC_BossFight_Electri: standing, never running or shooting), so an ask is kept this long and pressed again until the sign
+// goes, and the left stick rests for the first of it, so that he stands. A sign that has not gone after this much asking in all is
+// no longer waited for: the triggers are his webs again (and still press it).
+constexpr double kBossKept = 1.5;
+constexpr double kBossStands = 2.0;
+constexpr double kBossTried = 5.0;
+// ... and his web balls in Electro's fight: the game shoots as B is let go after a short tap, so each pull is one tap, this many
+// wait, whatever the other hand holds
+constexpr int kBallQueue = 2;
 // 0.6.5 the slingshot's two fists, this near each other as they move out together.
 constexpr float kFistsTogether = 0.45f;
 // 0.6.9 (inputs B; GPT Astra's review, taken): a hand or the head the tracking lost and found again (or that jumped) settles
 // this long before a blow, a palm push, a web's yank or a dodge can be read from it (no "recovery punches").
 constexpr double kSettle = 0.15;
+// 1.0.1 (item 51 h; combat_contact.h): a fist meets an enemy's body while it moves this fast out (not back toward the body);
+// one contact a stroke (the same body again only after kTouchAgain, or once the hand has slowed below kTouchRearm); a blow
+// that meets him counts as the punch at once if its stroke went this far (a short jab at a man in reach: Arkham Shadow 1.4's
+// bigger hit volumes, "forgiveness beats strictness")
+constexpr float kTouchSpeed = 1.0f;
+constexpr double kTouchMeets = 0.20;     // s (item 79): a body met this long before the blow counted is its body
+constexpr float kTouchRearm = 0.5f;
+constexpr double kTouchAgain = 0.35;
+constexpr double kTouchAims = 0.20;  // s: a touch names its enemy to the stroke's line this long (a fist drawn back in a loop never slows
+                                     // to kTouchRearm: its next blow is not still the last one's enemy's)
+constexpr double kFinOnce = 0.5;  // s: one finisher press a motion (finisher_motion)
+// 1.0.1 (item 89c, hand_swipes): an open hand's swipe: this fast across him by its own (a hand that only comes back, points, waves or gives
+// a web its pull is slower, or goes along the arm), the arm out from the body, its trigger at rest a while, this far by itself.
+constexpr float kSweepSpeed = 2.3f, kSweepAcross = 0.72f, kSweepOut = 0.24f, kSweepTouch = 0.12f, kSweepAny = 0.26f;
+constexpr double kSweepRest = 0.30;
+constexpr float kTouchTravel = 0.06f;
 
 float dot3(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 Vec3 norm3(Vec3 a) {
@@ -145,6 +202,7 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
             if (fresh) t.found_at = now;  // 0.6.9: settles kSettle before a blow, a push or a yank
             const Vec3 v = fresh ? Vec3{0, 0, 0} : (p - t.pos) * (1.0f / hdt);
             t.vel = fresh ? Vec3{0, 0, 0} : smooth(t.vel, v, hdt);
+            t.prev = fresh ? p : t.pos;  // 1.0.1 (item 51): the fist's step this frame
             t.pos = p;
             if (jumped) {
                 t.pending = false;
@@ -161,6 +219,7 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
         t.fist = !in.climb_hand[h] && grip_closed(t.fist, grip);
         if (t.fist || in.climb_hand[h]) t.fist_until = now;
         t.open = !t.fist && !in.climb_hand[h] && trig < 0.3f;
+        if (trig > 0.12f || m_web_out[h]) t.trig_at = now;
     }
     if (fi.views_valid) {
         const Vec3 p = quest::neck_of(fi.head);
@@ -169,9 +228,10 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
         m_head_vel = m_head_valid ? smooth(m_head_vel, v, hdt) : Vec3{0, 0, 0};
         m_head_pos = p;
         m_head_valid = true;
+        if (quest::length(m_head_vel) >= quest::length(m_body_vel) || now - m_body_at > kBodyLag) m_body_vel = m_head_vel, m_body_at = now;
     } else if (m_s.settle) {
         m_head_valid = false;  // 0.6.9: lost: its speed starts afresh when it is found (no leap across the gap: no dodge)
-        m_head_vel = Vec3{0, 0, 0};
+        m_head_vel = m_body_vel = Vec3{0, 0, 0};
     }
     const double settle = m_s.settle ? kSettle : 0.0;  // 0.6.9
     // 0.6.9 (inputs O, web_taps.h): each trigger's taps. A fight's web tap let back half way is let go: the next is fresh
@@ -209,7 +269,10 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
     // 0.6.9 (inputs O): the game's own fight, where each tap is a web shot (a tutorial step that waits for B has B itself)
     const bool web_fight = m_s.web_taps && body && in.fighting && !tut_fight && !in.menus;
     // no gesture while he holds onto a web or a wall, or flies outside a fight: the arms are for the swing then
-    if (in.swinging || in.on_wall || m_trig_down[0] || m_trig_down[1] || m_web_out[0] || m_web_out[1] || in.web_grip_hand >= 0 || m_a_jump ||
+    // (1.0.1, session 93: a fight's long web rests its own hand alone, below, until it bears him)
+    const bool rest[2] = {in.fighting && m_fight_web[0] && !m_trig_down[0], in.fighting && m_fight_web[1] && !m_trig_down[1]};
+    if (in.swinging || in.on_wall || m_trig_down[0] || m_trig_down[1] || (m_web_out[0] && !rest[0]) || (m_web_out[1] && !rest[1]) ||
+        in.web_grip_hand >= 0 || m_a_jump ||
         (in.in_air && !fight)) {
         m_quiet_until = now + kQuietAfter;
     }
@@ -219,8 +282,8 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
     {
         SwipeIn g;
         if (!in.menus) g.seen = in.qte;
-        g.by_hand = m_s.gestures && fi.views_valid;
-        g.by_body = m_s.gestures && m_s.head_dodge && m_head_valid;
+        g.by_hand = m_s.gestures && fi.views_valid && in.qte.alone;  // (1.0.1: one let go is the stick's: his blows and leans are his)
+        g.by_body = m_s.gestures && m_s.head_dodge && m_head_valid && in.qte.alone;
         g.stick_x = dead(c.right_x, m_s.deadzone);
         g.stick_y = dead(c.right_y, m_s.deadzone);
         for (int h = 0; h < 2; h++) g.hand[h] = SwipeHand{m_hand[h].valid, m_hand[h].vel};
@@ -238,8 +301,15 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
     }
     // 0.6.6 the game's tap circles, pull bars, shoot bar (qte.h TapQte): while one is up the hands are its alone (no punch,
     // no palm, no web shot, no dodge) and their triggers neither shoot a web nor jump; nothing of this when none is up
-    const bool tap_up = !in.menus && in.taps.kind != kTapNone;
+    // (1.0.1, item 60: while it lives: QteAlone; one that is over or stands still is answered beside all that is his)
+    const bool tap_up = !in.menus && in.taps.kind != kTapNone && in.taps.alone;
+    const bool swipe_up = swipe.up && in.qte.alone;
     if (tap_up) m_quiet_until = std::max(m_quiet_until, now + kQuietAfter);
+    // 1.0.1 (item 39): the game's tap-fast mash (a takedown): strokes and trigger pulls are its taps of X, nothing else
+    // (1.0.1, item 60: one that stands still takes a few pulls more as taps beside the webs they are, in case it lives; all else is his)
+    const bool mash_up = in.play && !in.menus && in.tap_fast && !tap_up;
+    const bool mash = mash_up && in.tap_fast_alone;
+    if (!mash_up || mash) m_mash_tried = 0;
     // 0.6.6 what else the game waits for (pad_asks.h). The photo mode: either trigger is the shutter, the hands do nothing
     // else. The chase from car to car (no jump, no web in it) and a boss's target: an open hand's trigger, a web shot at
     // it, goes for it (L1 or R1, below); so does one aimed at a car outside the chase. Someone who falls, their button shown:
@@ -247,10 +317,31 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
     const bool asked = in.play && !in.menus;
     const bool photo = asked && in.asks.photo;
     const bool chase = asked && in.asks.chase;
-    const bool boss_up = m_boss.step(asked && in.asks.boss_target);
+    // (1.0.1, item 60: a boss's sign takes an open hand's pull, a fist's, and a blow: kept and pressed until the sign goes, below)
+    const bool boss_sign = asked && in.asks.boss_target;
+    if (!boss_sign || in.asks.control == 18) m_boss_ask = -10, m_boss_tried = 0;  // (18: his web flies at Aleksei: taken)
+    const bool boss_up = boss_sign && in.asks.boss_live && m_boss_tried < kBossTried;
+    // Electro's is all there is to do while it is up: every pull and blow is its. Another's (MainMission003: Aleksei, held off by a web now
+    // and then through a minute of his men, his sign up all along) takes the pulls of a hand aimed at him; every other one is a web
+    // of his at them (up to 1.0.0 the first four, wherever they went, were not, and after them none was the sign's)
+    const bool boss_all = boss_up && in.asks.boss_fight == 1;
+    bool boss_hand[2];
+    for (int h = 0; h < 2; h++) {
+        // (whose a pull is is settled as it begins: a hand that wavers over the cone's edge on its way down loses neither)
+        const bool down = (h == 0 ? fi.controls.left_trigger : fi.controls.right_trigger) >= 0.3f;
+        if (!down || !m_boss_pull[h]) m_boss_aim[h] = aims_at(quest::rotate(fi.hand_aim[h].orientation, Vec3{0, 0, -1}), in.boss_way[h]);
+        m_boss_pull[h] = down;
+        boss_hand[h] = !mash && (boss_all || (boss_up && m_boss_aim[h]));  // (item 86: a pull of the mash is its tap alone)
+    }
     if (photo) m_quiet_until = std::max(m_quiet_until, now + kQuietAfter);
     const bool falling = asked && in.asks.falling && in.a_prompt && !in.finisher_prompt && !in.fighting;
     const bool car = asked && in.asks.point == kPointCar && !in.fighting;
+    // 1.0.1 (item 48) the "Sight" sign the game puts on a moving thing he looks at (a helicopter: HUD widget 17, pad_asks.h
+    // kPointStill): R1 takes it and the game zips him onto it (CanGoToDock 0x281ce0). Like a car outside the chase: an open
+    // hand's trigger aimed at it (the glyph's trigger), or the right stick's click; A stays the jump (the sign is up whenever
+    // a helicopter is in view; four pulls at it that the game does not take, the sign still up, and they are his webs again
+    // until it has been down: AskTrust)
+    const bool still = m_still.step(asked && in.asks.point == kPointStill && !in.fighting);
     // (phot43) the shutter's pull is judged on its first frame past 0.3, before anything spends it, and takes the picture at
     // 0.55; every pull past 0.3 in the photo mode is its own (no web, no swing from it, after it either). Up to 0.6.6 the
     // shutter wanted the trigger unspent at 0.55, and a fist's is spent at 0.3 (below), so a fist's pull with a frame between
@@ -259,20 +350,21 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
     for (int h = 0; h < 2; h++) {
         const float pull = h == 0 ? fi.controls.left_trigger : fi.controls.right_trigger;
         if (pull < 0.3f) m_shot_armed[h] = true, m_shot_pull[h] = false;
-        else if (!photo || tap_up || in.pointer_trigger || in.climb_hand[h]) m_shot_armed[h] = m_shot_pull[h] = false;
-        if (!photo || !(pull > 0.3f)) continue;
+        else if (!(photo || chase || boss_hand[h]) || tap_up || in.pointer_trigger || in.climb_hand[h]) m_shot_armed[h] = m_shot_pull[h] = false;
+        if (!(photo || chase || boss_hand[h]) || !(pull > 0.3f)) continue;  // (1.0.1: the chase's and a boss's pulls too, a fist's as well)
         if (!m_trig_spent[h]) m_shot_pull[h] = m_shot_armed[h];
         m_trig_spent[h] = true;
     }
-    if ((photo || chase || boss_up || falling || car) && !tap_up && !in.pointer_trigger) {
+    if ((photo || chase || boss_hand[0] || boss_hand[1] || falling || car || still) && !tap_up && !in.pointer_trigger) {
         for (int h = 0; h < 2; h++) {
             const float pull = h == 0 ? fi.controls.left_trigger : fi.controls.right_trigger;
-            if (!(pull > 0.55f) || (photo ? !m_shot_pull[h] : m_trig_spent[h]) || m_trig_down[h] || m_web_out[h] ||
+            if (!(pull > 0.55f) || (photo || chase || boss_hand[h] ? !m_shot_pull[h] : m_trig_spent[h]) || m_trig_down[h] || m_web_out[h] ||
                 m_hand[h].b_held || in.climb_hand[h]) {
                 continue;
             }
-            if (!photo && m_s.gestures && m_hand[h].fist) continue;  // (a fist's trigger is nothing, as ever)
-            if (!photo && !chase && !boss_up && !falling &&
+            if (!photo && !chase && !boss_hand[h] && !falling && !car && !still) continue;  // (the other hand's alone)
+            if (!photo && !chase && !boss_hand[h] && m_s.gestures && m_hand[h].fist) continue;  // (a fist's trigger is nothing, as ever)
+            if (!photo && !chase && !boss_hand[h] && !falling &&
                 !aims_at(quest::rotate(fi.hand_aim[h].orientation, Vec3{0, 0, -1}), in.point_way[h])) {
                 continue;  // (a web of his own, past the car)
             }
@@ -281,10 +373,18 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
             if (photo || falling) {
                 m_shutter.until = now + kPress;
                 (photo ? ev.shutter : ev.point_taken)[h] = true;
+            } else if (chase && !boss_hand[h]) {  // 1.0.1: the next car, kept and pressed until he flies (below)
+                m_chase_ask = now + kChaseKept;
+                m_chase_hand = h;
+                m_chase_pressed = false;
+            } else if (boss_hand[h]) {  // 1.0.1 (item 60)
+                if (!(now < m_boss_ask)) m_boss_pressed = false;
+                m_boss_ask = now + kBossKept;
+                m_boss_hand = h;
             } else {
                 m_point_ask = now + kPointKept;
                 m_point_hand = h;
-                if (boss_up) m_boss.presses++;
+                if (still) m_still.presses++;
             }
         }
     }
@@ -349,7 +449,68 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
         fists_together = quest::length(m_hand[0].pos - m_hand[1].pos) <= kFistsTogether && la >= kStrokeSpeed &&
                          lb >= kStrokeSpeed && dot3(a, b) >= 0.6f * la * lb;
     }
-    if (body && now < m_quiet_until) {
+    // 1.0.1 (item 51; combat_moves.h): a blow goes to the game: X; or (counter_strike) the counter, Y, when it goes toward an
+    // attacker whose warning is live (one counter a warning); or (finisher_motion) A for the finisher prompt when it is a
+    // fitting motion, nothing while it is a light jab (until the prompt has been up kFinisherLate). Off: X, as until 1.0.0.
+    if (in.finisher_prompt) {
+        if (m_fin_since < 0) m_fin_since = now;
+    } else {
+        m_fin_since = -1;
+    }
+    // 1.0.1 (item 79; option punch_touch): only a fist that meets a body is an attack, where bodies are known (nobody that near: the game's
+    // own leap at one further off, as ever)
+    const bool by_touch = m_s.touch_only && m_s.fist_contact && in.fighting && !tut_fight && !boss_up && in.body_count > 0 && in.bodies != nullptr;
+    const auto give = [&](int h, HandTrack& t) {
+        const int stroke = moves::classify(norm3(norm3(t.pos - t.stroke_from) + t.punch_dir), head_fwd, head_right);
+        ev.stroke[h] = stroke;
+        ev.punch_peak[h] = t.peak;
+        t.weighed = false;
+        if (m_s.finisher_motion && in.finisher_prompt && !mash) {
+            const int by = moves::finisher_motion(true, true, stroke, t.peak, false, now - m_fin_since);
+            if (by == moves::kFinNone && m_s.own_strokes && t.pending) {
+                t.weighed = true;  // (session 87: judged at its first 15 cm, a hard blow still speeds up: weighed until the fist stops)
+            } else if (by != moves::kFinNone) {
+                if (now - m_fin_at >= kFinOnce) {  // (one press a motion: the slam and a blow within it press A once)
+                    m_fin.until = now + kPress;
+                    m_fin_at = now;
+                    ev.finisher_by = by;
+                }
+            } else if (now - m_fin_at >= kFinOnce) {
+                ev.finisher_wait = true;
+            }
+            return;
+        }
+        if (in.dives && !mash && !in.finisher_prompt) {  // 1.0.1 (item 99) from the air at the one he looks at (before a counter: there the game has none)
+            ev.dive[h] = true;
+            return;
+        }
+        if (m_s.counter_strike && fight && !mash && !in.finisher_prompt) {
+            int w = moves::counter_target(norm3(norm3(t.pos - neck) + t.punch_dir), in.warns, now);
+            // (item 86: ... or the way the fist goes alone, as the block below is judged: one stroke gave the attack AND the counter)
+            if (w < 0) w = moves::counter_target(t.punch_dir, in.warns, now);
+            if (w >= 0 && !(in.warns.w[w].enemy == m_counter_id && in.warns.w[w].at <= m_counter_at)) {
+                m_counter_id = in.warns.w[w].enemy;
+                m_counter_at = now;
+                m_y.until = now + kPress;
+                m_last_dodge = now;
+                ev.countered[h] = ev.counter_strike[h] = true;
+                ev.counter_enemy = m_counter_id;
+                return;
+            }
+        }
+        if (in.downed && fight && !mash && !in.finisher_prompt && stroke == moves::kStrokeHammer && !ev.swiped[h]) {  // 1.0.1 (item 99) down at one who lies
+            ev.ground[h] = true;
+            return;
+        }
+        if (by_touch && !mash && !in.finisher_prompt && now - t.touched_at > kTouchMeets) {
+            t.unmet = true, t.unmet_stroke = stroke;
+            ev.stroke[h] = 0, ev.punch_peak[h] = 0;
+            return;
+        }
+        m_x_queue = std::min(m_x_queue + 1, 2);
+        ev.punched[h] = true;
+    };
+    if (body && now < m_quiet_until && !mash) {
         for (auto& t : m_hand) {
             t.armed = t.push_armed = false;
             t.pending = t.b_held = false;
@@ -361,6 +522,12 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
     } else if (body) {
         for (int h = 0; h < 2; h++) {
             HandTrack& t = m_hand[h];
+            if (rest[h]) {  // 1.0.1 (session 93): it holds a fight's long web: no blow, no palm
+                t.armed = t.push_armed = t.pending = t.b_held = false;
+                t.travel = t.peak = t.push_travel = 0;
+                t.aim_until = -10;
+                continue;
+            }
             if (!t.valid) {
                 t.pending = t.b_held = false;
                 t.travel = t.peak = t.push_travel = 0;
@@ -376,25 +543,111 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
             side = quest::length(side) > 0.08f ? norm3(side) : head_fwd;
             const float inward = -(t.vel.x * side.x + t.vel.z * side.z);
             // the way back from this hand's last blow
-            const bool back = now - t.last_punch < kReturnTime && dot3(t.vel, t.punch_dir) < -0.3f * speed;
+            bool back = now - t.last_punch < kReturnTime && dot3(t.vel, t.punch_dir) < -0.3f * speed;
+            // 1.0.1 (session 87): that way back is one until it ends, however long it takes (a slow frame's hammer blow came up again as
+            // an uppercut when kReturnTime ran out on the way); and a fist the body's lean carries along moves by no stroke of its own
+            if (m_s.own_strokes) {
+                if (back) t.returning = true;
+                else if (speed < 0.5f || dot3(t.vel, t.punch_dir) >= -0.3f * speed || inward < 0.15f * speed) t.returning = false;
+                back = back || t.returning;
+            }
+            // (against the body: what the neck's way of the last moment does not account for; hands follow a lean a little late)
+            const float body2 = dot3(m_body_vel, m_body_vel);
+            const Vec3 own = t.vel - m_body_vel * (body2 > 1e-6f ? std::clamp(dot3(t.vel, m_body_vel) / body2, 0.0f, 1.0f) : 0.0f);
+            const float own_speed = quest::length(own);
+            const bool along_body = m_s.own_strokes && m_head_valid && body2 >= kBodyMoves * kBodyMoves && own_speed < kOwnShare * speed;
             const bool drawing = fists_together || (m_sling_on && m_prompts.sling_held() && dot3(t.vel, head_fwd) < 0);
-            const bool blowing = speed >= kStrokeSpeed && inward < kInwardShare * speed && !back && !drawing && !swipe.along[h];
+            const bool blowing = speed >= kStrokeSpeed && inward < kInwardShare * speed && !back && !drawing && !(swipe_up && swipe.along[h]);
             if (!t.pending && (speed < 0.9f || (back && speed > 0.5f))) t.armed = true;
+            // 1.0.1 (item 89c): the open hand's swipe: across him, not out or home (a palm push goes out, a web's yank comes home)
+            // `sweeping`: such a way at any stroke's speed (its travel builds from there); `swiping`: fast enough to strike
+            bool sweeping = t.swiping;
+            if (!t.pending) {
+                const Vec3 level{own.x, 0, own.z};
+                const float out = dot3(level, side), across = std::sqrt(std::max(0.0f, dot3(level, level) - out * out));
+                sweeping = m_s.hand_swipes > 0 && fight && !mash && t.open && across >= kSweepAcross * own_speed && ahead > 0 &&
+                           std::hypot(t.pos.x - neck.x, t.pos.z - neck.z) >= kSweepOut && now - t.fist_until > kOpenedAfter && now - t.trig_at > kSweepRest;
+                t.swiping = sweeping && own_speed >= kSweepSpeed;
+            }
+            const bool strikes = t.fist || sweeping;
             // the stroke: its travel and peak while it goes on
-            if (t.fist && blowing) {
+            if (strikes && blowing) {
                 if (t.travel <= 0) {
+                    t.own_travel = 0;
+                    t.stroke_neck = neck;
                     t.stroke_from = t.pos;
                     t.stroke_out = quest::length(t.pos - neck);
                 }
                 t.travel += speed * hdt;
+                t.own_travel += own_speed * hdt;
                 t.peak = std::max(t.peak, speed);
             } else if (!t.pending) {
                 t.travel = 0;
                 t.peak = 0;
             }
-            // a blow counts: the fist armed, the stroke long and fast enough
-            bool counts = !t.pending && t.fist && t.armed && t.travel >= kPunchTravel && speed >= m_s.punch_speed &&
-                          now - t.last_punch > kHandCooldown && now - t.found_at >= settle;
+            // 1.0.1 (item 39): the tap-fast mash: a fist's stroke is a tap of X (no blow of the game's to land)
+            if (mash) {
+                t.pending = t.sent = false;
+                if (t.fist && t.armed && t.travel >= kMashTravel && speed >= kMashSpeed && now - t.last_punch > kMashHand &&
+                    now - t.found_at >= settle) {
+                    t.armed = false;
+                    t.last_punch = now;
+                    t.punch_dir = norm3(t.vel);
+                    t.travel = t.peak = 0;
+                    m_x_queue = std::min(m_x_queue + 1, kMashQueue);
+                    ev.mash_tap[h] = true;
+                    m_last_stroke = now;
+                }
+            }
+            // 1.0.1 (item 51 h, combat_contact.h): his fist meets an enemy's body: the contact (one a stroke), and a short blow
+            // that meets him counts as the punch at once (a punch's fist meets him though only the body
+            // still carries it)
+            bool touch_counts = false;
+            if (speed < kTouchRearm) t.touched = -1;
+            if (m_s.fist_contact && fight && !mash && (t.fist || (t.swiping && t.travel >= kSweepTouch)) && in.body_count > 0 && in.bodies != nullptr &&
+                now - t.found_at >= settle && speed >= kTouchSpeed && !back &&
+                (!along_body || now - t.last_punch < kHandCooldown) && inward < kInwardShare * speed) {
+                for (int b = 0; b < in.body_count && !ev.contact[h].on; b++) {
+                    const EnemyBody& who = in.bodies[b];
+                    if (who.id == t.touched && now - t.touched_at < kTouchAgain) continue;
+                    const contact::Hit hit = contact::touch_body(t.prev, t.pos, contact::kFist, who);
+                    if (!hit.on) continue;
+                    // (session 87: a fist already in him that leaves him, or slides out sideways, strikes nothing)
+                    if (m_s.own_strokes && dot3(t.vel, hit.normal) >= 0) continue;
+                    CombatContact& k = ev.contact[h];
+                    k.on = true;
+                    k.hand = h;
+                    k.point = hit.point;
+                    k.normal = hit.normal;
+                    k.dir = norm3(t.vel);
+                    k.speed = speed;
+                    k.depth = hit.depth;
+                    k.enemy = who.id;
+                    k.part = hit.part;
+                    k.by = kByTouch;
+                    k.joints = who.joints;
+                    k.stroke = moves::classify(norm3(norm3(t.pos - (t.travel > 0 ? t.stroke_from : t.prev)) + k.dir), head_fwd,
+                                               head_right);
+                    t.touched = who.id;
+                    t.touched_at = now;
+                    touch_counts = !t.pending && t.armed && t.travel >= (t.swiping ? kSweepTouch : kTouchTravel) && now - t.last_punch > kHandCooldown;
+                }
+            }
+            if (t.unmet && ev.contact[h].on) {  // 1.0.1 (item 79, touch_only): now it met him
+                t.unmet = false;
+                if (t.pending) m_x_queue = std::min(m_x_queue + 1, 2), ev.punched[h] = ev.contact_punch[h] = true, ev.stroke[h] = t.unmet_stroke, ev.punch_peak[h] = std::max(t.peak, speed);
+            }
+            // a blow counts: the fist armed, the stroke long and fast enough (1.0.1: or short, meeting a body)
+            bool counts = (!mash && !t.pending && (t.fist || (t.swiping && m_s.hand_swipes == 2 && t.own_travel >= kSweepAny)) && t.armed && t.travel >= kPunchTravel && speed >= m_s.punch_speed &&
+                           now - t.last_punch > kHandCooldown && now - t.found_at >= settle &&
+                           !(along_body || (m_s.own_strokes && t.own_travel < kOwnTravel))) ||
+                          touch_counts;
+            if (fight && !mash && !t.pending && t.fist && blowing && speed >= 0.65f * m_s.punch_speed && now - t.last_punch > 0.35) {
+                MotionEvents::NearPunch& k = ev.near_punch[h];  // 1.0.1 (item 88)
+                k.on = !counts, k.speed = speed, k.travel = t.travel;
+                k.why = (t.armed ? 0 : 1) | (t.travel >= kPunchTravel ? 0 : 2) | (speed >= m_s.punch_speed ? 0 : 4) | (now - t.found_at >= settle ? 0 : 8) |
+                        (along_body ? 16 : 0) | (m_s.own_strokes && t.own_travel < kOwnTravel ? 32 : 0);
+            }
             // (0.6.10: one throw is one punch: the other fist only carried along by it is none)
             const double other = now - m_hand[1 - h].last_punch;
             if (counts && m_s.one_throw && other <= kSameThrow) {
@@ -408,65 +661,93 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
             if (counts && now - m_last_punch > kPunchSpacing) {
                 t.armed = false;
                 t.pending = true;
+                t.unmet = false;
                 t.pending_since = now;
+                t.weighed = false;
                 t.last_punch = now;
+                m_blow_neck = t.stroke_neck;
                 t.punch_dir = norm3(t.vel);
                 m_last_punch = now;
                 // 0.6.5 a plainly level blow goes to the game now (punch_early)
                 const Vec3 stroke = norm3(t.pos - t.stroke_from);
-                t.sent = m_s.punch_early && std::fabs(t.punch_dir.y) <= kEarlyUpDown &&
-                         std::fabs(stroke.y) <= kEarlyUpDown && t.pos.y > neck.y - kEarlyBelow &&
-                         ahead + dot3(t.vel, head_fwd) * 0.05f >= kUpDownAhead;
-                if (t.sent) {
-                    m_x_queue = std::min(m_x_queue + 1, 2);
-                    ev.punched[h] = true;
-                    ev.punch_peak[h] = t.peak;
-                }
+                t.sent = touch_counts ||
+                         (m_s.punch_early && std::fabs(t.punch_dir.y) <= kEarlyUpDown &&
+                          std::fabs(stroke.y) <= kEarlyUpDown && t.pos.y > neck.y - kEarlyBelow &&
+                          ahead + dot3(t.vel, head_fwd) * 0.05f >= kUpDownAhead);
+                ev.contact_punch[h] = touch_counts;
+                ev.swiped[h] = t.swiping;
+                if (t.sent) give(h, t);
             }
             // ... and lands when the fist stops
             if (t.pending) {
                 if (speed > t.peak) t.punch_dir = norm3(t.vel);
                 t.peak = std::max(t.peak, speed);
-                if (t.sent) ev.stroke_peak[h] = t.peak;
-                if (speed <= kContactRatio * t.peak || now - t.pending_since >= kContactMax || !t.fist) {
+                if (t.sent) {
+                    ev.stroke_peak[h] = t.peak;
+                    ev.stroke_kind[h] = moves::classify(norm3(norm3(t.pos - t.stroke_from) + t.punch_dir), head_fwd, head_right);
+                }
+                // (session 87) the finisher prompt's blow, light at its first 15 cm: hard enough by now, or an uppercut or a hammer blow
+                if (t.weighed && in.finisher_prompt) {
+                    const int by = moves::finisher_motion(true, true, ev.stroke_kind[h], t.peak, false, now - m_fin_since);
+                    if (by != moves::kFinNone && now - m_fin_at >= kFinOnce) {
+                        t.weighed = false;
+                        m_fin.until = now + kPress;
+                        m_fin_at = now;
+                        ev.finisher_by = by;
+                        ev.stroke[h] = ev.stroke_kind[h];
+                        ev.punch_peak[h] = t.peak;
+                    }
+                }
+                if (speed <= kContactRatio * t.peak || now - t.pending_since >= kContactMax || !strikes) {
                     t.pending = false;
+                    if (t.weighed && now - m_fin_at >= kFinOnce) {
+                        ev.finisher_wait = true;
+                        ev.stroke[h] = ev.stroke_kind[h];
+                    }
+                    t.weighed = false;
                     const bool up_down = std::fabs(t.punch_dir.y) > kUpDownShare;
                     if (t.sent) {
                         ev.stroke_done[h] = true;
                     } else if (!up_down || ahead + dot3(t.vel, head_fwd) * 0.05f >= kUpDownAhead) {
-                        m_x_queue = std::min(m_x_queue + 1, 2);
-                        ev.punched[h] = true;
-                        ev.punch_peak[h] = t.peak;
+                        give(h, t);
                         ev.stroke_peak[h] = t.peak;
                         ev.stroke_done[h] = true;
                     }
+                    if (t.unmet) t.unmet = false, ev.missed[h] = true, ev.stroke_done[h] = false;
                     t.sent = false;
                     t.travel = 0;
                     t.peak = 0;
                 }
             }
-            if ((t.fist && blowing && t.travel > 0.05f) || t.pending) m_last_stroke = now;
+            // (own_strokes: a fist only carried by a lean holds no dodge back; one that strikes out against the neck does, though the
+            // body going the other way hides it in the room: a hook's start)
+            const bool striking = m_s.own_strokes && t.fist && !back && own_speed >= kOwnStrikes &&
+                                  -(own.x * side.x + own.z * side.z) < kInwardShare * own_speed;
+            if ((t.fist && blowing && t.travel > 0.05f && !along_body) || striking || t.pending) m_last_stroke = now;
             // the line for the game's target. A fist on its way out (its stroke 6 cm long at 1.4 m/s, going out from the
             // neck; or a punch counted and not landed yet): from the neck through where the fist is going (where it
             // will be in 60 ms, and half again its direction of travel, so a hook aims across, the way it swings).
             if (t.fist) {
+                const int met = now - t.touched_at <= kTouchAims ? t.touched : -1;
                 const bool going_out = blowing && radial >= 0.3f * speed && speed >= kAimSpeed &&
                                        (t.travel >= kAimTravel || t.pending);
                 if (going_out) {
                     const Vec3 d = norm3(norm3(t.pos + t.vel * 0.06f - neck) + norm3(t.vel) * 0.5f);
                     if (quest::length(d) > 0.5f) {
-                        t.aim = AimLine{kAimPunch, neck, d};
+                        t.aim = AimLine{kAimPunch, neck, d, now, met};
                         t.aim_until = now + kAimHold;
                     }
                 } else if (t.pending && t.aim.kind == kAimPunch) {
                     t.aim_until = now + kAimHold;  // slowing to its stop: the line as it was
+                    if (met >= 0) t.aim.enemy = met;
                 }
             }
             // the web shot: in a fight, where the triggers neither jump nor swing, the trigger of an open hand: B for as
             // long as it is held (the seal), along that hand. A fist's trigger is nothing.
             const float trig = h == 0 ? fi.controls.left_trigger : fi.controls.right_trigger;
             // (0.6.9: but in the game's own fight with web_taps: every tap of its own, below)
-            if (!web_fight && !t.b_held && fighting && !in.pointer_trigger && !t.fist && trig > 0.55f && !m_trig_spent[h]) {
+                        // (item 86: nor in the tap-fast mash, nor from a hand that holds a wall or his mask)
+            if (!web_fight && !t.b_held && fighting && !mash && !in.pointer_trigger && !in.climb_hand[h] && !t.fist && trig > 0.55f && !m_trig_spent[h]) {
                 t.b_held = true;
                 t.b_since = now;
                 ev.thwipped[h] = true;
@@ -484,11 +765,11 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
                 }
             }
             // a palm push (an open hand, open for a moment already, shoved out ahead in a fight): Y, the counter
-            const bool pushing = t.open && !t.fist && now - t.fist_until > kOpenedAfter && speed >= kStrokeSpeed &&
-                                 radial > 0.6f * speed && dot3(t.vel, head_fwd) > 0.5f * speed && !swipe.along[h];
+            const bool pushing = t.open && !t.fist && !t.swiping && now - t.fist_until > kOpenedAfter && speed >= kStrokeSpeed &&
+                                 radial > 0.6f * speed && dot3(t.vel, head_fwd) > 0.5f * speed && !(swipe_up && swipe.along[h]);
             t.push_travel = pushing ? t.push_travel + radial * hdt : 0.0f;
             if (speed < 0.7f) t.push_armed = true;
-            if (m_s.palm_counter && fight && pushing && t.push_armed && speed >= kPushSpeed &&
+            if (m_s.palm_counter && fight && !mash && pushing && t.push_armed && speed >= kPushSpeed &&
                 t.push_travel >= kPushTravel && now - m_last_dodge > 0.45 && now - t.found_at >= settle) {
                 t.push_armed = false;
                 t.push_travel = 0;
@@ -496,20 +777,78 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
                 m_y.until = now + kPress;
                 ev.countered[h] = true;
             }
+            // 1.0.1 (item 51, counter_strike): a block toward an attacker whose warning is live: a hand (a fist or open) thrown out
+            // toward him at chest to head height (combat_moves.h kBlockSpeed, kBlockShare, kBlockTravel): Y, once a warning
+            // (item 86: not by a stroke that has struck already, nor by a hand that holds something; and one that blocks strikes no more)
+            const int bw = m_s.counter_strike && fight && !mash && !in.dives && in.warns.n > 0 && !ev.punched[h] && !ev.countered[h] && !t.pending &&
+                                   !in.climb_hand[h] && !(in.finisher_prompt && t.fist) && now - t.found_at >= settle
+                               ? moves::counter_target(t.vel, in.warns, now)
+                               : -1;
+            if (bw >= 0) {
+                const float along = dot3(t.vel, in.warns.w[bw].way);
+                const bool high = t.pos.y >= neck.y - 0.45f && t.pos.y <= neck.y + 0.30f;
+                t.block_travel = high && speed >= moves::kBlockSpeed && along >= moves::kBlockShare * speed
+                                     ? t.block_travel + along * hdt
+                                     : 0.0f;
+                if (t.block_travel >= moves::kBlockTravel && now - m_last_dodge > 0.45 &&
+                    !(in.warns.w[bw].enemy == m_counter_id && in.warns.w[bw].at <= m_counter_at)) {
+                    t.block_travel = 0;
+                    t.armed = false;
+                    m_counter_id = in.warns.w[bw].enemy;
+                    m_counter_at = now;
+                    m_y.until = now + kPress;
+                    m_last_dodge = now;
+                    ev.countered[h] = ev.blocked[h] = true;
+                    ev.counter_enemy = m_counter_id;
+                }
+            } else {
+                t.block_travel = 0;
+            }
             ev.aim[h] = now < t.aim_until ? t.aim : AimLine{};
+        }
+        // 1.0.1 (item 51): both forearms up before the face while an attacker's warning is live: the block (Y, once a guard);
+        // both fists raised and slammed down together: the finisher's slam at its prompt (A)
+        {
+            const Vec3 pos[2] = {m_hand[0].pos, m_hand[1].pos}, vel[2] = {m_hand[0].vel, m_hand[1].vel};
+            const bool fists[2] = {m_hand[0].fist, m_hand[1].fist}, valid[2] = {m_hand[0].valid, m_hand[1].valid};
+            const bool warned = m_s.counter_strike && fight && !mash && in.warns.live(now);
+            if (m_guard.step(pos, vel, valid[0] && valid[1], neck, head_fwd, warned, now) && now - m_last_dodge > 0.3) {
+                m_y.until = now + kPress;
+                m_last_dodge = now;
+                ev.guard = true;
+            }
+            if (fight && !mash && m_slam.step(pos, vel, fists, valid, neck, now)) {
+                ev.slam = true;
+                if (m_s.finisher_motion && in.finisher_prompt && now - m_fin_at >= kFinOnce) {
+                    m_fin.until = now + kPress;
+                    m_fin_at = now;
+                    ev.finisher_by = moves::kFinSlam;
+                    ev.finisher_wait = false;
+                }
+            }
         }
         // the body: a quick lean or duck dodges (and counters), in a fight only; the neck's speed, so a glance or a nod
         // is none, and not the body's own movement in a blow
         if (swipe.leaned) m_last_dodge = now;  // (the lean the game's arrow asked for)
-        if (m_s.head_dodge && fight && m_head_valid && now - m_last_dodge > 0.45 &&
+        if (m_s.head_dodge && fight && !mash && m_head_valid && now - m_last_dodge > 0.45 &&
             now - m_last_stroke > kDodgeAfterBlow && now - m_head_found >= settle) {
             const float side = std::fabs(dot3(m_head_vel, head_right));
             const float down = -m_head_vel.y;
-            if (side > kDodgeSide || down > kDodgeDown) {
+            ev.near_dodge = std::max(side / kDodgeSide, down / kDodgeDown);  // 1.0.1 (item 88)
+            const Vec3 to_blow = m_blow_neck - m_head_pos;  // (the body coming back from a blow to where it threw it from)
+            const bool coming_back = m_s.own_strokes && now - m_last_punch < kBodyBack && quest::length(to_blow) > 0.03f &&
+                                     dot3(m_head_vel, to_blow) > 0.7f * quest::length(m_head_vel) * quest::length(to_blow);
+            if ((side > kDodgeSide || down > kDodgeDown) && !coming_back) {
                 m_last_dodge = now;
                 m_y.until = now + kPress;
                 ev.dodged = true;
+                ev.dodge_way = side > kDodgeSide ? (dot3(m_head_vel, head_right) > 0 ? 1 : -1) : 0;
+            } else if (coming_back && (side > kDodgeSide || down > kDodgeDown)) {
+                ev.lean_kept = 1;
             }
+        } else if (m_s.head_dodge && fight && !mash && m_head_valid && now - m_last_dodge > 0.45 && now - m_head_found >= settle &&
+                   (std::fabs(dot3(m_head_vel, head_right)) > kDodgeSide || -m_head_vel.y > kDodgeDown)) {
+            ev.lean_kept = 2;  // (1.0.1: the 10 s log only)
         }
     } else {
         for (auto& t : m_hand) {
@@ -518,7 +857,31 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
             t.travel = t.peak = t.push_travel = 0;
             t.aim_until = -10;
         }
-        m_x_queue = 0;
+        if (!mash) m_x_queue = 0;  // (1.0.1: the mash's trigger taps wait, with the gestures off too)
+    }
+    // 1.0.1 (item 103, no_webs.h): he has no webs: that open hand's trigger is a blow at whom it points at
+    for (int h = 0; h < 2; h++) {
+        HandTrack& t = m_hand[h];
+        if (!in.strike[h] || !in.no_webs || !in.play || in.menus || mash) continue;
+        const quest::Pose& a = fi.hand_aim[h];
+        const Vec3 fwd = norm3(quest::rotate(a.orientation, Vec3{0, 0, -1}));
+        m_x_queue = std::min(m_x_queue + 1, 2);
+        ev.punched[h] = ev.strike[h] = true;
+        ev.punch_peak[h] = m_s.punch_speed;
+        if (quest::length(fwd) > 0.5f) {
+            t.aim = AimLine{kAimPunch, a.position, fwd, now};
+            t.aim_until = now + kWebShotHold;
+            ev.aim[h] = t.aim;
+        }
+    }
+    // 1.0.1 (item 40, vr/engage.h): the game's engage prompt (HUD button 10: enemies near, the fight not begun; the pad's B
+    // presses it before any other), on his feet: a punch starts the fight, whichever way it goes. Each punch presses it again
+    // while the prompt stays. (Nothing of this without the prompt. A web toward them: below, with the triggers.)
+    const bool engage = asked && in.engage && !fighting && !in.in_air && !in.swinging && !in.on_wall && !in.climbing;
+    for (int h = 0; h < 2; h++) {
+        if (!engage || !ev.punched[h]) continue;
+        m_b_tap.until = now + kPress;
+        ev.engaged[h] = 1;
     }
     // The B button (the web shot) aims too, with or without the gestures: the line of the hand that holds it, while it
     // is held and kWebShotHold after, when that hand points level or up and ahead (a hand at the hip pointing at the
@@ -543,32 +906,119 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
     // 0.6.9 (inputs O, web_taps.h; the owner: "quickly tapping / rapidly tapping the web trigger will shoot webs at the
     // enemies") in a fight every fresh pull of an open hand is a web shot of that hand, as fast as he taps, both hands, the
     // moment he lands too (a pull is meant: the quiet after a swing is for the arms' own movement). B goes down with it
-    // and stays while it is held (the seal), as before; a pull that goes on is told as a hold. Never a swing, a rope, a zip.
+    // and stays while it is held (the seal), as before; a pull that goes on is told as a hold.
+    // 1.0.1 (session 93, web_hold.h; the owner: "also actually shoot a long web/normal swinging web by holding trigger"): held, and
+    // past every enemy toward something a web can hold, it is the long web of a swing; a hand clear of them all as it pulls
+    // shoots that at once, and let go within a tap's time it was a tap. Nothing of this where the enemies or the world there are
+    // not known, or in a fight he may not leave.
+    for (int h = 0; h < 2; h++) {
+        if (ev.punched[h]) m_last_blow = now;
+    }
+    const auto long_aim = [&](int h, bool hot) {
+        if (!m_s.fight_long_web || !in.fight_exit || in.foe_n < 0 || !in.web_there[h] || (in.foe_n > 0 && in.foes == nullptr))
+            return web_hold::kUnknown;
+        const quest::Pose& a = fi.hand_aim[h];
+        return web_hold::aim_of(a.position, quest::rotate(a.orientation, Vec3{0, 0, -1}), in.foes, in.foe_n, hot);
+    };
+    const auto long_web = [&](int h, int how) {
+        m_fight_web[h] = true;
+        m_long_at[h] = now;
+        m_long_press[h] = how == 1;
+        m_long_wait[h] = false;
+        m_trig_spent[h] = true;
+        ev.web_long[h] = how;
+        if (m_s.swing_style == 0) {
+            const quest::Pose& a = fi.hand_aim[h];
+            const Vec3 fwd = norm3(quest::rotate(a.orientation, Vec3{0, 0, -1}));
+            m_web_out[h] = true;
+            m_web_swing[h] = false;
+            m_pull_travel[h] = 0;
+            ev.web_shot[h] = true;
+            ev.shot_line[h] = AimLine{kAimWeb, a.position, quest::length(fwd) > 0.5f ? fwd : Vec3{0, 0, -1}};
+        } else {
+            m_trig_down[h] = true;  // (the game's own jump and swing)
+        }
+    };
+    const auto late_tap = [&](int h) {  // (its trigger is up again: the next pull is a fresh one)
+        ev.web_tap[h] = ev.thwipped[h] = ev.tap_late[h] = true;
+        m_last_web_tap = now;
+        m_b_tap.until = now + kPress;
+        m_trig_spent[h] = false;
+    };
     for (int h = 0; h < 2; h++) {
         HandTrack& t = m_hand[h];
         if (!web_fight || !t.valid) {
-            m_tap_web[h] = false;
+            m_tap_web[h] = m_long_wait[h] = m_long_press[h] = false;
             continue;
         }
-        const bool theirs = in.pointer_trigger || tap_up || photo || chase || boss_up || falling || car;
+        const bool theirs = in.pointer_trigger || tap_up || mash || photo || chase || boss_hand[h] || falling || car || still;
         if (tapped[h] && !m_tap_web[h]) {
             if (theirs) {
                 ev.web_no[h] = web_taps::kScreen;
             } else if (t.fist) {
                 ev.web_no[h] = web_taps::kFist;
-            } else if (!m_trig_spent[h] && !in.climb_hand[h] && !m_web_out[h] && !m_trig_down[h]) {
+            } else if (m_trig_spent[h] || in.climb_hand[h] || m_web_out[h] || m_trig_down[h]) {
+                // (not a fresh pull)
+            } else if (long_aim(h, now - m_last_web_tap < web_hold::kHotFor || now - m_last_blow < web_hold::kHotFor) ==
+                       web_hold::kClear) {
+                if (m_s.swing_style == 0) {
+                    long_web(h, 1);
+                } else {
+                    m_long_wait[h] = true;
+                    m_long_at[h] = now;
+                    m_trig_spent[h] = true;
+                }
+            } else {
                 m_tap_web[h] = true;
                 m_trig_spent[h] = true;
                 m_tap_since[h] = m_last_web_tap = now;
                 m_tap_told[h] = false;
+                {
+                    const quest::Pose& a = fi.hand_aim[h];
+                    m_tap_from[h] = t.pos;
+                    m_tap_way[h] = norm3(quest::rotate(a.orientation, Vec3{0, 0, -1}));
+                    m_tap_drawn[h] = false;
+                    m_tap_at_him[h] = in.foe_n > 0 && in.foes != nullptr && web_hold::aim_of(a.position, m_tap_way[h], in.foes, in.foe_n, false) == web_hold::kAtEnemy;
+                }
                 ev.web_tap[h] = ev.thwipped[h] = true;
             }
         }
-        if (m_tap_web[h]) {
-            if (!m_tap_told[h] && now - m_tap_since[h] > web_taps::kHold) {
-                m_tap_told[h] = true;
-                ev.tap_held[h] = true;
+        if (m_long_wait[h]) {  // (the game's own style: a jump and a swing only once held a moment)
+            if (t.fist || theirs) {
+                m_long_wait[h] = false;
+            } else if (!m_tap[h].down) {
+                m_long_wait[h] = false;
+                late_tap(h);
+            } else if (now - m_long_at[h] >= web_hold::kOwnWait) {
+                long_web(h, 2);
             }
+        }
+        if (m_long_press[h]) {  // (Physics: let go at once, it was a tap: its web falls away, the shot goes to the game)
+            if (!m_fight_web[h] || m_trig_down[h] || now - m_long_at[h] > web_taps::kHold) {
+                m_long_press[h] = false;
+            } else if (!m_tap[h].down) {
+                m_long_press[h] = false;
+                m_web_out[h] = m_web_swing[h] = m_fight_web[h] = false;
+                ev.web_let_go[h] = true;
+                late_tap(h);
+            }
+        }
+        if (m_tap_web[h] && m_tap_at_him[h] && dot3(m_tap_from[h] - t.pos, m_tap_way[h]) >= web_hold::kDrawn) m_tap_drawn[h] = true;
+        if (m_tap_web[h] && !m_tap_told[h] && now - m_tap_since[h] > web_taps::kHold) {
+            m_tap_told[h] = true;
+            ev.tap_held[h] = true;
+            // (people93: held at an enemy, his web on him: people_play.h, where long_aim says kAtEnemy or he has drawn his hand back from one)
+            if (m_tap[h].down && !t.fist && !theirs && !m_tap_drawn[h] && long_aim(h, false) >= web_hold::kPast) {
+                m_tap_web[h] = false;
+                long_web(h, 2);
+            } else {
+                const quest::Pose& a = fi.hand_aim[h];
+                ev.hold_no[h] = !m_s.fight_long_web ? web_hold::kSwitchedOff : m_tap_drawn[h] ? web_hold::kDrawnBack : in.foe_n < 0 ? web_hold::kNotRead
+                                : web_hold::aim_of(a.position, quest::rotate(a.orientation, Vec3{0, 0, -1}), in.foes, in.foes != nullptr ? in.foe_n : 0, false) < web_hold::kPast ? web_hold::kHoldAtEnemy
+                                : !in.fight_exit ? web_hold::kMayNotLeave : web_hold::kNoneToHold;
+            }
+        }
+        if (m_tap_web[h]) {
             if (!m_tap[h].down || t.fist || theirs) {
                 m_tap_web[h] = false;
                 if (now - m_tap_since[h] < kPress) m_b_tap.until = m_tap_since[h] + kPress;
@@ -595,6 +1045,19 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
     // the stick is left alone.
     const float trig[2] = {fi.controls.left_trigger, fi.controls.right_trigger};
     const bool physics = m_s.swing_style == 0;
+    // 1.0.1 (session 93): the fight will not let him go (in.fight_exit, or it is still on kLeaveMost s after he pulled): the long web is
+    // let go and the fight goes on as it was, never something between
+    if (!in.fighting || !((m_fight_web[0] && m_trig_down[0]) || (m_fight_web[1] && m_trig_down[1]) || now < m_a_leave_until)) {
+        m_leave_at = now;
+    }
+    if (in.fighting && (!in.fight_exit || !m_s.fight_long_web || now - m_leave_at > kLeaveMost)) {
+        for (int h = 0; h < 2; h++) {
+            if (!m_fight_web[h]) continue;
+            if (m_web_out[h]) ev.web_let_go[h] = true;
+            m_web_out[h] = m_web_swing[h] = m_trig_down[h] = m_fight_web[h] = false;
+        }
+        m_a_leave_until = -10;
+    }
     if (m_swing_style != m_s.swing_style) {  // the style changed (the VR menu): every web let go, every trigger spent
         for (int h = 0; h < 2; h++) {
             if (m_web_out[h]) ev.web_let_go[h] = true;
@@ -606,14 +1069,34 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
     }
     // 0.6.9 (inputs O): the last enemy fell while he tapped: the taps still coming are no swing web and no jump
     if (m_s.web_taps && !fighting && !in.in_air && now - m_last_web_tap < kTapsOver) {
+        ev.taps_over = true;
         for (int h = 0; h < 2; h++) {
             if (trig[h] > 0.3f) m_trig_spent[h] = true;
             if (tapped[h]) m_last_web_tap = now;
         }
     }
-    if (tap_up) {  // 0.6.6 (qte.h): a trigger pulled is the tap circles' then, never a web or a jump until it is let go
+    if (tap_up || mash) {  // 0.6.6 (qte.h): a trigger pulled is the tap circles' then, never a web or a jump until it is let go
         for (int h = 0; h < 2; h++) {
             if (trig[h] > 0.3f) m_trig_spent[h] = true;
+        }
+    }
+    // 1.0.1: a trigger pulled at a card or a talk is the pointer's until it is let go: the pull that closed the card or ended the
+    // talk shot a web the frame after (a menu's and a cutscene's: scene_changed above; with nothing up, a moment's hold of the
+    // game's play as he shoots, it is his web still). That hand's alone, and only a touch: the other hand's pull, or one past
+    // the panel, closed nothing (rev_rows)
+    if (in.pointer_touch >= 0 && (in.asks.card || in.asks.dialog || in.asks.skill)) m_trig_spent[in.pointer_touch] = true;
+    // 1.0.1 (item 39): in the tap-fast mash each pull of a trigger (either hand, open or a fist) is a tap of X; one held as
+    // the mash comes is not, until let go
+    for (int h = 0; h < 2; h++) {
+        if (trig[h] < kTapTrigOff) {
+            m_mash_trig[h] = true;
+        } else if (!mash_up) {
+            m_mash_trig[h] = false;
+        } else if (m_mash_trig[h] && trig[h] > kTapTrigOn) {
+            m_mash_trig[h] = false;
+            if (!mash && ++m_mash_tried > kAskTries) continue;
+            m_x_queue = std::min(m_x_queue + 1, kMashQueue);
+            ev.mash_tap[h] = true;
         }
     }
     for (int h = 0; h < 2; h++) {
@@ -625,10 +1108,30 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
         // and any but the quickest pull shot nothing; one resting between them as the fight ends is spent then)
         if (trig[h] < 0.3f) m_trig_spent[h] = false;
         else if (in.climb_hand[h] && !m_web_out[h]) m_trig_spent[h] = true;  // 0.6.5 (a hand on a wall shoots nothing)
-        else if (!was && !m_web_out[h] && ((body && m_hand[h].fist) || (fighting && trig[h] > 0.55f) ||
+        else if (!was && !m_web_out[h] && ((body && m_hand[h].fist && !in.fist_shoots[h]) || (fighting && trig[h] > 0.55f) ||
                                            (m_was_fighting && !in.fighting))) m_trig_spent[h] = true;
+        // 1.0.1 (item 11, vr/web_climb.h): an open hand on the web the other one holds: this pull takes hold of it, as its grip
+        // does, and shoots nothing (the lead lets go of it with the trigger)
+        if (physics && in.web_at[h] && trig[h] > 0.55f && !m_trig_spent[h] && !was && !m_web_out[h] && !in.pointer_trigger &&
+            !fighting && in.play && !in.menus) {
+            m_trig_spent[h] = true;
+            ev.web_take[h] = true;
+        }
+        // 1.0.1 (item 40, vr/engage.h): at the engage prompt, a web toward the enemies is B too, which starts the fight (it lets
+        // the web go). Physics: the web flies as ever, so a web the game starts nothing for is the web it was; the game's own
+        // style: B alone (its R2 would jump away from them)
+        if (engage && in.engage_at[h] && trig[h] > 0.55f && !m_trig_spent[h] && !was && !m_web_out[h] && !in.pointer_trigger &&
+            !tap_up && !photo && !chase && !boss_hand[h] && !falling && !(body && m_hand[h].fist)) {
+            // (item 86: a pull at a car's sign is spent above; one past it at them starts the fight, as past a helicopter's)
+            m_b_tap.until = now + kPress;
+            ev.engaged[h] = 2;
+            if (!physics) {
+                m_trig_spent[h] = true;
+                ev.thwipped[h] = true;
+            }
+        }
         if (!physics) {
-            m_trig_down[h] = was ? trig[h] > 0.3f && !in.fighting : trig[h] > 0.55f && !m_trig_spent[h];
+            m_trig_down[h] = was ? trig[h] > 0.3f && (!in.fighting || m_fight_web[h]) : trig[h] > 0.55f && !m_trig_spent[h];
         } else {
             HandTrack& t = m_hand[h];
             if (!m_web_out[h]) {
@@ -643,7 +1146,7 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
                     ev.web_shot[h] = true;
                     ev.shot_line[h] = AimLine{kAimWeb, a.position, quest::length(fwd) > 0.5f ? fwd : Vec3{0, 0, -1}};
                 }
-            } else if (trig[h] < 0.3f || in.fighting || !in.play || in.menus || in.web_cut[h]) {
+            } else if (trig[h] < 0.3f || (in.fighting && !m_fight_web[h]) || !in.play || in.menus || in.web_cut[h]) {
                 m_web_out[h] = m_web_swing[h] = false;  // let go (a fight or a menu lets it go too)
                 ev.web_let_go[h] = true;
             } else if (m_web_swing[h] && in.web_down[h]) {
@@ -654,6 +1157,10 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
                 m_web_swing[h] = true;  // in the air it bears him as it holds: his fall is the swing's
                 ev.web_pulled[h] = true;
                 m_pull_travel[h] = 0;
+            } else if (!m_web_swing[h] && in.web_held[h] && in.haul && now >= m_down_until) {
+                m_web_swing[h] = true;  // 1.0.1 (item 104): off the street by the cable's own pull
+                ev.web_pulled[h] = true;
+                m_pull_travel[h] = 0;
             } else if (!m_web_swing[h] && in.web_held[h] && t.valid) {
                 // the pull: the hand drawn back along the web (toward the body), fast enough and far enough
                 const Vec3 d = in.web_dir[h];
@@ -661,7 +1168,7 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
                                                             : dot3(t.vel, norm3(neck - t.pos));
                 if (along >= kWebPullSpeed && now - t.found_at >= settle) m_pull_travel[h] += along * hdt;
                 else if (along < 0.5f) m_pull_travel[h] = 0;
-                if (m_pull_travel[h] >= kWebPullTravel) {
+                if (m_pull_travel[h] >= (m_s.short_pulls ? kWebPullShort : kWebPullTravel)) {
                     m_web_swing[h] = true;
                     ev.web_pulled[h] = true;
                     ev.pull_speed[h] = along;
@@ -671,7 +1178,12 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
             m_trig_down[h] = m_web_swing[h];
         }
         if (m_trig_down[h] && !was && !in.pointer_trigger) m_swing_hand = h;
+        if (!m_web_out[h] && !m_trig_down[h]) m_fight_web[h] = false;
     }
+    // 1.0.1 (session 93): a fight's long web bears him: out of the fight (nothing of the game's fight asks for R2: the port asks
+    // the game's own way out of it, game_events.h combat_leave_ask), R2 down for the jump that follows
+    const bool fight_r2 = (m_fight_web[0] && m_trig_down[0]) || (m_fight_web[1] && m_trig_down[1]);
+    ev.fight_leave = in.fighting && fight_r2;
     m_was_fighting = in.fighting;
     // 0.6.7 a tutorial step that waits for the jump or the swing (pad_asks.h kTutJump: Tutorial_Fly's "Jump" on the roof and
     // "Web-swing" in the fall, steps 8 and 10, IsBtnActive(11): the Jump button R2 presses). The game holds its play then, so
@@ -711,7 +1223,10 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
     // A is the game's.
     // (0.6.7: a tutorial card's tap by a trigger, above, is A's press too: it goes where A's goes, the card or the skill)
     const bool a_now = c.a || m_tut_a.on(now);
+    bool a_twice = false;  // 1.0.1 (M4, claims.h kAFlipTap): this press is the second within 0.35 s (the first: the jump, or in the air)
     if (a_now && !m_a_was) {
+        a_twice = m_s.flip_twice && c.a && in.play && !in.menus && now - m_a_pressed_at <= claims::DoubleTap::kGap;
+        m_a_pressed_at = a_twice || !c.a ? -10 : now;
         m_a_since = in.now;
         m_a_flipped = false;
         m_flip_chain = false;
@@ -724,12 +1239,16 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
         ev.skill_pressed = m_a_skill;
         if (chase && !a_prompt && !tap_up && !m_a_same && !m_a_skill) {
             m_a_same = true;
-            m_point_ask = now + kPointKept;
-            m_point_hand = -1;
+            m_chase_ask = now + kChaseKept;
+            m_chase_hand = -1;
+            m_chase_pressed = false;
         }
         m_a_climb = in.climbing && in.play && !in.menus && !a_prompt && !m_a_same;  // 0.6.5: off the wall (climb.h)
         ev.climb_jump = m_a_climb;
         m_a_jump = in.play && !in.menus && !in.in_air && !a_prompt && !m_a_climb && !m_a_same && !m_a_skill;
+        // 1.0.1 (session 93): in a fight A's jump takes him out of it, as the controls say (R2 alone did nothing there). Not as a
+        // prompt of the game's A has just gone: that press was the finisher's
+        if (m_a_jump && in.fighting && in.fight_exit && m_s.fight_long_web && now - m_a_prompt_at > 0.6) m_a_leave_until = now + 1.0;
         // 0.6.7 a tutorial step that waits for the jump: A is R2 too, in the air as well (no flip then)
         m_a_tut = tut_jump && !a_prompt && !m_a_jump && !m_a_climb && !m_a_same && !m_a_skill;
         if (m_a_tut) ev.tutorial_r2_by = 2;
@@ -750,13 +1269,13 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
             m_a_flipped = false;
             m_flip_chain = true;
         }
-        if (m_s.air_flip && !m_a_flipped && in.now - m_a_since >= 0.15) {
+        if (m_s.air_flip && !m_a_flipped && (a_twice || in.now - m_a_since >= 0.15)) {
             int kind = 0;
             if (defl > 0.6f) {
                 if (std::fabs(lx) > 0.45f && std::fabs(ly) > 0.45f) kind = lx < 0 ? 5 : 6;
                 else if (std::fabs(ly) >= std::fabs(lx)) kind = ly > 0 ? 1 : 2;
                 else kind = lx < 0 ? 3 : 4;
-            } else if (!m_flip_chain && in.now - m_a_since >= 0.45) {
+            } else if (a_twice || (!m_flip_chain && in.now - m_a_since >= 0.45)) {
                 kind = 1;
             }
             if (kind != 0) {
@@ -783,12 +1302,16 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
     m_a_game = a_game;
     ev.a_jumped = m_a_jump;
     // (Physics: A is the jump alone, a press of R2 as long as A up to 0.3 s: a swing comes only from a web)
-    const bool a_r2 = m_a_jump && (!physics || in.now - m_a_since < 0.30);
+    if (a_prompt || in.finisher_prompt) m_a_prompt_at = now;
+    if (in.in_air || !in.play || in.menus) m_a_leave_until = -10;
+    const bool a_leaves = now < m_a_leave_until;
+    if (a_leaves && in.fighting) ev.fight_leave = true;
+    const bool a_r2 = (m_a_jump && (!physics || in.now - m_a_since < 0.30)) || a_leaves;
     // (0.6.7: the tutorial's A as long as the step waits, or as A's jump would be)
     const bool a_tut_r2 = m_a_tut && (tut_jump || !physics || in.now - m_a_since < 0.30);
     const bool grip_web = physics && in.play && !in.menus && in.web_grip_hand >= 0;
     const bool r2 =
-        (!in.pointer_trigger && !in.fighting && (m_trig_down[0] || m_trig_down[1] || grip_web)) || a_r2 ||
+        (!in.pointer_trigger && (!in.fighting || fight_r2) && (m_trig_down[0] || m_trig_down[1] || grip_web)) || a_r2 ||
         (in.climb_r2 && in.play && !in.menus) ||  // 0.6.5: to a hold off his feet, off the wall (climb.h want_jump)
         tut_r2 || a_tut_r2;                       // 0.6.7: what a tutorial step that waits for the jump took (above)
     if (tut_r2 && !m_trig_down[0] && !m_trig_down[1]) m_swing_hand = m_tut_hand;
@@ -827,12 +1350,36 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
         lx = std::clamp(x2, -1.0f, 1.0f);
         ly = std::clamp(y2, -1.0f, 1.0f);
     }
+    // 1.0.1 (item 60): a boss's sign asked for: he stands a moment, or the game does not read its press (MC_BossFight_Electri's run)
+    if (boss_all && now < m_boss_ask && m_boss_tried < kBossStands) lx = ly = 0;
+    // ... Venom's web round him (MCTiedState: the way the left stick's thumb makes, GetBtnPressMoveDis, tears it before its time is
+    // out): arms that thrash are that thumb, a stick held over (no way at all) or not; kTiedMost at most, should the state outlive it
+    const bool tied = asked && in.asks.tied;
+    m_tied_for = tied ? m_tied_for + std::clamp(static_cast<double>(in.dt), 0.0, 0.1) : 0.0;
+    if (tied && body && m_tied_for < kTiedMost) {
+        for (int h = 0; h < 2; h++) {
+            if (m_hand[h].valid && quest::length(m_hand[h].vel) > kStrokeSpeed) m_thrash_until = now + 0.20;
+        }
+        if (now < m_thrash_until) lx = std::fmod(now, 0.24) < 0.12 ? 1.0f : -1.0f, ly = 0;
+    }
+    // ... and the card that comes with Electro (tutorial step 0x21: the game's time stands still until the left stick moves,
+    // 0x33d9f0): a trigger or A is that push too, one held as it came is not
+    {
+        const bool card_walks = asked && in.asks.tutorial_step == 0x21;
+        const bool pressed[3] = {c.a, trig[0] > 0.55f, trig[1] > 0.55f};
+        for (int i = 0; i < 3; i++) {
+            if (card_walks && m_walk_seen && pressed[i] && !m_walk_was[i]) m_tut_walk.until = now + kPress;
+            m_walk_was[i] = pressed[i];
+        }
+        m_walk_seen = card_walks;
+        if (card_walks && m_tut_walk.on(now) && lx == 0 && ly == 0) ly = 1.0f;
+    }
     // turning: smooth (the right stick to the game's camera, or the view's own yaw) or snap (closed on the camera's
     // yaw, so each flick turns the same angle whatever the game's turning speed)
     float cam_rx = 0;
     // 0.6.6 the game's swipe arrow up: the stick answers it and turns nothing, the game's camera follows nothing; a stick
     // still pushed as the arrow goes turns nothing either until it has been let go
-    if (swipe.up) m_turn_rest = true;
+    if (swipe_up) m_turn_rest = true;
     else if (std::fabs(rx) < kSwipeStickOff) m_turn_rest = false;
     if (m_turn_rest) {
         m_snap_left = 0;
@@ -877,7 +1424,7 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
         // there wherever one looks or turns. The view itself is the eyes' (tasm2vr.cpp first_person_x), whatever the
         // camera does.
         cam_rx = 0;
-        if (in.play && in.camera_yaw_known && !swipe.up) {
+        if (in.play && in.camera_yaw_known && !swipe_up) {
             // which way the camera turns for a push, from the camera itself: its yaw moving with each push adds up
             // (> 0: a push to the right turns its yaw down), slowly forgotten. Decided at 0.6 rad of turning; turned
             // round only if it keeps going the other way (1.2 rad), so the camera can never be chased round and round.
@@ -918,7 +1465,7 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
     if (m_s.reach_prompts || m_s.slingshot) {
         ReachIn g;
         g.reach = m_s.reach_prompts;
-        g.sling = m_s.slingshot;
+        g.sling = m_s.slingshot && !in.no_webs;  // (item 103: it is a web's)
         g.calm = in.play && !in.menus && fi.views_valid && !fight && !in.in_air && !in.swinging && !in.on_wall && !in.climbing &&
                  !in.pointer_trigger && !in.chord && !a_now && !r2 && in.web_grip_hand < 0;
         for (int h = 0; h < 2; h++) {
@@ -946,7 +1493,7 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
     out.value[4] = -ly;
     out.value[5] = cam_rx;
     out.value[6] = in.play ? 0.0 : -ry;  // the view's pitch is the head's: the stick's only in menus
-    if (swipe.up) qte_stick(swipe.push, out.value[5], out.value[6]);  // 0.6.6: ... and the game's swipe arrow's
+    if (swipe_up || (swipe.up && swipe.push != kQteNone)) qte_stick(swipe.push, out.value[5], out.value[6]);  // 0.6.6: ... and the game's swipe arrow's
     out.value[2] = r2 ? 1.0 : 0.0;
     // 0.6.6 the photo mode seen through the game's own camera (third person; in first person he frames it with his head): the
     // right stick turns that camera freely, both ways; the left stick (he cannot walk then) zooms, up in (R2), down out (L2)
@@ -976,7 +1523,7 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
             m_face_wait = now + kL2Lead;
         }
         click[i] = raw && !m_click_spent[i] &&
-                   (now - m_click_at[i] >= (i == 0 ? kClickHoldMove : kClickHold) || (i == 0 && m_click_face));
+                   (now - m_click_at[i] >= (i == 0 ? kClickHoldMove : std::max(kClickHold, in.turn_hold)) || (i == 0 && m_click_face));
     }
     m_face_was = face;
     // 0.6.6 the game's tap circles, pull bars and shoot bar (qte.h TapQte): L1 and R1 are theirs alone while one is up, a
@@ -984,7 +1531,8 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
     TapOut taps;
     {
         TapIn g;
-        if (!in.menus) g.seen = in.taps;
+        if (in.taps.alone) m_taps_tried = 0;
+        if (!in.menus && m_taps_tried < kAskTries) g.seen = in.taps;  // (let go, item 60: a few presses more, in case it lives)
         g.by_hand = m_s.gestures && fi.views_valid;
         for (int h = 0; h < 2; h++) g.hand[h] = TapHand{m_hand[h].valid, m_hand[h].pos, m_hand[h].vel, trig[h]};
         g.fwd = head_fwd;
@@ -993,18 +1541,80 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
         g.dt = hdt;
         taps = m_taps.frame(g);
         ev.taps = taps;
+        if (!in.taps.alone && (taps.pressed[0] || taps.pressed[1] || (taps.a && !m_taps_a))) m_taps_tried++;
+        m_taps_a = taps.a;
     }
     out.value[1] = click[0] ? 1.0 : 0.0;                                 // L2: the game's quick items
     if (photo_zoom && dead(c.left_y, m_s.deadzone) < -0.5f) out.value[1] = 1.0;
     // 0.6.6 a web point on a car, a boss's target (pad_asks.h): taken as it is there, by the hand that asked for it. The right
     // stick's click does it too, as ever; on the left half of the game's screen only L1 takes a car, so that press, his or
     // the stick's, is L1 then (which of the two is settled as it begins: never both, never one that turns into the other)
-    if (now < m_point_ask && !tap_up && (boss_up || (asked && in.asks.point == kPointCar))) {
+    if (now < m_point_ask && !tap_up && ((asked && in.asks.point == kPointCar) || still)) {
         m_point.until = now + kPress;
         for (int h = 0; h < 2; h++) ev.point_taken[h] = ev.point_taken[h] || m_point_hand < 0 || m_point_hand == h;
         m_point_ask = -10;
     }
-    const bool point = click[1] || m_point.on(now);
+    // 1.0.1 (item 60) a boss's sign: asked for by a pull (above) or a blow, pressed until it goes (the game took it: 0x302774 hides
+    // it). One not believed any more: each pull presses it once beside the web it shoots.
+    if (boss_up && !tap_up) {
+        for (int h = 0; h < 2; h++) {
+            if (!ev.punched[h] || !boss_all) continue;  // (a blow is for Electro's sign alone: Aleksei's men are fought with them)
+            if (!(now < m_boss_ask)) m_boss_pressed = false;
+            m_boss_ask = now + kBossKept;
+            m_boss_hand = h;
+        }
+        if (boss_all && click[1] && !m_boss_click) {  // (the turn stick's click asks as a pull does: he may be running then)
+            if (!(now < m_boss_ask)) m_boss_pressed = false;
+            m_boss_ask = now + kBossKept;
+            m_boss_hand = -1;
+        }
+        if (now < m_boss_ask) {
+            m_boss_tried += std::clamp(static_cast<double>(in.dt), 0.0, 0.1);
+            if (now - m_boss_press >= kChaseAgain) {
+                m_point.until = now + kPress;
+                m_boss_press = now;
+                for (int h = 0; h < 2 && !m_boss_pressed; h++) ev.point_taken[h] = ev.point_taken[h] || m_boss_hand < 0 || m_boss_hand == h;
+                m_boss_pressed = true;
+            }
+        }
+    }
+    m_boss_click = click[1];
+    for (int h = 0; h < 2; h++) {
+        const bool down = m_boss_trig[h] ? trig[h] > 0.3f : trig[h] > 0.55f;
+        if (boss_sign && in.asks.boss_fight == 1 && !boss_up && !tap_up && down && !m_boss_trig[h] && !in.pointer_trigger) m_point.until = now + kPress;
+        m_boss_trig[h] = down;
+    }
+    // 1.0.1 the chase: a trigger (open hand or fist), a punch or A asks for the next car, a while before it is in reach too.
+    // The press is a touch at the car's sign, which the game takes only with the car under it and him ready: pressed again
+    // until the car is gone from reach (he flies to it, or it went by). One ask, one car.
+    if (!chase) {
+        m_chase_ask = -10;
+    } else if (!tap_up && !boss_up) {
+        for (int h = 0; h < 2; h++) {
+            if (!ev.punched[h]) continue;
+            m_chase_ask = now + kChaseKept;
+            m_chase_hand = h;
+            m_chase_pressed = false;
+        }
+        const bool near_car = in.asks.point == kPointCar;
+        if (near_car && now < m_chase_ask) {
+            m_chase_ask = std::max(m_chase_ask, now + kChaseGone);
+            m_chase_seen = now;
+            if (now - m_chase_press >= kChaseAgain) {
+                m_point.until = now + kPress;
+                m_chase_press = now;
+                for (int h = 0; h < 2 && !m_chase_pressed; h++) {
+                    ev.point_taken[h] = ev.point_taken[h] || m_chase_hand < 0 || m_chase_hand == h;
+                }
+                m_chase_pressed = true;
+            }
+        } else if (m_chase_pressed && now - m_chase_seen > kChaseGone) {
+            m_chase_ask = -10;
+        }
+        ev.chase_ask = now < m_chase_ask;
+    }
+    // (1.0.1, item 60: Electro's sign counts a press as it is let go: a click held down for it is the ask's short presses, above)
+    const bool point = (click[1] && !(boss_all && now < m_boss_ask)) || m_point.on(now);
     if (point && !m_point_was) m_point_code = asked && !tap_up && in.asks.point_left ? 11 : 12;
     m_point_was = point;
     // the mail: a flick of the right stick is its previous (L1) or next (R1)
@@ -1016,43 +1626,96 @@ MotionEvents Motion::update(const MotionInput& in, PadOut& out) {
     m_mail_flick = flicked || (m_mail_flick && std::fabs(rx) > 0.35f);
     const bool mail = in.menus && m_mail.on(now);
     // L1: the left circle or bar (0.6.6), else the point or the mail above
-    out.value[11] = taps.up ? (taps.press[0] ? 1.0 : 0.0)
-                            : (point && m_point_code == 11) || (mail && m_mail_code == 11) ? 1.0 : 0.0;
+    // (1.0.1, item 60: a widget that is over or stands still has both beside what is his)
+    const bool taps_only = taps.up && in.taps.alone;
+    out.value[11] = (taps.up && taps.press[0]) ||
+                            (!taps_only && ((point && m_point_code == 11) || (mail && m_mail_code == 11))) ? 1.0 : 0.0;
     // R1: the right circle or bar; else (the shoot bar too: A answers it) the Special Action
     const bool r1_taps = taps.up && taps.kind != kTapShoot;
-    out.value[12] = r1_taps ? (taps.press[1] ? 1.0 : 0.0)
-                            : (point && m_point_code == 12) || (mail && m_mail_code == 12) ? 1.0 : 0.0;
+    out.value[12] = (r1_taps && taps.press[1]) ||
+                            (!(r1_taps && taps_only) && ((point && m_point_code == 12) || (mail && m_mail_code == 12))) ? 1.0 : 0.0;
     out.value[9] = m_a_skill && asked ? 1.0 : 0.0;  // 0.6.6 the D-pad's left: the quest's skill button, A's press
     out.value[17] = c.menu || m_tut_menu.on(now) ? 1.0 : 0.0;  // (0.6.7: a minimap card's tap by a trigger, above)
     // each blow is a press of its own: one that lands while X is still down waits until the game has seen it let go
-    if (m_x.on(now) && m_x_queue > 0 && now - m_x_since > 0.04) m_x.until = now;
-    if (!m_x.on(now) && m_x_queue > 0 && !m_x_out) {
-        m_x_queue--;
-        m_x_since = now;
-        m_x.until = now + kPress;
+    if (mash) {  // 1.0.1 (item 39): the tap-fast mash: each tap X down, then up, each as long as the game needs to see it
+        if (!m_mash_was) m_mash_at = -10, m_mash_step = -1;
+        const bool seen = in.game_steps < 0 || in.game_steps - m_mash_step >= kMashSteps || now - m_mash_at >= kMashMost;
+        if (m_x.on(now)) {
+            if (now - m_mash_at >= kMashPress && seen) {
+                m_x.until = now;
+                m_mash_at = now, m_mash_step = in.game_steps;
+            }
+        } else if (m_x_queue > 0 && now - m_mash_at >= kMashRest && seen) {
+            m_x_queue--;
+            m_x_since = now;
+            m_x.until = now + kMashMost;
+            m_mash_at = now, m_mash_step = in.game_steps;
+        }
+    } else {
+        if (m_mash_was) m_x_queue = 0, m_x.until = std::min(m_x.until, now);  // (its taps left over are no blows)
+        if (m_x.on(now) && m_x_queue > 0 && now - m_x_since > 0.04) m_x.until = now;
+        if (!m_x.on(now) && m_x_queue > 0 && !m_x_out) {
+            m_x_queue--;
+            m_x_since = now;
+            m_x.until = now + kPress;
+        }
     }
     bool b_hold = false;
     for (int h = 0; h < 2; h++) b_hold = b_hold || m_hand[h].b_held || m_tap_web[h];
+    // 1.0.1 (item 60) Electro's own fight (pad_asks.h boss_fight; its graph alone, no other fight): his web ball leaves as B is let
+    // go after a short tap (IsBtnRecentReleased(13): 0x3452c8), and nothing there wants it held. The two hands' pulls over one
+    // another never let it go, nor did one held on: no web at all. So each pull, and each press of B, is one tap of it
+    const bool balls = asked && in.fighting && in.asks.boss_fight == 1;
+    {
+        const bool src[3] = {c.b, m_hand[0].b_held || m_tap_web[0], m_hand[1].b_held || m_tap_web[1]};
+        for (int i = 0; i < 3; i++) {
+            if (balls && src[i] && !m_ball_was[i]) m_ball_queue = std::min(m_ball_queue + 1, kBallQueue);
+            m_ball_was[i] = src[i];
+        }
+        if (!balls) m_ball_queue = 0, m_ball_on = false;
+        if (now - m_ball_at >= kPress && (m_ball_on || m_ball_queue > 0)) {
+            if (!m_ball_on) m_ball_queue--;
+            m_ball_on = !m_ball_on;
+            m_ball_at = now;
+        }
+    }
+    // 1.0.1 (item 103, no_webs.h): he has no webs: in a fight the web button is the attack button
+    const bool b_blow = in.no_webs && in.fighting && !tut_fight && !balls && !in.menus, x_is = c.x || (b_blow && c.b);
     // 0.6.1: the finisher prompt (HUD button 18) takes only the pad's A (0x3b32e8): a punch then presses A, not X
-    const bool finisher = in.finisher_prompt && m_x.on(now) && !c.x;
-    ev.finisher_by_punch = finisher;
-    out.value[15] = (c.x || m_x.on(now)) && !finisher ? 1.0 : 0.0;  // X: attack
-    ev.x_by_gesture = m_x.on(now) && !c.x && !finisher;
+    const bool finisher = in.finisher_prompt && m_x.on(now) && !x_is && !mash;  // (1.0.1: the mash's taps are X's)
+    ev.finisher_by_punch = finisher || ev.finisher_by != 0;
+    if (finisher && ev.finisher_by == 0 && m_x_since >= now - 1e-9) ev.finisher_by = moves::kFinPunch;  // (the option off)
+    out.value[15] = (x_is || m_x.on(now)) && !finisher ? 1.0 : 0.0;  // X: attack
+    ev.x_by_gesture = m_x.on(now) && !x_is && !finisher;
     out.value[13] = c.y || m_y.on(now) ? 1.0 : 0.0;     // Y: dodge
     out.value[16] = !in.menus && (c.b || b_hold || m_b_tap.on(now)) ? 1.0 : 0.0;  // B: web
+    if (balls) out.value[16] = m_ball_on ? 1.0 : 0.0;  // (1.0.1, item 60: each of those as one tap)
+    if (b_blow) out.value[16] = 0.0;
+    {  // (item 103: the tutorial's web button: a blow, a pull or B answers it, each as one short tap: held, the game would wrap somebody)
+        const bool src = c.b || b_hold;
+        if (in.no_webs && tut == kTutWeb && !in.menus) {
+            if ((src && !m_tut_src) || ev.punched[0] || ev.punched[1]) {
+                m_b_tap.until = now + kPress;
+                if (!ev.punched[0] && !ev.punched[1]) m_x_queue = std::min(m_x_queue + 1, 2);
+            }
+            out.value[16] = m_b_tap.on(now) ? 1.0 : 0.0;
+        }
+        m_tut_src = src;
+    }
     ev.b_by_gesture = !c.b && out.value[16] != 0.0;  // 0.6.9
     // A (the game's; 0.6.6 the shoot bar's trigger, the photo's shutter; a card no longer believed, AskTrust: A with the jump)
-    out.value[14] = a_game || finisher || m_reach.on(now) || taps.a || m_shutter.on(now) ||
+    out.value[14] = a_game || finisher || m_fin.on(now) || m_reach.on(now) || taps.a || m_shutter.on(now) ||
                             (asked && in.asks.card && !card && a_now && !m_a_same && !m_a_skill)
                         ? 1.0 : 0.0;
     // 0.6.9 (fix15): a face button pressed with the move stick's click held waits kL2Lead behind the game's L2 (above)
     if (now < m_face_wait) out.value[13] = out.value[14] = out.value[15] = out.value[16] = 0.0;
     // 0.6.10 (combat_speed.h): the X button is a throw as it goes down, one press one attack (with L2 it is a serum's)
     ev.x_down = out.value[15] != 0.0;
-    ev.x_button = c.x && !m_x_was && !in.menus && out.value[1] == 0.0 && now >= m_face_wait;
+    ev.x_button = x_is && !m_x_was && !in.menus && out.value[1] == 0.0 && now >= m_face_wait;
     ev.b_button = c.b && out.value[16] != 0.0;
-    m_x_was = c.x;
+    m_x_was = x_is;
     m_x_out = m_x.on(now);
+    m_mash_was = mash;
     return ev;
 }
 

@@ -1,0 +1,43 @@
+# 1.0.1 (item 104): the grapple gun as it is drawn (tests/grapple_gl_test.cpp).
+# Usage: python -I tools/test_grapple_gl.py [<folder for pictures>]
+import importlib.util
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+spec = importlib.util.spec_from_file_location("tm", ROOT / "tools/test_mask.py")
+tm = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tm)
+
+
+def main():
+    out = tm.OUT = ROOT / "build/tests/grapple_gl"
+    out.mkdir(parents=True, exist_ok=True)
+    gs = tm.tool("test_gl_stereo")
+    angle = gs.find_angle()
+    if angle is None or not (gs.HEADERS / "GLES3/gl32.h").is_file():
+        print("test_grapple_gl: SKIPPED, nothing tested: no ANGLE or GLES headers here")
+        return 0
+    inc = ["-I", str(ROOT / "src/native"), "-I", str(ROOT / "src/native/xr"), "-I", str(ROOT / "tests")]
+    gl = ["-Wno-language-extension-token", "-DEGL_NO_PLATFORM_SPECIFIC_TYPES", *inc, "-isystem", str(tm.gles_include(gs, out))]
+    libs = [str(gs.import_library(angle / d, out)) for d in gs.DLLS]
+    name, code, said = tm.build(("grapple_gl_test", gl, [str(ROOT / "src/native/vr/mask_view.cpp"), *libs]))
+    print(said, end="")
+    if code:
+        print("test_grapple_gl: the build FAILED")
+        return 1
+    pics = sys.argv[1] if len(sys.argv) > 1 else ""
+    if pics:
+        Path(pics).mkdir(parents=True, exist_ok=True)
+    ok, said = tm.run(("grapple_gl_test", [pics] if pics else [], dict(os.environ, PATH=str(angle) + os.pathsep + os.environ.get("PATH", ""))))
+    print(said, end="")
+    if pics:
+        for f in Path(pics).glob("*.ppm"):
+            tm.png(f)
+    print("test_grapple_gl: %s" % ("PASS" if ok else "FAILED"))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

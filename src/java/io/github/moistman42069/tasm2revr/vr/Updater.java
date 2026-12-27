@@ -59,6 +59,11 @@ final class Updater {
 
     private Updater() {}
 
+    /** 1.0.1 (item 94): the version as he reads it: this one says that it is a work in progress. */
+    static String shown(String version) {
+        return version.equals("1.0.1") ? version + " experimental" : version;
+    }
+
     /** The installed version, X.Y.Z (the APK's version name is X.Y.Z-vr). */
     static String version(Context context) {
         try {

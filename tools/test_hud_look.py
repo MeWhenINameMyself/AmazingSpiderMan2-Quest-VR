@@ -83,6 +83,16 @@ def game():
     need(e.word(0x1EDC60) == 0xE5836108, "the Skip is not the HUD's component 66 (+0x108)")
     need(e.text(0x11FACE8) == "_alpha", "no _alpha at 0x11face8")
     need(e.word(0x56A848) == 0xE92D4FF0 and e.word(0x56A84C) == 0xE3E02000, "the hook's two words differ")
+    # 1.0.1 (item A): the Menu glyph beside the Skip = "Start_icon", shown by the game at 0x3b5134 through 0x1ababc (out, r1, path),
+    # r1's +0x10 the player; its handle freed by 0xf6869c; setVisible 0xf83810 on it
+    bl = lambda pc: (pc + 8 + (((e.word(pc) & 0xFFFFFF) ^ 0x800000) - 0x800000) * 4) & 0xFFFFFFFF
+    need(e.text(0x119E82C) == "Start_icon", "no Start_icon at 0x119e82c")
+    need(["Skip.btnskip", "Start_icon"] == e.literals(0x3B5134, 0x3B5238), "0x3b5134 does not find Skip.btnskip and Start_icon")
+    need(bl(0x3B51AC) == 0x1ABABC and bl(0x3B51C0) == 0x1ABABC and bl(0x3B5214) == 0xF83810 and bl(0x3B51D8) == 0xF6869C,
+         "0x3b5134 does not find, show and free the handles with 0x1ababc, 0xf83810, 0xf6869c")
+    need(e.word(0x1ABAD4) == 0xE5917010 and bl(0x1ABAFC) == 0xF4DDCC, "0x1ababc does not take the player from [r1 + 0x10]")
+    need(e.word(0xF68758) == 0xE5843000 and e.word(0xF82BE8) == 0xE5940000,
+         "a handle's first word is not the player its path is found again from")
 
 
 def wiring():
@@ -92,8 +102,9 @@ def wiring():
     sh = (ROOT / "src/native/vr/settings.h").read_text(encoding="utf8")
     java = (ROOT / "src/java/io/github/moistman42069/tasm2revr/vr/Options.java").read_text(encoding="utf8")
     for want in ("g_hud_follow.update(quest::tracking_yaw(head.orientation)",
-                 "set_hud_clips(g_settings.subtitles, g_skip_known ? g_skip_out.alpha : 1.0f);",
-                 "(!g_skip_rules || g_skip_button.takes(hand, g_skip_in))",
+                 "set_hud_clips(g_settings.subtitles, g_skip_known ? (cut ? g_skip_out.alpha : outside) : 1.0f);",
+                 "const float outside = g_skip_outside.alpha(cut || any_cutscene, g_skip_known && in.offered, now);",
+                 "(!g_skip_rules || (!g_skip_spent[hand] && g_skip_button.takes(hand, g_skip_in)))",
                  "g_skip_known ? g_skip_rules && g_skip_button.takes(g_pointer_hand, g_skip_in)",
                  "if (g_skip_rules && g_skip_out.alpha < 0.5f) layers.beam = layers.dot = false;",
                  "1.0.0 the cutscene's Skip button"):
@@ -102,6 +113,16 @@ def wiring():
     need(0 < call < ptr, "tasm2vr.cpp: the Skip button not judged before the pointer")
     need("{0x56a848," in ev and "call(kClipVisible, lines, 0, 0, 2);" in ev, "game_events.cpp: the lines are not hidden")
     need("call(kClipVisible, skip" not in ev, "game_events.cpp: the Skip made invisible to the game: its Start would miss it")
+    # 1.0.1 (item A): the Menu glyph (Start_icon) takes the Skip's alpha, the same value, right after the Skip, and its handle is freed
+    hook = ev[ev.find("bool hud_clips_hook(Cpu& cpu)"):][:6000]
+    put = hook.find("call(kClipMember, skip + 4, g_clip_words, g_clip_words + 24, 3);")
+    icon = hook.find("call(kClipMember, g_icon_words, g_clip_words, g_clip_words + 24, 3);")
+    need("kFindClip = 0x1ababc, kHandleFree = 0xf6869c, kStartIcon = 0x119e82c" in ev, "game_events.cpp: no Start_icon facts")
+    need(0 < put < icon < hook.find("g_skip_char = sc;"), "game_events.cpp: the Menu glyph does not take the Skip's alpha with it")
+    need("call(kFindClip, g_icon_words, skip + 4 - 0x10, kStartIcon + kBias, 3);" in hook
+         and hook.find("call(kHandleFree, g_icon_words, 0, 0, 1);") > icon, "game_events.cpp: the glyph's handle not found or freed")
+    need("call(kClipVisible, g_icon" not in ev, "game_events.cpp: the glyph's visibility is the game's (a pad shows it)")
+    need('"1.0.1 the cutscene\'s Skip button: its Menu glyph' in ev, "game_events.cpp: no 1.0.1 log line for the Menu glyph")
     need('b("subtitles", s.subtitles);' in st, "settings.cpp: no subtitles")
     need("bool subtitles = false;" in sh, "settings.h: subtitles not Off")
     o = java[java.find("Option SUBTITLES"):][:600]
@@ -115,7 +136,7 @@ def wiring():
 
 
 def texts():
-    apk = os.getenv("TASM2_BASE_APK", "D:/Downloads/revived-1.10/TASM2Revived.apk")
+    apk = os.getenv("TASM2_BASE_APK", "D:/Downloads/revived-1.12/TASM2Revived.apk")
     sys.path.insert(0, str(ROOT / "tools"))
     import obb
     import swf_read
@@ -130,6 +151,16 @@ def texts():
     need(a.keys() == b.keys(), "the movie's text fields changed")
     grown = {k for k in a if a[k] != b[k]}
     lines, tips = vr_data.big_fields(swf_read.Swf(before))
+    # 1.0.1 (item A): "Start_icon" (the Menu glyph) and "Skip" are both placed at the movie's root (siblings), so the Skip's _alpha
+    # never reaches the glyph; the glyph sits on the Skip's left part
+    m = swf_read.Swf(before)
+    root = {x.get("name"): x for c, q, n in m.top if c in (26, 70) for x in [swf_read.place(m.b, q, n, c)] if x.get("name")}
+    kids = {x.get("name") for f, k, x in m.sprite(root["Skip"]["ch"]) if k == "place"} if "Skip" in root else set()
+    need("Start_icon" in root and "Skip" in root and "Start_icon" not in kids and "btnskip" in kids,
+         "the movie: Start_icon is not the root's own clip beside Skip")
+    if "Start_icon" in root and "Skip" in root:
+        (sx, sy), (ix, iy) = root["Skip"]["m"][4:], root["Start_icon"]["m"][4:]
+        need(0 <= ix - sx <= 1600 and 0 <= iy - sy <= 1600, "the movie: Start_icon is not on the Skip")
     need(grown == lines | tips and lines and tips, "other fields than the spoken lines and the prompts changed")
     # the letters' height on the sheet at its default place (1.25 m wide at 1.5 m, the movie 640 high): a capital is 0.72 em
     import math

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "vr/space_warp.h"
+#include "vr/warp_jump.h"  // 1.0.1 (item 107)
 
 #include <GLES3/gl32.h>
 
@@ -29,6 +30,10 @@ void main() {
 // world's motion by kWarpReach (1.5) times it; u_bound skips the limbs for what is far from him; a pixel not on his body
 // whose corners touch it takes the nearest such corner's motion and depth. space_warp_math.cpp warp_sample / warp_pixel
 // are these steps in C++ (tests/space_warp_test.cpp): change both together.
+// 1.0.1 (item 107, option warp_edges): and a dot of the still world at a real edge (one of its corners more than a tenth nearer:
+// a lamppost, a ledge, a car, a person before a far wall) takes the NEAREST corner's motion and depth. The motion image is
+// nearly five times coarser than the picture and its depth every second dot (at an edge the mean of the anti-aliasing's looks):
+// with one look a dot, thin things and edges moved with what lay behind them in the made pictures (torn or doubled).
 const char* kFs = R"(#version 300 es
 precision highp float;
 precision highp int;
@@ -39,11 +44,12 @@ uniform mat4 u_clip;
 uniform vec2 u_size;
 uniform float u_flip;
 uniform int u_count;
-uniform vec4 u_a[16];
-uniform vec4 u_b[16];
-uniform vec4 u_da[16];
-uniform vec4 u_db[16];
+uniform vec4 u_a[22];
+uniform vec4 u_b[22];
+uniform vec4 u_da[22];
+uniform vec4 u_db[22];
 uniform vec4 u_bound;
+uniform float u_edges;
 layout(location = 0) out vec4 o_motion;
 const float kReach = 1.5;
 // One depth sample at this pixel's place + o (pixels): its motion (xyz) and depth (w); `body` how much it moved as his.
@@ -88,13 +94,16 @@ vec4 motion_at(vec2 o, out float body) {
 void main() {
     float body;
     vec4 c = motion_at(vec2(0.0), body);
-    if (u_count > 0 && body <= 0.0) {
+    float edge = u_edges * (1.0 - c.w);
+    if ((u_count > 0 || u_edges > 0.0) && body <= 0.0) {
         for (int k = 0; k < 4; k++) {
             float b;
             vec4 e = motion_at(vec2((k & 1) != 0 ? 0.5 : -0.5, (k & 2) != 0 ? 0.5 : -0.5), b);
             if (b > body || (b > 0.0 && b == body && e.w < c.w)) {
                 c = e;
                 body = b;
+            } else if (u_edges > 0.0 && body <= 0.0 && e.w < c.w && 1.0 - e.w > edge) {
+                c = e;
             }
         }
     }
@@ -578,6 +587,7 @@ bool SpaceWarp::ensure() {
     m_u_da = u("u_da[0]");
     m_u_db = u("u_db[0]");
     m_u_bound = u("u_bound");
+    m_u_edges = u("u_edges");  // 1.0.1 (item 107)
     glUseProgram(m_prog);
     glUniform1i(u("u_depth"), 0);
     glGenVertexArrays(1, &m_vao);
@@ -697,10 +707,14 @@ bool SpaceWarp::draw(const quest::MotionTarget& t, unsigned depth, const WarpMot
             glUniform4fv(m_u_db, m.limbs, &m.limb_db[0][0]);
         }
         glUniform4fv(m_u_bound, 1, m.bound);
+        glUniform1f(m_u_edges, m_edges ? kWarpEdgeNearer : 0.0f);  // 1.0.1 (item 107)
         glDrawArrays(GL_TRIANGLES, 0, 3);
         draw_objects(t, m, eye, flipped, objects);  // (0.6.9: cars and people over it, where the scene shows them; none:
                                                     // nothing else is done)
         draw_webs(t, eye, webs);  // (0.6.8: his webs over it, where the overlay drew them; none: nothing else is done)
+        if (m_props != nullptr) m_props(t.width, t.height, eye);  // 1.0.1 (item 78)
+        if (m_mask != nullptr) m_mask(t.width, t.height, eye);  // 1.0.1 (item 57)
+        if (m_marks != nullptr) m_marks(t.width, t.height, eye);  // 1.0.1 (item 59 B): over it, as the overlay draws them
         glBindSampler(0, 0);
         glBindVertexArray(0);
         glDisable(GL_DEPTH_TEST);
@@ -732,12 +746,17 @@ void SpaceWarp::frame(quest::Headset& headset, const WarpView& now, const WarpBo
         }
     } keep{this, objects, fresh};
     m_obj_stats.on = objects != nullptr;
+    m_mask = webs != nullptr ? webs->mask : nullptr;  // 1.0.1 (item 57)
+    m_props = webs != nullptr ? webs->props : nullptr;  // 1.0.1 (item 78)
+    m_marks = webs != nullptr ? webs->marks : nullptr;  // 1.0.1 (item 59 B)
     if (!headset.makes_frames()) return;
     quest::SpaceWarpFrame out;
     const auto again = [&](const char* why) {
         TVR_LOG_LIMITED(6, kInfo, "smoother motion: none this frame (%s)%s", why,
                         m_given ? ": the last again, marked to skip" : "");
+        m_jump = WarpJump{};  // (1.0.1 item 107: no step before the next picture's)
         if (m_given) {
+            m_cuts_why.again++;
             out.kept = true;  // the headset stays at its half rate (falling out and back in flickers)
             headset.space_warp(out);
         }
@@ -750,7 +769,13 @@ void SpaceWarp::frame(quest::Headset& headset, const WarpView& now, const WarpBo
                          ? "no depth of the scene" : "the camera's depth range");
     }
     if (!ensure()) return again("its shader failed");
-    const WarpMotion m = warp_motion(m_then, now, m_body_then, body);
+    WarpMotion m = warp_motion(m_then, now, m_body_then, body);
+    if (m.cut) m_cuts_why.by[warp_cut_why(m_then, now, m)]++;
+    // 1.0.1 (item 107): the room jumped (a snap turn, a placing, a scene's cut near by): the motion says nothing of it
+    if (const int why = m_jump.look(m, now); why >= 0) {
+        m_cuts_why.by[why]++;
+        m = warp_motion(WarpView{}, now, WarpBody{}, WarpBody{});
+    }
     m_then = now;
     m_body_then = body;
     // 0.6.8 his webs: this frame's strands against last frame's (kept with m_then: the frame the motion is from); not on a

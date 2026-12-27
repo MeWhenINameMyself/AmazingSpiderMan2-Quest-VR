@@ -485,7 +485,15 @@ int diff(int dump_run, int dump_block) {
 #ifndef MOTION_065
         w.set.one_throw = false;  // 0.6.10: the same (a fist only carried along by the other's throw)
         w.set.settle = false;  // 0.6.9 (inputs): the tracking's settle is new on purpose (tests/motion_test.cpp): off in the diff
+        w.set.flip_twice = false;  // 1.0.1 (M4): new on purpose (tests/claims_test.cpp, the flip by two taps)
         w.set.web_taps = false;  // 0.6.9 (inputs O): a fight's taps are new on purpose (tests/web_taps_test.cpp): Off is the old B
+        // 1.0.1 (item 51): the finisher by a fitting motion, the counter by a blow toward the warned side, the fist's contact are
+        // new on purpose (tests/combat51_test.cpp): Off is the old motion, bit for bit
+        w.set.finisher_motion = false;
+        w.set.counter_strike = false;
+        w.set.fist_contact = false;
+        w.set.hand_swipes = 0;      // 1.0.1 (item 89c): an open hand's swipe is new on purpose (tests/combat87_test.cpp)
+        w.set.own_strokes = false;  // 1.0.1 (session 87): a fist the body carries is no stroke (tests/combat87_test.cpp)
 #endif
         Motion m;
         m.configure(w.set);

@@ -34,9 +34,10 @@ public final class InGameOptions {
     static final int MEASURE = 16;
 
     private static final String TAG = "TASM2VR";
-    private static final int ROW_H = 52, TOP = 72, TABS_H = 58, LIST_TOP = TOP + TABS_H + 10, HELP_H = 150,
-        FOOT_H = 44;
+    private static final int ROW_H = 52, TOP = 72, TABS_H = 58, HELP_H = 150, FOOT_H = 44;
+    private static final int TAB_ROW = 51;  // 1.0.1 (item 70): the tabs in two rows, one under the other
     private static final int LIST_BOTTOM = HEIGHT - HELP_H - FOOT_H;
+    private static int listTop = TOP + TABS_H + 10;  // (under the tabs as they were drawn: one row or two)
     private static final int PAD = 28;
     private static final int VALUE_W = 330;
 
@@ -52,7 +53,7 @@ public final class InGameOptions {
     private static final class Hit {
         final RectF box;
         final int kind;  // 0 tab, 1 row, 2 row's less, 3 row's more, 4 scroll up, 5 scroll down, 6 close; 0.6.9 the
-                         // setup's: 10 next, 11 back, 12 a choice card (index: which)
+                         // setup's: 10 next, 11 back, 12 a choice card (index: which); 1.0.1 a list's: 20 an entry, 21 back
         final int index;
 
         Hit(RectF box, int kind, int index) {
@@ -62,16 +63,60 @@ public final class InGameOptions {
         }
     }
 
-    /** A row: an option, or one of the page's buttons. */
+    /** A row: an option, one of the page's buttons, or (1.0.1) a line of live words (nothing to choose). */
     private static final class Row {
         final Options.Option option;
-        final int button;  // 0 none, 1 recommended, 2 save logs; 0.6.9 (setup): 3 the setup's comfort recommended, 4
-                           // measure again, 5 the body not measured, 6 run the VR setup
+        final int button;  // 0 none, 1 to 9 the menu's own (Pages.RECOMMENDED ...), from 10 the game's side
+        final Pages.Button what;
+        final Pages.Line line;
 
         Row(Options.Option option, int button) {
             this.option = option;
             this.button = button;
+            this.what = null;
+            this.line = null;
         }
+
+        Row(Pages.Button what) {
+            this.option = null;
+            this.button = what.id;
+            this.what = what;
+            this.line = null;
+        }
+
+        Row(Pages.Line line) {
+            this.option = null;
+            this.button = 0;
+            this.what = null;
+            this.line = line;
+        }
+
+        boolean same(Row o) {
+            return o != null && button == o.button && line == o.line
+                && (option == o.option || (option != null && o.option != null && option.key.equals(o.option.key)));
+        }
+    }
+
+    // ---- 1.0.1 (item 70): what the game's side says while the menu is open or before (vr/menu_link.h): live lines and
+    // answers, by their keys
+    private static final Map<String, String> said = new HashMap<>();
+    private static List<Row> rowsNow;       // the rows as last drawn: what the pointer and the stick mean (null: made anew)
+
+    // ---- 1.0.1 (item 82): a LIST option's entries, over the whole menu until B or one is chosen
+    private static Options.Option openList;
+    private static List<Tables.Entry> entries = new ArrayList<>();
+    private static final List<int[]> listLines = new ArrayList<>();  // {-1, first entry of the group} | {entry, entry or -1}
+    private static int pick, listScroll;
+    private static boolean listPictures;  // (its entries have faces: taller lines)
+    private static final Map<String, List<Tables.Entry>> tablesNow = new HashMap<>();  // as read since the menu opened
+
+    private static List<Tables.Entry> tableOf(Options.Option o) {
+        List<Tables.Entry> t = tablesNow.get(o.table);
+        if (t == null) {
+            t = Tables.of(context(), o.table);
+            tablesNow.put(o.table, t);
+        }
+        return t;
     }
 
     private static Bitmap bitmap;
@@ -109,7 +154,7 @@ public final class InGameOptions {
         {"Web zip", "In the air, yank the web hand back hard and fast"},
         {"Zip where you look", "Hold the trigger (web), squeeze that grip too, then yank"},
         {"Jump, flips", "A; in the air hold A and flick the stick", "X; in the air hold X and flick the stick"},
-        {"Punch", "Squeeze the grip (a fist) and throw it"},
+        {"Punch", "Squeeze a grip (a fist), throw it: it starts fights too"},
         {"Web shot in a fight", "Tap a trigger with that hand open"},
         {"Dodge", "Lean or duck quickly, or push a palm at them"},
         {"Spider-Sense", "A short click of the left stick", "A short click of the right stick"},
@@ -122,6 +167,7 @@ public final class InGameOptions {
     private static int calState;            // vr/body_calib.h State: 0 waiting, 1 measuring, 2 done
     private static float calProgress;
     private static String calWhy = "";
+    private static boolean setupAlone;      // 1.0.1 (item 76): the Body step only, from Height and view
     private static boolean setupChanged;    // a value saved outside activate (the body measured): SETTINGS_CHANGED
     private static boolean triedTrigger, triedGripL, triedGripR, triedA;
     private static int hoverSetup = -1;     // the setup's button or card under the pointer (its Hit kind * 16 + index)
@@ -131,35 +177,103 @@ public final class InGameOptions {
      * anything"): read-only pages after the option pages, from the same files the launcher shows (assets/vr/). The
      * options already have a page called Controls, so the list of every control is "All controls".
      */
-    static final String[] TEXT_PAGES = {"All controls", "Hints"};
-    private static final String[] TEXT_FILES = {"controls.txt", "hints.txt"};
     private static final int LINE_H = 33;
     private static final int TEXT_BOTTOM = HEIGHT - FOOT_H - 10;
     private static final Map<String, List<String[]>> textLines = new HashMap<>();
-    private static String[] tabNames;
+    private static List<Pages.Page> tabPages;
 
-    /** Every tab: the option pages, then the read-only ones. */
-    static String[] tabs() {
-        if (tabNames == null) {
-            String[] all = new String[Options.PAGES.length + TEXT_PAGES.length];
-            System.arraycopy(Options.PAGES, 0, all, 0, Options.PAGES.length);
-            System.arraycopy(TEXT_PAGES, 0, all, Options.PAGES.length, TEXT_PAGES.length);
-            tabNames = all;
+    /** Every tab, in Pages.java's order (1.0.1: the one table). */
+    static List<Pages.Page> tabs() {
+        if (tabPages == null) {
+            tabPages = Pages.shown(true);
         }
-        return tabNames;
+        return tabPages;
     }
 
     private static int tabCount() {
-        return Options.PAGES.length + TEXT_PAGES.length;
+        return tabs().size();
+    }
+
+    private static Pages.Page here() {
+        return tabs().get(Math.max(0, Math.min(page, tabCount() - 1)));
     }
 
     private static boolean onTextPage() {
-        return page >= Options.PAGES.length;
+        return here().text != null;
     }
 
     /** Lines of a text page in the panel: what the page can show at once. */
     private static int textVisible() {
-        return Math.max(1, (TEXT_BOTTOM - LIST_TOP) / LINE_H);
+        return Math.max(1, (TEXT_BOTTOM - listTop) / LINE_H);
+    }
+
+    /** What the game's side said under this key (vr/menu_link.h say), or "". */
+    private static String saidOf(String key) {
+        String s = said.get(key);
+        return s == null ? "" : s;
+    }
+
+    /**
+     * 1.0.1 (item 70, vr/menu_link.h): the game's side says something, on the game's GL thread: "note" an answer, shown at the
+     * bottom; "page" a page to open, by its name; "button.N" the words after button N's label; else a live line (Pages.LINES,
+     * "list.KEY" beside the title of option KEY's list, and "option.KEY" under the help of option KEY).
+     */
+    public static void status(String key, String text) {
+        try {
+            if (key == null || text == null) {
+                return;
+            }
+            if ("note".equals(key)) {
+                note(text);
+                return;
+            }
+            if ("page".equals(key)) {
+                for (int i = 0; i < tabCount(); i++) {
+                    if (setup < 0 && tabs().get(i).name.equals(text)) {
+                        closeList();
+                        setPage(i);
+                    }
+                }
+                return;
+            }
+            if (!text.equals(said.put(key, text))) {
+                dirty = true;
+            }
+        } catch (Throwable e) {
+            Log.e(TAG, "vr options: what the game said was not shown", e);
+        }
+    }
+
+    /** 1.0.1: an option changed by the game's side (a suit put on in its shop), kept as if chosen here. */
+    public static boolean keep(String key, String value) {
+        try {
+            Context c = context();
+            if (c == null) {
+                return false;
+            }
+            Config to = config != null ? config : new Config(c);
+            for (Options.Option o : Options.ALL) {
+                if (o.key.equals(key)) {
+                    to.set(o, value);
+                    dirty = true;
+                    return true;
+                }
+            }
+        } catch (Throwable e) {
+            Log.e(TAG, "vr options: " + key + " could not be kept", e);
+        }
+        return false;
+    }
+
+    /** 1.0.1 (item 82): a table's file of assets/vr, for the game's side ("" none: said in its log). */
+    public static String table(String name) {
+        try {
+            Context c = context();
+            return c == null ? "" : Tables.text(c, name);
+        } catch (Throwable e) {
+            Log.w(TAG, "vr options: no table " + name + " in this build (" + e.getMessage() + ")");
+            return "";
+        }
     }
 
     private InGameOptions() {}
@@ -181,7 +295,11 @@ public final class InGameOptions {
                 config.reload();
             }
             setup = -1;
-            row = rows().isEmpty() ? -1 : 0;
+            setupAlone = false;
+            closeList();
+            tablesNow.clear();
+            rowsNow = null;
+            row = firstRow();
             scroll = 0;
             hoverTab = hoverZone = -1;
             wasPress = true;  // (a trigger still held as they open is not a click)
@@ -206,13 +324,14 @@ public final class InGameOptions {
 
     private static void setSetupStep(int step) {
         setup = step;
+        rowsNow = null;
         row = -1;
         scroll = 0;
         hoverSetup = -1;
         dirty = true;
         if (step == S_BODY) {
             // measured already: shown, Measure again redoes it; else measured at once
-            measuring = num(Options.BODY_SPAN) <= 0;
+            measuring = setupAlone || num(Options.BODY_SPAN) <= 0;
             calState = 0;
             calProgress = 0;
             calWhy = "";
@@ -232,8 +351,23 @@ public final class InGameOptions {
         }
     }
 
+    /** 1.0.1 (item 76): the Body step alone (Height and view: Measure me), then back to that page. */
+    private static int endAlone() {
+        setup = -1;
+        setupAlone = false;
+        measuring = false;
+        rowsNow = null;
+        row = firstRow();
+        scroll = 0;
+        dirty = true;
+        return REDRAW;
+    }
+
     /** The setup done (finished or closed): saved, never shown by itself again. */
     private static int finishSetup(boolean finished) {
+        if (setupAlone) {
+            return endAlone();
+        }
         try {
             config.set(Options.SETUP_DONE, "1");
         } catch (Throwable e) {
@@ -300,6 +434,37 @@ public final class InGameOptions {
     }
 
     private static List<Row> rows() {
+        if (rowsNow == null) {
+            rowsNow = makeRows();
+        }
+        return rowsNow;
+    }
+
+    /** The page's first row that can be chosen (-1: none, the tabs). */
+    private static int firstRow() {
+        List<Row> rows = rows();
+        for (int i = 0; i < rows.size(); i++) {
+            if (rows.get(i).line == null) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /** The next row that can be chosen from `at`, up or down; past the top: the tabs (-1); past the end: `at`. */
+    private static int nextRow(List<Row> rows, int at, int dir) {
+        for (int i = at + dir; i < rows.size(); i += dir) {
+            if (i < 0) {
+                return -1;
+            }
+            if (rows.get(i).line == null) {
+                return i;
+            }
+        }
+        return at;
+    }
+
+    private static List<Row> makeRows() {
         List<Row> out = new ArrayList<>();
         if (setup >= 0) {
             if (setup == S_COMFORT) {
@@ -318,27 +483,40 @@ public final class InGameOptions {
         if (onTextPage()) {
             return out;
         }
-        String name = Options.PAGES[page];
-        for (Options.Option o : Options.ALL) {
-            if (o.page.equals(name)) {
-                out.add(new Row(o, 0));
+        String name = here().name;  // 1.0.1: all of it from the one table (Pages.java)
+        for (Pages.Line l : Pages.LINES) {
+            if (l.page.equals(name) && !saidOf(l.key).isEmpty()) {
+                out.add(new Row(l));
             }
         }
-        if (Options.COMFORT.equals(name)) {
-            out.add(new Row(null, 6));  // 0.6.9 (menus K)
+        addButtons(out, name, true);
+        if (name.equals(Options.MODS) && context() != null) {  // 1.0.1 (item 68): a row for each mod there is
+            for (Mods.Mod m : Mods.list(Mods.folder(context().getFilesDir()))) {
+                out.add(new Row(Mods.option(m), 0));
+            }
         }
-        if (Options.SUPPORT.equals(name)) {
-            out.add(new Row(null, 2));
-        } else {
-            out.add(new Row(null, 1));
+        for (Options.Option o : Pages.options(name)) {
+            out.add(new Row(o, 0));
+        }
+        addButtons(out, name, false);
+        if (Pages.resets(name)) {
+            out.add(new Row(null, Pages.RECOMMENDED));
         }
         return out;
+    }
+
+    private static void addButtons(List<Row> out, String name, boolean first) {
+        for (Pages.Button b : Pages.buttons(name, first)) {
+            if (!"-".equals(saidOf("button." + b.id))) {
+                out.add(new Row(b));
+            }
+        }
     }
 
     /**
      * A frame's input: the pointer at (u, v) on the picture (0..1 from its top left) when `hover`, its trigger `press`
      * (held), and the stick and buttons pressed this frame (`nav`). Returns REDRAW, SETTINGS_CHANGED, CLOSE and CLICK
-     * bits.
+     * bits; 1.0.1: above them (<< 8) the number of a button for the game's side (Pages.BUTTONS), 0 none.
      */
     public static int input(float u, float v, boolean hover, boolean press, int nav) {
         try {
@@ -356,6 +534,9 @@ public final class InGameOptions {
         if (setup >= 0) {
             return handleSetup(u, v, hover, press, nav);
         }
+        if (openList != null) {
+            return handleList(u, v, hover, press, nav);
+        }
         int out = 0;
         List<Row> rows = rows();
         // the pointer: what it is over (the row under it is the chosen one)
@@ -371,7 +552,7 @@ public final class InGameOptions {
                     } else if (h.kind == 2 || h.kind == 3 || h.kind == 6) {
                         zone = h.kind;
                     }
-                    if (h.kind >= 1 && h.kind <= 3 && h.index != row) {
+                    if (h.kind >= 1 && h.kind <= 3 && h.index != row && h.index < rows.size()) {
                         row = h.index;
                         out |= REDRAW | CLICK;
                     }
@@ -403,9 +584,11 @@ public final class InGameOptions {
                     break;
                 case 4:
                     scroll = Math.max(0, scroll - (onTextPage() ? 3 : 1));
+                    row = onTextPage() ? row : Math.min(row, scroll + shownRows() - 1);  // (the chosen row comes along)
                     break;
                 case 5:
                     scroll += onTextPage() ? 3 : 1;
+                    row = onTextPage() ? row : Math.max(row, scroll);
                     break;
                 case 6:
                     return out | CLOSE;
@@ -414,6 +597,9 @@ public final class InGameOptions {
             }
         }
         wasPress = press;
+        if ((out >> 8) != 0) {
+            return out;  // 1.0.1: a button of the game's side: nothing else this frame
+        }
         // the sticks and buttons
         if (nav != 0) {
             out |= REDRAW | CLICK;
@@ -462,17 +648,18 @@ public final class InGameOptions {
                 }
                 return out;
             }
-            if ((nav & UP) != 0) {
-                row = Math.max(-1, row - 1);
+            if ((nav & UP) != 0 && row >= 0) {
+                row = nextRow(rows, row, -1);
             }
             if ((nav & DOWN) != 0) {
-                row = Math.min(rows.size() - 1, row + 1);
+                row = nextRow(rows, row, 1);
             }
             if ((nav & (LEFT | RIGHT)) != 0) {
                 int dir = (nav & LEFT) != 0 ? -1 : 1;
                 if (row < 0) {
                     setPage((page + tabCount() + dir) % tabCount());
-                } else if (rows.get(row).option != null) {
+                } else if (row < rows.size() && rows.get(row).option != null
+                    && !(dir < 0 && rows.get(row).option.kind == Options.Kind.LIST)) {
                     out |= activate(rows, row, dir);
                 }
             }
@@ -484,6 +671,11 @@ public final class InGameOptions {
                 }
             }
         }
+        return out | redraws();
+    }
+
+    private static int redraws() {
+        int out = 0;
         // a note's time up
         boolean showing = System.currentTimeMillis() < messageUntil;
         if (showing != messageShown || messageChanged) {
@@ -500,7 +692,8 @@ public final class InGameOptions {
     private static void setPage(int p) {
         if (p != page) {
             page = p;
-            row = 0;
+            rowsNow = null;
+            row = Math.max(0, firstRow());
             scroll = 0;
             dirty = true;
         }
@@ -511,11 +704,29 @@ public final class InGameOptions {
         if (index < 0 || index >= rows.size()) {
             return 0;
         }
-        row = index;
         Row r = rows.get(index);
+        if (r.line != null) {
+            return 0;
+        }
+        row = index;
         try {
+            if (r.button >= 10) {
+                String words = saidOf("button." + r.button);
+                if (words.startsWith("!")) {
+                    note(words.substring(1).trim());
+                    return 0;
+                }
+                Log.i(TAG, "vr options: " + r.what.label);
+                return r.button << 8 | (r.what.stays ? REDRAW : SETTINGS_CHANGED | CLOSE);
+            }
+            if (r.button == Pages.MEASURE_HERE) {
+                setupAlone = true;
+                setSetupStep(S_BODY);
+                Log.i(TAG, "vr setup: the body measured from Height and view");
+                return 0;
+            }
             if (r.button == 1) {
-                config.recommended(Options.PAGES[page]);
+                config.recommended(here().name);
                 note("This page is back to the recommended settings.");
                 changedSinceOpen = true;
                 return SETTINGS_CHANGED;
@@ -550,11 +761,16 @@ public final class InGameOptions {
                 return SETTINGS_CHANGED;
             }
             if (r.button == 6) {
+                setupAlone = false;
                 setSetupStep(S_WELCOME);
                 Log.i(TAG, "vr setup: opened from the Comfort page");
                 return 0;
             }
             Options.Option o = r.option;
+            if (o.kind == Options.Kind.LIST) {
+                openListOf(o);
+                return 0;
+            }
             if (o.kind == Options.Kind.NUMBER) {
                 config.step(o, dir);
             } else {
@@ -571,7 +787,9 @@ public final class InGameOptions {
             changedSinceOpen = true;
             Log.i(TAG, "vr options: " + o.key + " = " + config.get(o));
             if (o == Options.RESOLUTION) {
-                note("The picture is made at " + config.get(o) + "% in a moment.");  // 0.6.7: at once
+                String res = config.get(o);  // 1.0.1: "auto" = by the headset model (vr/clarity.h)
+                note("auto".equals(res) ? "The picture is made at this headset's own size in a moment."
+                    : "The picture is made at " + res + "% in a moment.");  // 0.6.7: at once
             }
             return o.store == Options.Store.VR && !Options.nextStart(o) ? SETTINGS_CHANGED : 0;
         } catch (Throwable e) {
@@ -593,8 +811,8 @@ public final class InGameOptions {
             @Override
             public void run() {
                 try {
-                    String saved = LogExport.saveAll(c);
-                    note(saved != null ? "Saved: " + saved : "The logs could not be saved to Downloads.");
+                    String said = LogExport.saveAllSaid(c);  // 1.0.1: never a silent failure: why, and where instead
+                    note(LogCopies.told(said));
                 } catch (Throwable e) {
                     note("The logs could not be saved: " + e.getMessage());
                 }
@@ -714,12 +932,24 @@ public final class InGameOptions {
             drawSetup(c);
             return;
         }
+        if (openList == null) {  // (the rows anew: the lines and buttons as the game's side has them now; the chosen one stays)
+            List<Row> before = rowsNow;
+            Row was = before != null && row >= 0 && row < before.size() ? before.get(row) : null;
+            rowsNow = makeRows();
+            for (int i = 0; was != null && i < rowsNow.size(); i++) {
+                if (rowsNow.get(i).same(was)) {
+                    row = i;
+                }
+            }
+            row = Math.min(row, rowsNow.size() - 1);
+        }
 
         // the title
         paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
         paint.setTextSize(34);
         paint.setColor(TEXT);
         c.drawText("VR options", PAD, 48, paint);
+        final float titleEnd = PAD + paint.measureText("VR options");
         paint.setTypeface(Typeface.DEFAULT);
         // the close box, top right
         RectF close = new RectF(WIDTH - PAD - 52, 12, WIDTH - PAD, 56);
@@ -734,46 +964,19 @@ public final class InGameOptions {
         paint.setColor(DIM);
         String right = "Saved at once, as in the launcher \u00b7 B or a tap of Menu closes";
         c.drawText(right, close.left - 20 - paint.measureText(right), 46, paint);
+        Context app = context();  // 1.0.1 (item 94): the version, and that it is experimental, where there is room for it
+        String is = app == null ? "" : Updater.shown(Updater.version(app));
+        if (titleEnd + 16 + paint.measureText(is) < close.left - 40 - paint.measureText(right)) {
+            c.drawText(is, titleEnd + 16, 46, paint);
+        }
         paint.setColor(ACCENT);
         c.drawRect(PAD, 62, WIDTH - PAD, 64, paint);
 
-        // the pages
-        String[] tabs = tabs();
-        float tabSize = 24, inset = 36;
-        float total = 0;
-        for (int k = 0; k < 8; k++) {  // (the type and the insets shrink until every tab fits)
-            paint.setTextSize(tabSize);
-            total = 0;
-            for (String p : tabs) {
-                total += paint.measureText(p) + inset;
-            }
-            if (total + 6 * (tabs.length - 1) <= WIDTH - 2 * PAD) {
-                break;
-            }
-            tabSize -= 1;
-            inset = Math.max(20, inset - 2);
+        if (openList != null) {
+            drawList(c);
+            return;
         }
-        float x = PAD;
-        float tabTop = TOP + 4, tabBottom = TOP + TABS_H - 6;
-        float gap = Math.max(6, (WIDTH - 2 * PAD - total) / Math.max(1, tabs.length - 1));
-        for (int i = 0; i < tabs.length; i++) {
-            String p = tabs[i];
-            float w = paint.measureText(p) + inset;
-            RectF box = new RectF(x, tabTop, x + w, tabBottom);
-            boolean on = i == page;
-            boolean chosen = row < 0 && on;
-            paint.setColor(on ? ACCENT : i == hoverTab ? Color.rgb(58, 66, 82) : PANEL);
-            c.drawRoundRect(box, 14, 14, paint);
-            if (chosen) {
-                outline(c, box, 14, TEXT);
-            }
-            paint.setColor(on ? Color.WHITE : TEXT);
-            paint.setTypeface(on ? Typeface.create(Typeface.DEFAULT, Typeface.BOLD) : Typeface.DEFAULT);
-            c.drawText(p, x + inset / 2f, tabBottom - 15, paint);
-            hits.add(new Hit(box, 0, i));
-            x += w + gap;
-        }
-        paint.setTypeface(Typeface.DEFAULT);
+        drawTabs(c);
         if (onTextPage()) {
             drawTextPage(c);
             return;
@@ -781,7 +984,7 @@ public final class InGameOptions {
 
         // the rows
         List<Row> rows = rows();
-        int visible = Math.max(1, (LIST_BOTTOM - LIST_TOP) / ROW_H);
+        int visible = shownRows();
         if (row >= 0) {
             if (row < scroll) {
                 scroll = row;
@@ -791,14 +994,14 @@ public final class InGameOptions {
         }
         scroll = Math.max(0, Math.min(scroll, Math.max(0, rows.size() - visible)));
         for (int i = scroll; i < rows.size() && i < scroll + visible; i++) {
-            float top = LIST_TOP + (i - scroll) * ROW_H;
+            float top = listTop + (i - scroll) * ROW_H;
             drawRow(c, rows.get(i), i, top);
         }
         if (scroll > 0) {
-            arrowHint(c, "\u25b2 more", LIST_TOP - 2, 4);
+            arrowHint(c, "\u25b2 more", listTop - 2, 4);
         }
         if (scroll + visible < rows.size()) {
-            arrowHint(c, "\u25bc more", LIST_BOTTOM + 2, 5);
+            arrowHint(c, "\u25bc more", LIST_BOTTOM - 6, 5);
         }
 
         // the chosen option's help
@@ -810,11 +1013,14 @@ public final class InGameOptions {
         String after = "";
         if (chosen == null) {
             help = "Choose a page with the stick (left and right) or point at it. Down goes to its options.";
+        } else if (chosen.line != null) {
+            help = "";
         } else if (chosen.button == 1) {
-            help = "Every option on this page back to the one recommended for the Quest 3 (the launcher's defaults).";
-        } else if (chosen.button == 6) {
-            help = "The short VR setup again: comfort, standing or seated, turning, your dominant hand, your body's size "
-                + "(stand tall, arms out) and the controls.";
+            help = Options.HEIGHT.equals(here().name)
+                ? "Everything on this page back to where it starts. How you play and your measured body stay as they are."
+                : "Every option on this page back to the one recommended for the Quest 3 (the launcher's defaults).";
+        } else if (chosen.button != 2 && chosen.what != null) {
+            help = chosen.what.help;
         } else if (chosen.button == 2) {
             help = "Everything to send when something goes wrong (the VR log, the last crash report and records) in one "
                 + "file: " + LogExport.where() + "/" + LogExport.ALL + ". The Files app, and a PC over USB, find it "
@@ -824,35 +1030,455 @@ public final class InGameOptions {
             help = o.help.isEmpty() ? o.label + "." : o.help;
             if (Options.nextStart(o)) {
                 after = "Takes effect the next time the game starts.";
+            } else {
+                after = saidOf("option." + o.key);  // 1.0.1 (item 84): why it shows nothing now (menu_link.h say)
             }
         }
         paint.setTextSize(23);
         paint.setColor(TEXT);
-        float y = wrap(c, help, PAD + 18, helpTop + 34, WIDTH - 2 * PAD - 36, 30, after.isEmpty() ? 4 : 3);
+        // (1.0.1: a long help a little smaller, never cut short)
+        int most = after.isEmpty() ? 4 : 3;
+        float step = 30;
+        for (float size = 22; size >= 19 && lines(paint, help, WIDTH - 2 * PAD - 36).size() > most; size--) {
+            paint.setTextSize(size);
+            step = size * 1.25f;
+            most = (int) ((HELP_H - 28 - (after.isEmpty() ? 0 : 28)) / step);
+        }
+        float y = wrap(c, help, PAD + 18, helpTop + 34, WIDTH - 2 * PAD - 36, step, most);
+        paint.setTextSize(23);
         if (!after.isEmpty()) {
             paint.setColor(AMBER);
-            c.drawText(after, PAD + 18, y, paint);
+            float room = WIDTH - 2 * PAD - 36;
+            paint.setTextSize(Math.max(18, Math.min(23, 23 * room / Math.max(1, paint.measureText(after)))));
+            c.drawText(ellipsize(after, room), PAD + 18, y, paint);
         }
 
-        // the footer: a note, or how it works
+        footer(c, "Stick: up and down to choose, left and right to change \u00b7 A: change \u00b7 Grips: pages \u00b7 "
+            + "or point and pull the trigger");
+    }
+
+    /** The bottom line: a note while it lasts, or how it works. */
+    private static void footer(Canvas c, String how) {
         paint.setTextSize(21);
         boolean note = System.currentTimeMillis() < messageUntil && !message.isEmpty();
         paint.setColor(note ? AMBER : DIM);
-        String foot = note ? message
-            : "Stick: up and down to choose, left and right to change \u00b7 A: change \u00b7 Grips: pages \u00b7 "
-                + "or point and pull the trigger";
-        c.drawText(ellipsize(foot, WIDTH - 2 * PAD), PAD, HEIGHT - 16, paint);
+        c.drawText(ellipsize(note ? message : how, WIDTH - 2 * PAD), PAD, HEIGHT - 16, paint);
+    }
+
+    /** The rows that fit under the tabs. */
+    private static int shownRows() {
+        return Math.max(1, (LIST_BOTTOM - listTop) / ROW_H);
+    }
+
+    /**
+     * The tabs, in one row while they fit in it at a size easy to read, else in two (1.0.1, item 70): each as wide as its
+     * name needs, the city's pages above the settings' where both rows then fit.
+     */
+    private static void drawTabs(Canvas c) {
+        List<Pages.Page> tabs = tabs();
+        int n = tabs.size(), firstLow = 0;
+        while (firstLow < n && tabs.get(firstLow).city) {
+            firstLow++;
+        }
+        float room = WIDTH - 2 * PAD, size = 24, inset = 36;
+        int split = n;  // the second row's first tab (n: one row)
+        for (; size > 16; size -= 1, inset = Math.max(16, inset - 3)) {
+            paint.setTextSize(size);
+            if (size >= 23 && tabsWidth(tabs, 0, n, inset) <= room) {
+                split = n;
+                break;
+            }
+            split = -1;
+            float best = Float.MAX_VALUE;
+            for (int k = 1; k < n; k++) {
+                float a = tabsWidth(tabs, 0, k, inset), b = tabsWidth(tabs, k, n, inset);
+                float off = k == firstLow ? -1 : Math.abs(a - b);
+                if (a <= room && b <= room && off < best) {
+                    best = off;
+                    split = k;
+                }
+            }
+            if (split > 0) {
+                break;
+            }
+        }
+        if (split < 0) {
+            split = (n + 1) / 2;
+        }
+        for (int r = 0; r < (split < n ? 2 : 1); r++) {
+            int from = r == 0 ? 0 : split, to = r == 0 ? split : n;
+            float x = PAD, tabTop = TOP + 4 + r * TAB_ROW, tabBottom = tabTop + 44;
+            float spare = (room - tabsWidth(tabs, from, to, inset)) / Math.max(1, to - from);
+            spare = Math.max(0, Math.min(spare, 40));  // (a short row: wider tabs, not far apart)
+            for (int i = from; i < to; i++) {
+                String p = tabs.get(i).name;
+                paint.setTypeface(Typeface.DEFAULT);
+                float w = paint.measureText(p) + inset + spare;
+                RectF box = new RectF(x, tabTop, x + w, tabBottom);
+                boolean on = i == page;
+                paint.setColor(on ? ACCENT : i == hoverTab ? Color.rgb(58, 66, 82) : PANEL);
+                c.drawRoundRect(box, 14, 14, paint);
+                if (row < 0 && on) {
+                    outline(c, box, 14, TEXT);
+                }
+                paint.setColor(on ? Color.WHITE : TEXT);
+                paint.setTypeface(on ? Typeface.create(Typeface.DEFAULT, Typeface.BOLD) : Typeface.DEFAULT);
+                c.drawText(p, box.centerX() - paint.measureText(p) / 2f, tabTop + 22 + size * 0.35f, paint);
+                if (Options.CHEATS.equals(p) && cheating()) {  // 1.0.1 (item 89h): a clear mark while any cheat is on
+                    paint.setColor(Color.rgb(255, 176, 32));
+                    c.drawCircle(box.right - 9, box.top + 9, 7, paint);
+                }
+                hits.add(new Hit(box, 0, i));
+                x += w + 6;
+            }
+        }
+        paint.setTypeface(Typeface.DEFAULT);
+        listTop = split < n ? TOP + 2 * TAB_ROW + 18 : TOP + TABS_H + 10;  // (room for "more" between the two)
+    }
+
+    // Is any cheat on? (1.0.1, item 89h)
+    private static boolean cheating() {
+        for (Options.Option o : Options.ALL_CHEATS) {
+            if (config != null && "1".equals(config.get(o))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static float tabsWidth(List<Pages.Page> tabs, int from, int to, float inset) {
+        float w = 6 * Math.max(0, to - from - 1);
+        for (int i = from; i < to; i++) {
+            w += paint.measureText(tabs.get(i).name) + inset;
+        }
+        return w;
+    }
+
+    // ---- 1.0.1 (item 82): a LIST option's entries
+
+    private static void openListOf(Options.Option o) {
+        openList = o;
+        entries = new ArrayList<>();
+        for (int i = 0; i < o.names.length; i++) {
+            entries.add(new Tables.Entry(o.values[i], o.names[i], "", "", ""));
+        }
+        listPictures = false;
+        for (Tables.Entry e : tableOf(o)) {
+            if (Tables.find(entries, e.key) == null) {
+                entries.add(e);
+            }
+            listPictures |= Tables.picture(context(), o.table, e.key) != null;
+        }
+        listLines.clear();
+        int cols = entries.size() > 9 ? 2 : 1;
+        String group = "";
+        for (int i = 0; i < entries.size(); ) {
+            String g = entries.get(i).group;
+            if (!g.equals(group)) {
+                group = g;
+                listLines.add(new int[] {-1, i});
+            }
+            boolean two = cols == 2 && i + 1 < entries.size() && entries.get(i + 1).group.equals(g);
+            listLines.add(new int[] {i, two ? i + 1 : -1});
+            i += two ? 2 : 1;
+        }
+        pick = 0;
+        String now = config.get(o);
+        for (int i = 0; i < entries.size(); i++) {
+            if (entries.get(i).key.equals(now)) {
+                pick = i;
+            }
+        }
+        listScroll = 0;
+        hoverZone = -1;
+        dirty = true;
+        Log.i(TAG, "vr options: the list of " + o.key + ": " + entries.size() + " entries");
+    }
+
+    private static void closeList() {
+        if (openList != null) {
+            openList = null;
+            dirty = true;
+        }
+    }
+
+    private static int lineOf(int entry) {
+        for (int i = 0; i < listLines.size(); i++) {
+            int[] l = listLines.get(i);
+            if (l[0] >= 0 && (l[0] == entry || l[1] == entry)) {
+                return i;
+            }
+        }
+        return 0;
+    }
+
+    private static final int LIST_FROM = TOP + 66, HEAD_H = 42, FACE_H = 84;
+
+    private static int lineHeight(int line) {
+        return listLines.get(line)[0] < 0 ? HEAD_H : listPictures ? FACE_H : ROW_H;
+    }
+
+    /** The line after the last one that fits whole, from `first`. */
+    private static int listEnd(int first) {
+        int y = LIST_FROM, i = first;
+        while (i < listLines.size() && y + lineHeight(i) <= LIST_BOTTOM) {
+            y += lineHeight(i);
+            i++;
+        }
+        while (i < listLines.size() && i > first + 1 && listLines.get(i - 1)[0] < 0) {
+            i--;  // (no group's name alone at the foot)
+        }
+        return i;
+    }
+
+    /** Up or down a line, the column kept. */
+    private static void pickMove(int dir) {
+        int at = lineOf(pick);
+        boolean second = listLines.get(at)[1] == pick;
+        for (int i = at + dir; i >= 0 && i < listLines.size(); i += dir) {
+            int[] l = listLines.get(i);
+            if (l[0] >= 0) {
+                pick = second && l[1] >= 0 ? l[1] : l[0];
+                return;
+            }
+        }
+    }
+
+    private static void pickGroup(int dir) {
+        String g = entries.get(pick).group;
+        int i = pick;
+        while (i >= 0 && i < entries.size() && entries.get(i).group.equals(g)) {
+            i += dir;
+        }
+        if (i < 0 || i >= entries.size()) {
+            pick = dir < 0 ? 0 : entries.size() - 1;
+            return;
+        }
+        g = entries.get(i).group;
+        while (i > 0 && entries.get(i - 1).group.equals(g)) {
+            i--;
+        }
+        pick = i;
+    }
+
+    private static int choosePicked() {
+        Tables.Entry e = entries.get(pick);
+        String why = whyNot(e);
+        if (!why.isEmpty()) {
+            note(why);
+            return REDRAW;
+        }
+        try {
+            config.set(openList, e.key);
+            changedSinceOpen = true;
+            dirty = true;
+            note(e.name + ": chosen.");
+            Log.i(TAG, "vr options: " + openList.key + " = " + config.get(openList));
+            return REDRAW | SETTINGS_CHANGED;
+        } catch (Throwable x) {
+            note("Could not save that: " + x.getMessage());
+            return REDRAW;
+        }
+    }
+
+    /** Why this entry cannot be chosen now: as its table says, or the game's side ("list.OPTION.KEY"); "" it can. */
+    private static String whyNot(Tables.Entry e) {
+        return e.not.isEmpty() ? saidOf("list." + openList.key + "." + e.key) : e.not;
+    }
+
+    private static int handleList(float u, float v, boolean hover, boolean press, int nav) {
+        int out = 0, zone = -1;
+        Hit over = null;
+        if (hover) {
+            for (Hit h : hits) {
+                if (h.box.contains(u * WIDTH, v * HEIGHT)) {
+                    over = h;  // (the last one drawn there: "more" lies over the entries)
+                }
+            }
+        }
+        if (over != null && over.kind == 20 && over.index != pick) {
+            pick = over.index;
+            out |= REDRAW | CLICK;
+        }
+        if (over != null && (over.kind == 6 || over.kind == 21)) {
+            zone = over.kind;
+        }
+        if (zone != hoverZone) {
+            hoverZone = zone;
+            out |= REDRAW;
+        }
+        if (press && !wasPress && over != null) {
+            out |= CLICK | REDRAW;
+            if (over.kind == 20) {
+                out |= choosePicked();
+            } else if (over.kind == 21) {
+                closeList();
+            } else if (over.kind == 6) {
+                wasPress = press;
+                return out | CLOSE;
+            } else if (over.kind == 4 || over.kind == 5) {
+                // (a screenful, the pointer's choice brought along)
+                int to = over.kind == 5 ? listEnd(listScroll) : Math.max(0, listScroll - (listEnd(listScroll) - listScroll - 1));
+                listScroll = Math.min(to, listLines.size() - 1);
+                int line = listScroll;
+                while (line + 1 < listLines.size() && listLines.get(line)[0] < 0) {
+                    line++;
+                }
+                pick = Math.max(0, listLines.get(line)[0]);
+            }
+        }
+        wasPress = press;
+        if (nav != 0 && openList != null) {
+            out |= REDRAW | CLICK;
+            if ((nav & BACK) != 0) {
+                closeList();
+                return out;
+            }
+            if ((nav & UP) != 0) {
+                pickMove(-1);
+            }
+            if ((nav & DOWN) != 0) {
+                pickMove(1);
+            }
+            if ((nav & (LEFT | RIGHT)) != 0) {
+                int[] l = listLines.get(lineOf(pick));
+                pick = (nav & RIGHT) != 0 && l[1] >= 0 ? l[1] : l[0];
+            }
+            if ((nav & (PAGE_PREV | PAGE_NEXT)) != 0) {
+                pickGroup((nav & PAGE_PREV) != 0 ? -1 : 1);
+            }
+            if ((nav & ACTIVATE) != 0) {
+                out |= choosePicked();
+            }
+        }
+        return out | redraws();
+    }
+
+    private static void drawList(Canvas c) {
+        Typeface bold = Typeface.create(Typeface.DEFAULT, Typeface.BOLD);
+        // back, the option's name, and what the game says of it
+        RectF back = new RectF(PAD, TOP + 4, PAD + 130, TOP + 50);
+        paint.setColor(hoverZone == 21 ? BLUE : Color.rgb(52, 60, 76));
+        c.drawRoundRect(back, 12, 12, paint);
+        paint.setColor(Color.WHITE);
+        paint.setTextSize(23);
+        c.drawText("\u25c0  Back", back.left + 22, back.centerY() + 8, paint);
+        hits.add(new Hit(back, 21, 0));
+        paint.setTypeface(bold);
+        paint.setTextSize(30);
+        paint.setColor(TEXT);
+        c.drawText(openList.label, back.right + 24, back.centerY() + 11, paint);
+        float titleEnd = back.right + 24 + paint.measureText(openList.label);
+        paint.setTypeface(Typeface.DEFAULT);
+        paint.setTextSize(23);
+        paint.setColor(AMBER);
+        String live = ellipsize(saidOf("list." + openList.key), WIDTH - PAD - titleEnd - 40);
+        c.drawText(live, WIDTH - PAD - paint.measureText(live), back.centerY() + 8, paint);
+
+        // the lines: the picked one always in sight, its group's name with it
+        int at = lineOf(pick);
+        if (at < listScroll) {
+            listScroll = at;
+        }
+        if (at == listScroll && at > 0 && listLines.get(at - 1)[0] < 0) {
+            listScroll = at - 1;
+        }
+        while (listEnd(listScroll) <= at) {
+            listScroll++;
+        }
+        while (listScroll > 0 && listEnd(listScroll - 1) == listLines.size()) {
+            listScroll--;  // (no empty room at the end)
+        }
+        int end = listEnd(listScroll);
+        float y = LIST_FROM;
+        String now = config.get(openList);
+        for (int i = listScroll; i < end; i++) {
+            int[] l = listLines.get(i);
+            if (l[0] < 0) {
+                paint.setTypeface(bold);
+                paint.setTextSize(23);
+                paint.setColor(Color.rgb(255, 106, 98));
+                c.drawText(entries.get(l[1]).group, PAD + 8, y + HEAD_H - 12, paint);
+                paint.setTypeface(Typeface.DEFAULT);
+            } else {
+                boolean two = listLines.get(i)[1] >= 0 || entries.size() > 9;
+                float w = two ? (WIDTH - 2 * PAD - 12) / 2f : WIDTH - 2 * PAD;
+                float down = y + lineHeight(i) - 3;
+                drawEntry(c, l[0], new RectF(PAD, y + 3, PAD + w, down), now);
+                if (l[1] >= 0) {
+                    drawEntry(c, l[1], new RectF(PAD + w + 12, y + 3, PAD + 2 * w + 12, down), now);
+                }
+            }
+            y += lineHeight(i);
+        }
+        if (listScroll > 0) {
+            arrowHint(c, "\u25b2 more", LIST_FROM - 2, 4);
+        }
+        if (end < listLines.size()) {
+            arrowHint(c, "\u25bc more", LIST_BOTTOM - 6, 5);
+        }
+
+        float helpTop = LIST_BOTTOM + 14;
+        paint.setColor(PANEL);
+        c.drawRoundRect(new RectF(PAD, helpTop, WIDTH - PAD, HEIGHT - FOOT_H - 6), 16, 16, paint);
+        Tables.Entry e = entries.get(pick);
+        String why = whyNot(e);
+        paint.setTextSize(23);
+        paint.setColor(why.isEmpty() ? TEXT : AMBER);
+        String can = e.what.isEmpty() ? "" : e.name + ": " + e.what + ".  ";
+        wrap(c, !why.isEmpty() ? why : can + (!e.about.isEmpty() ? e.about : openList.help), PAD + 18, helpTop + 34, WIDTH - 2 * PAD - 36, 30, 4);
+        footer(c, "Stick: choose \u00b7 A, or point and pull the trigger: take it \u00b7 Grips: the next group \u00b7 B: back");
+    }
+
+    private static void drawEntry(Canvas c, int index, RectF box, String now) {
+        Tables.Entry e = entries.get(index);
+        boolean on = e.key.equals(now), can = whyNot(e).isEmpty();
+        paint.setColor(on ? Color.rgb(84, 30, 36) : index == pick ? Color.rgb(40, 50, 68) : PANEL);
+        c.drawRoundRect(box, 12, 12, paint);
+        if (index == pick) {
+            outline(c, box, 12, BLUE);
+        } else if (on) {
+            outline(c, box, 12, ACCENT);
+        }
+        hits.add(new Hit(box, 20, index));
+        paint.setTypeface(on ? Typeface.create(Typeface.DEFAULT, Typeface.BOLD) : Typeface.DEFAULT);
+        paint.setTextSize(25);
+        paint.setColor(!can ? DIM : on || index == pick ? Color.WHITE : TEXT);
+        float left = box.left + 20, base = box.centerY() + 9;
+        if (listPictures) {  // his face, and under the name what he can do
+            Bitmap b = Tables.picture(context(), openList.table, e.key);
+            if (b != null) {
+                left = box.left + 104;
+                float s = box.height();
+                c.drawBitmap(b, null, new RectF(box.left + 12, box.top, box.left + 12 + s, box.top + s), paint);
+            }
+            base -= e.what.isEmpty() ? 0 : 15;
+        }
+        c.drawText(ellipsize(e.name, box.right - 66 - left), left, base, paint);
+        paint.setTypeface(Typeface.DEFAULT);
+        if (listPictures && !e.what.isEmpty()) {
+            paint.setTextSize(20);
+            paint.setColor(can ? AMBER : DIM);
+            c.drawText(ellipsize(e.what, box.right - 66 - left), left, base + 30, paint);
+        }
+        if (on) {  // a tick, drawn (no letter of a font that may miss it)
+            paint.setColor(Color.WHITE);
+            paint.setStrokeWidth(5);
+            float x = box.right - 46, y = box.centerY();
+            c.drawLine(x, y + 1, x + 9, y + 10, paint);
+            c.drawLine(x + 9, y + 10, x + 26, y - 10, paint);
+        }
     }
 
     /** A read-only page (All controls, Hints): its file's lines wrapped to the panel, scrolled. */
     private static void drawTextPage(Canvas c) {
-        List<String[]> lines = textLines(page - Options.PAGES.length);
+        List<String[]> lines = textLines(here().text);
         int visible = textVisible();
         scroll = Math.max(0, Math.min(scroll, Math.max(0, lines.size() - visible)));
         float colX = PAD + 20, inputX = PAD + 20 + 380;
         for (int i = scroll; i < lines.size() && i < scroll + visible; i++) {
             String[] l = lines.get(i);
-            float base = LIST_TOP + (i - scroll) * LINE_H + LINE_H - 9;
+            float base = listTop + (i - scroll) * LINE_H + LINE_H - 9;
             if ("t".equals(l[0])) {
                 paint.setTextSize(27);
                 paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
@@ -874,25 +1500,19 @@ public final class InGameOptions {
             }
         }
         if (scroll > 0) {
-            arrowHint(c, "\u25b2 more", LIST_TOP - 2, 4);
+            arrowHint(c, "\u25b2 more", listTop - 2, 4);
         }
         if (scroll + visible < lines.size()) {
             arrowHint(c, "\u25bc more", TEXT_BOTTOM + 2, 5);
         }
-        paint.setTextSize(21);
-        boolean note = System.currentTimeMillis() < messageUntil && !message.isEmpty();
-        paint.setColor(note ? AMBER : DIM);
-        String foot = note ? message
-            : "Stick: up and down to scroll, left and right a page \u00b7 Grips: pages \u00b7 B or Menu closes";
-        c.drawText(ellipsize(foot, WIDTH - 2 * PAD), PAD, HEIGHT - 16, paint);
+        footer(c, "Stick: up and down to scroll, left and right a page \u00b7 Grips: pages \u00b7 B or Menu closes");
     }
 
     /**
-     * The lines of read-only page `which` as drawn (each {"t", title} | {"r", action, input} | {"p", text} | {"s"} a
+     * The lines of the read-only page `file` as drawn (each {"t", title} | {"r", action, input} | {"p", text} | {"s"} a
      * space), wrapped once for the panel: "## " starts a section, "Action | Input" is a row, any other line a paragraph.
      */
-    private static List<String[]> textLines(int which) {
-        String file = TEXT_FILES[Math.max(0, Math.min(which, TEXT_FILES.length - 1))];
+    private static List<String[]> textLines(String file) {
         List<String[]> out = textLines.get(file);
         if (out != null) {
             return out;
@@ -981,16 +1601,36 @@ public final class InGameOptions {
         if (chosen) {
             outline(c, box, 12, BLUE);
         }
-        hits.add(new Hit(box, 1, index));
         paint.setTextSize(25);
         float base = top + ROW_H / 2f + 9;
+        if (r.line != null) {  // 1.0.1: live words: read, not chosen
+            paint.setColor(DIM);
+            c.drawText(r.line.label, PAD + 20, base, paint);
+            float from = PAD + 20 + Math.max(260, paint.measureText(r.line.label) + 24);
+            paint.setColor(AMBER);
+            String words = saidOf(r.line.key);
+            paint.setTextSize(Math.max(20, Math.min(25, 25 * (WIDTH - PAD - 20 - from) / Math.max(1, paint.measureText(words)))));
+            c.drawText(ellipsize(words, WIDTH - PAD - 20 - from), from, base, paint);
+            return;
+        }
+        hits.add(new Hit(box, 1, index));
+        if (r.what != null) {  // 1.0.1: a button of the table, its live words after its name
+            String words = saidOf("button." + r.button);
+            boolean can = !words.startsWith("!");
+            String text = r.what.label + (words.isEmpty() || !can ? "" : "   \u2022   " + words);
+            paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+            paint.setTextSize(Math.max(20, Math.min(25, 25 * (WIDTH - 2 * PAD - 60) / Math.max(1, paint.measureText(text)))));
+            paint.setColor(!can ? DIM : chosen ? Color.WHITE : TEXT);
+            text = ellipsize(text, WIDTH - 2 * PAD - 60);
+            c.drawText(text, (WIDTH - paint.measureText(text)) / 2f, base, paint);
+            paint.setTypeface(Typeface.DEFAULT);
+            return;
+        }
         if (r.button != 0) {
-            String text = r.button == 1 ? "Recommended settings for this page"
-                : r.button == 2 ? "Save the logs to Downloads"
+            String text = r.button == 1 ? (Options.HEIGHT.equals(here().name) ? "Reset this page" : "Recommended settings for this page")
                 : r.button == 3 ? "Recommended (the best for VR)"
                 : r.button == 4 ? "Measure again"
-                : r.button == 5 ? "Not measured (learn my reach as I play)"
-                : "Run the VR setup";
+                : "Not measured (learn my reach as I play)";
             paint.setColor(chosen ? Color.WHITE : TEXT);
             paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
             c.drawText(text, (WIDTH - paint.measureText(text)) / 2f, base, paint);
@@ -1011,6 +1651,20 @@ public final class InGameOptions {
         }
         // the value: less, the value, more
         float vr = WIDTH - PAD - 12, vl = vr - VALUE_W;
+        if (o.kind == Options.Kind.LIST) {  // 1.0.1: one box that opens the list
+            RectF open = new RectF(vl, top + 8, vr, top + ROW_H - 8);
+            paint.setColor(chosen ? BLUE : Color.rgb(52, 60, 76));
+            c.drawRoundRect(open, 10, 10, paint);
+            String value = shown(o);
+            paint.setColor(Color.WHITE);
+            paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+            paint.setTextSize(Math.max(19, Math.min(25, 25 * (VALUE_W - 76) / Math.max(1, paint.measureText(value)))));
+            c.drawText(ellipsize(value, VALUE_W - 76), open.left + 18, base, paint);
+            paint.setTypeface(Typeface.DEFAULT);
+            paint.setTextSize(22);
+            c.drawText("\u25b6", open.right - 36, open.centerY() + 8, paint);
+            return;
+        }
         RectF less = new RectF(vl, top + 8, vl + 52, top + ROW_H - 8);
         RectF more = new RectF(vr - 52, top + 8, vr, top + ROW_H - 8);
         hits.add(new Hit(less, 2, index));
@@ -1046,14 +1700,21 @@ public final class InGameOptions {
                 return o.names[i];
             }
         }
+        if (o.kind == Options.Kind.LIST) {
+            Tables.Entry e = Tables.find(tableOf(o), v);
+            return e != null ? e.name : o.names.length > 0 ? o.names[0] : v;  // (a key this version does not know: the game's own)
+        }
         return v;
     }
 
     private static void arrowHint(Canvas c, String text, float y, int kind) {
         paint.setTextSize(18);
         paint.setColor(DIM);
-        float w = paint.measureText(text);
-        c.drawText(text, (WIDTH - w) / 2f, kind == 4 ? y : y + 14, paint);
+        float w = paint.measureText(text), base = kind == 4 ? y : y + 14;
+        paint.setColor(BG | 0xff000000);  // (its own small field: an entry may reach under it)
+        c.drawRoundRect(new RectF((WIDTH - w) / 2f - 14, base - 18, (WIDTH + w) / 2f + 14, base + 6), 10, 10, paint);
+        paint.setColor(DIM);
+        c.drawText(text, (WIDTH - w) / 2f, base, paint);
         hits.add(new Hit(new RectF((WIDTH - w) / 2f - 40, y - 20, (WIDTH + w) / 2f + 40, y + 20), kind, 0));
     }
 
@@ -1231,6 +1892,9 @@ public final class InGameOptions {
     }
 
     private static int setupNext() {
+        if (setupAlone) {
+            return endAlone();
+        }
         if (setup >= S_PRACTICE) {
             return finishSetup(true);
         }
@@ -1239,7 +1903,9 @@ public final class InGameOptions {
     }
 
     private static void setupBack() {
-        if (setup > 0) {
+        if (setupAlone) {
+            endAlone();
+        } else if (setup > 0) {
             setSetupStep(setup - 1);
         }
     }
@@ -1273,8 +1939,8 @@ public final class InGameOptions {
         paint.setTypeface(bold);
         paint.setTextSize(25);
         paint.setColor(DIM);
-        c.drawText("VR setup \u00b7 step " + (setup + 1) + " of " + S_STEPS, PAD, 46, paint);
-        for (int i = 0; i < S_STEPS; i++) {
+        c.drawText(setupAlone ? "Height and view" : "VR setup \u00b7 step " + (setup + 1) + " of " + S_STEPS, PAD, 46, paint);
+        for (int i = 0; i < S_STEPS && !setupAlone; i++) {
             paint.setColor(i == setup ? ACCENT : i < setup ? TEXT : Color.rgb(60, 68, 84));
             c.drawCircle(WIDTH / 2f - (S_STEPS - 1) * 15 + i * 30, 36, i == setup ? 9 : 7, paint);
         }
@@ -1314,7 +1980,7 @@ public final class InGameOptions {
                     "Your eyes at a recentre (both sticks clicked) are his full height. Your arms are still measured."});
                 paint.setTextSize(23);
                 paint.setColor(DIM);
-                c.drawText("Later: VR options > Comfort > You play.", PAD, 640, paint);
+                c.drawText("Later: VR options > Height and view > You play.", PAD, 640, paint);
                 break;
             case S_COMFORT: {
                 paint.setTextSize(25);
@@ -1392,16 +2058,17 @@ public final class InGameOptions {
         }
         // Back and Next
         float by = HEIGHT - FOOT_H - 92;
-        if (setup > 0) {
+        if (setup > 0 && !setupAlone) {
             setupButton(c, new RectF(PAD, by, PAD + 220, by + 76), "Back", 11, false);
         }
-        String next = setup == S_WELCOME ? "Start" : setup == S_PRACTICE ? "Finish" : "Next";
+        String next = setupAlone ? "Done" : setup == S_WELCOME ? "Start" : setup == S_PRACTICE ? "Finish" : "Next";
         setupButton(c, new RectF(WIDTH - PAD - 260, by, WIDTH - PAD, by + 76), next, 10, true);
         // the footer: a note, or how it works
         paint.setTextSize(21);
         boolean note = System.currentTimeMillis() < messageUntil && !message.isEmpty();
         paint.setColor(note ? AMBER : DIM);
         String foot = note ? message
+            : setupAlone ? "Point and pull the trigger \u00b7 the stick and A work too \u00b7 B: back"
             : "Point and pull the trigger \u00b7 the stick and A work too \u00b7 B: back \u00b7 the close icon skips the rest "
                 + "(VR options > Comfort > Run the VR setup brings it back)";
         c.drawText(ellipsize(foot, WIDTH - 2 * PAD), PAD, HEIGHT - 16, paint);

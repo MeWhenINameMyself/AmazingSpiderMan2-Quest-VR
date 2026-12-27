@@ -270,7 +270,7 @@ WarpSample warp_sample(const WarpMotion& m, int eye, float x, float y, float d, 
 
 // space_warp.cpp kFs main(), step for step
 WarpSample warp_pixel(const WarpMotion& m, int eye, float frag_x, float frag_y, float w, float h, bool flipped,
-                      WarpDepth depth, void* ctx) {
+                      WarpDepth depth, void* ctx, float edges) {
     const float flip = flipped ? -1.0f : 1.0f;
     const auto at = [&](float fx, float fy) {
         const float sx = fx / w, sy = fy / h;
@@ -279,10 +279,12 @@ WarpSample warp_pixel(const WarpMotion& m, int eye, float frag_x, float frag_y, 
         return warp_sample(m, eye, x, y, d, flipped);
     };
     WarpSample c = at(frag_x, frag_y);
-    if (m.limbs > 0 && c.body <= 0.0f) {
+    const float edge = edges * (1.0f - c.depth);
+    if ((m.limbs > 0 || edges > 0.0f) && c.body <= 0.0f) {
         for (int k = 0; k < 4; k++) {
             const WarpSample e = at(frag_x + ((k & 1) != 0 ? 0.5f : -0.5f), frag_y + ((k & 2) != 0 ? 0.5f : -0.5f));
             if (e.body > c.body || (e.body > 0.0f && e.body == c.body && e.depth < c.depth)) c = e;
+            else if (edges > 0.0f && c.body <= 0.0f && e.depth < c.depth && 1.0f - e.depth > edge) c = e;
         }
     }
     return c;

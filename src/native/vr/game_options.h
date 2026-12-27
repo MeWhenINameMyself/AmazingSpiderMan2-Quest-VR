@@ -25,5 +25,13 @@ bool option_float_hook(Cpu& cpu);
 // step's camera was the eyes', whose far reach CamPlan::far_reach gives); off: every value back to the game's own. Its
 // 10 s log line: the values in force, people and cars and the farthest of each, the step's time with it on and off.
 void render_distance_step(double now, bool first_person, double step_ms);
+// 1.0.1 (item 79, a car struck): the traffic's car whose middle is nearest to `at` (world), within `within` m; its middle. False: none,
+// or not in the city. Reads only.
+bool traffic_car_near(const float at[3], float within, float middle[3]);
+
+// 1.0.1 (item 19) the Far people option (far_people; far_people.h), LIVE: once after every step of the game, on its
+// thread inside EngineGuard, after render_distance_step. Once the game has read its animation thinning, the option's
+// values are written whenever the game's differ; its 10 s line: the values in force and the step's time by mode.
+void far_people_step(double now, double step_ms);
 
 }  // namespace tvr

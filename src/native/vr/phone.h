@@ -21,6 +21,7 @@
 // The pure parts (no GL) are tested on the PC: tests/phone_test.cpp (tools/test_phone.py).
 #pragma once
 
+#include <algorithm>
 #include <vector>
 
 #include "core/mat.h"
@@ -145,6 +146,65 @@ struct PhoneSlop {
         }
     }
 };
+// 1.0.1 (item 44, the owner: the Game app's "close it" must close the game's menu, the phone Home, the game unpaused,
+// nothing stuck): the phone closing the game's menu it opened (its card's Close, or put away with it up). Start (the game's
+// toggle) once the menu stands, then B while it stays (a sub-screen goes back a level a press). Asked before the menu came
+// (the Start that opens it already sent): it waits for it until wait_until and closes it as it comes (0.6.5 went Home and
+// left that Start to open the menu over Home). Nothing under the VR menu (the Start would be swallowed and the B close the
+// VR menu), and a settle after it. Every end is told: kClosed, kNeverCame, kStayed (open after every press: said, never a
+// silent give-up).
+struct PhoneMenuCloser {
+    enum Press : int { kNone = 0, kStart = 1, kB = 2 };
+    enum End : int { kBusy = 0, kClosed = 1, kNeverCame = 2, kStayed = 3 };
+    static constexpr double kGap = 0.6, kSettle = 0.3;
+    static constexpr int kMaxB = 4;
+    int tries = -1;           // -1 idle; 0 Start next; 1.. B next
+    double at = 0, wait_until = 0;
+    bool waited = false;      // the menu was not up yet when it was asked
+    End end = kBusy;          // how the last close ended (read it on the frame it ends)
+    bool armed() const { return tries >= 0; }
+    void arm(double now, double delay, double wait_till) {
+        if (tries >= 0) return;  // (already closing: a second Close is the same close)
+        tries = 0;
+        at = now + delay;
+        wait_until = wait_till;
+        waited = false;
+        end = kBusy;
+    }
+    void cancel() { tries = -1; }
+    // a frame: what the game gets pressed now (a 0.1 s press). blocked: the VR menu is up.
+    Press step(bool menus, bool blocked, double now) {
+        end = kBusy;
+        if (tries < 0) return kNone;
+        if (blocked) {
+            at = std::max(at, now + kSettle);
+            return kNone;
+        }
+        if (!menus) {
+            if (tries == 0 && now < wait_until) {  // not come yet
+                waited = true;
+                return kNone;
+            }
+            end = tries == 0 ? kNeverCame : kClosed;
+            tries = -1;
+            return kNone;
+        }
+        if (tries == 0 && waited) {  // it came after the ask: let it stand a moment (an opening menu takes no Start)
+            waited = false;
+            at = std::max(at, now + kSettle);
+        }
+        if (now < at) return kNone;
+        if (tries > kMaxB) {
+            end = kStayed;
+            tries = -1;
+            return kNone;
+        }
+        const Press p = tries == 0 ? kStart : kB;
+        tries++;
+        at = now + kGap;
+        return p;
+    }
+};
 
 // 0.6.5 its two cameras. The back lens looks out of its back (the phone's -z), the front one (the selfie lens) out of
 // the top of its glass (+z); both upright with the phone (their up its +y). A lens's pose is a view: it looks along its
@@ -218,6 +278,16 @@ public:
         bool flip_x = false, flip_y = false;
         int eye = 0;           // 0.6.10: 0 the left, 1 the right (for the count)
         bool ask = false;      // ... whether his hand hides some of it, counted this time (Hidden)
+        // 1.0.1 (item 23, phone_map.h) the Map app: the city map under the screen's picture where it is clear (its box),
+        // all in map px: the view (the box's centre, picture px a map px, the slider 0..1), him (his place, his way: 0, 0
+        // none), the game's target, a crime's place (its age in seconds, < 0 none)
+        bool map = false;
+        float map_view[4] = {};
+        bool map_me = false;
+        float map_me_at[4] = {};
+        bool map_target = false;
+        float map_target_at[2] = {};
+        float map_crime[3] = {0, 0, -1};
     };
     // 0.6.10: each eye's looks at the phone in his hand, those with a part of it behind his hand (or whatever the game drew
     // nearer), and those with all of it behind.
@@ -235,6 +305,9 @@ public:
     bool read_photo(unsigned fbo, const PhoneCrop& crop, bool flip_x, bool flip_y, std::vector<unsigned char>& out);
     // The camera's picture is no longer of now (another lens, the Camera app left): until set_camera again, none.
     void forget_camera() { m_cam_valid = false; }
+    // 1.0.1 (item 23) the city map (RGB, w x h, the top row first), kept with its mips (made once; again after reset).
+    bool set_map(const unsigned char* rgb, int w, int h);
+    bool has_map() const { return m_map_tex != 0; }
     // 0.6.9 (selfie_live) the world behind him for the live selfie: all of `fbo`'s colour (`w` x `h`: a frame of the game
     // drawn from the lens without him, upright as GL keeps it) kept kPhoneBackSize square, its mips made (the top one its
     // mean colour). False: not taken (no GL).
@@ -280,6 +353,8 @@ private:
     bool m_back_valid = false, m_compose_failed = false;
     long m_composes = 0;
     unsigned m_screen_tex = 0, m_cam_tex = 0, m_cam_fbo = 0, m_photo_tex = 0, m_photo_fbo = 0;
+    unsigned m_map_tex = 0;  // 1.0.1 (item 23)
+
     int m_screen_w = 0, m_screen_h = 0;
     bool m_cam_valid = false;
     int m_count = 0;           // vertices in the buffer

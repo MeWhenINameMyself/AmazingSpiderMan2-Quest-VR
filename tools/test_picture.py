@@ -38,14 +38,15 @@ def body(text, head):
 def wiring():
     bad = []
     java = (ROOT / "src/java/io/github/moistman42069/tasm2revr/vr/Options.java").read_text(encoding="utf8")
-    for key, default in (("anisotropy", "4"), ("layer_filter", "1")):
+    # (1.0.1: the Sharpening always; sharp in a turn; item 54 R3, on purpose: the Texture sharpness Auto by headset)
+    for key, default in (("anisotropy", "auto"), ("layer_filter", "0"), ("turn_sharp", "1")):
         m = re.search(r'static final Option (\w+) = new Option\(PERFORMANCE, "%s", "[^"]+",\s*"([^"]|"\s*\+\s*")*",'
                       r'\s*Store\.VR, "(\w+)"' % key, java, re.S)
         if not m or m.group(3) != default:
             bad.append("Options.java: no Performance option %s, default %s" % (key, default))
-    if not re.search(r'"anisotropy".*?new String\[\] \{"Off", "2x", "4x", "8x", "16x"\}, new String\[\] \{"1", "2", "4", "8", '
-                     r'"16"\}', java, re.S):
-        bad.append("Options.java: Texture sharpness is not Off, 2x, 4x, 8x, 16x")
+    if not re.search(r'"anisotropy".*?new String\[\] \{"Auto \(by headset\)", "Off", "2x", "4x", "8x", "16x"\},\s*'
+                     r'new String\[\] \{"auto", "1", "2", "4", "8", "16"\}', java, re.S):
+        bad.append("Options.java: Texture sharpness is not Auto (by headset), Off, 2x, 4x, 8x, 16x")
     nxt = body(java, "static boolean nextStart(Option o) {")
     if "o != ANISOTROPY" not in nxt or "o != LAYER_FILTER" not in nxt:
         bad.append("Options.java nextStart: the two do not change at once")
@@ -55,17 +56,19 @@ def wiring():
     if not re.search(r'"sharpen", "Sharpening",.*?Store\.VR, "2",', java, re.S):
         bad.append("Options.java: the Sharpening's default for new players is not Quality")
     head = (ROOT / "src/native/vr/settings.h").read_text(encoding="utf8")
-    for want in ("int anisotropy = 4;", "bool layer_filter = true;", "int sharpen = 2;"):
+    for want in ("int anisotropy = 4;", "bool layer_filter = false;", "bool turn_sharp = true;", "int sharpen = 2;"):
         if want not in head:
             bad.append("settings.h: no " + want)
     read = (ROOT / "src/native/vr/settings.cpp").read_text(encoding="utf8")
-    for want in ('i("anisotropy", s.anisotropy, 1, 16);', 'b("layer_filter", s.layer_filter);'):
+    for want in ('i("anisotropy", s.anisotropy, 1, 16);', 'b("layer_filter", s.layer_filter);', 'b("turn_sharp", s.turn_sharp);'):
         if want not in read:
             bad.append("settings.cpp: no " + want)
     cpp = (ROOT / "src/native/vr/tasm2vr.cpp").read_text(encoding="utf8")
     rel = body(cpp, "\nvoid reload_settings() {")
     if "g_headset->set_layer_filter(g_settings.layer_filter)" not in rel or "glx::set_anisotropy(g_settings.anisotropy);" not in rel:
         bad.append("tasm2vr.cpp reload_settings: the two are not taken at once")
+    if "g_spare.sharp = g_settings.turn_sharp;" not in body(cpp, "\nvoid step_spare(const quest::FrameInfo& fi) {"):
+        bad.append("tasm2vr.cpp step_spare: the option turn_sharp does not reach the view (1.0.1)")
     start = body(cpp, "\nbool start_headset(JNIEnv* env) {")
     for want in ("xs.layer_filter = g_settings.layer_filter;", "glx::set_anisotropy(g_settings.anisotropy);",
                  'log_picture_now("as the game starts");'):

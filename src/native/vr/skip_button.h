@@ -90,4 +90,21 @@ private:
     float m_alpha = 0;
 };
 
+// 1.0.1 (item 4, review75's first LOW): the game's Skip shown where the port sees no cutscene at all (none around him, on the
+// screen, waiting to go round him, or in its gap: an FMV shown as a menu screen, say) was left at alpha 0 by the button above
+// (invisible, though its touch worked). Now it is drawn as the game draws it once it has been offered there kOutside s on end;
+// the first moments stay hidden, so no cutscene's opening black ever flashes it (the port counts a cutscene within frames).
+struct SkipOutside {
+    static constexpr double kOutside = 1.0;
+    double since = -1;
+    float alpha(bool any_cutscene, bool offered, double now) {
+        if (any_cutscene || !offered) {
+            since = -1;
+            return 0.0f;
+        }
+        if (since < 0) since = now;
+        return now - since >= kOutside ? 1.0f : 0.0f;
+    }
+};
+
 }  // namespace tvr

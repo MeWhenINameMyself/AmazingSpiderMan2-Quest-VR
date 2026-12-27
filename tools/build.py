@@ -28,9 +28,9 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-# RedMemories' TASM2 Revived 1.10 (0.6.5; 1.9.1 until then: D:/Downloads/TASM2Revived.apk). Its runtime is pinned by
+# RedMemories' TASM2 Revived 1.12 (1.0.1; 1.10 from 0.6.5 on: D:/Downloads/revived-1.10). Its runtime is pinned by
 # notes/runtime.sha256 and src/native/core/host_offsets.h (tools/gen_host.py).
-BASE_APK = Path(os.environ.get("TASM2_BASE_APK", "D:/Downloads/revived-1.10/TASM2Revived.apk"))
+BASE_APK = Path(os.environ.get("TASM2_BASE_APK", "D:/Downloads/revived-1.12/TASM2Revived.apk"))
 BASE_SHA256 = None  # filled from notes/base_apk.sha256 when present (checked, not required)
 JDK = Path("C:/RACQuest/toolchain/jdk17")
 SDK = Path("C:/SM2Quest/toolchain/android")
@@ -382,6 +382,13 @@ NATIVE_SOURCES = [
     "src/native/vr/tasm2vr.cpp",
     "src/native/vr/vr_menu.cpp",
     "src/native/vr/game_events.cpp",
+    "src/native/vr/enemy_hurt.cpp",
+    "src/native/vr/people_hold.cpp",
+    "src/native/vr/cheats.cpp",
+    "src/native/vr/spawn.cpp",
+    "src/native/vr/trophies.cpp",
+    "src/native/vr/house_count.cpp",
+    "src/native/vr/props.cpp",
     "src/native/vr/game_options.cpp",
     "src/native/vr/settings.cpp",
     "src/native/vr/motion.cpp",
@@ -394,9 +401,14 @@ NATIVE_SOURCES = [
     "src/native/vr/space_warp.cpp",
     "src/native/vr/space_warp_math.cpp",
     "src/native/vr/phone.cpp",
+    "src/native/vr/mask_view.cpp",
     "src/native/vr/spidey_sense.cpp",
     "src/native/vr/swing_drive.cpp",
     "src/native/vr/climb.cpp",
+    "src/native/vr/suits.cpp",
+    "src/native/vr/recorder.cpp",
+    "src/native/vr/mods.cpp",
+    "src/native/vr/characters.cpp",
     "src/native/game/guest.cpp",
     "src/native/xr/xr_openxr.cpp",
 ]
@@ -502,7 +514,10 @@ def patch_runtime():
 
 # ---------------------------------------------------------------- 5. the APK
 
-TEXT_ASSETS = ["whats_new.txt", "credits.txt", "controls.txt", "hints.txt", "third_party_notices.txt"]
+TEXT_ASSETS = ["whats_new.txt", "credits.txt", "controls.txt", "hints.txt", "third_party_notices.txt", "suits.txt",
+               "pictures.txt"]
+ROSTER = "roster"  # assets/roster: characters.txt (the one list), cNN.bin, *.pic: read by vr/characters.cpp and the menus
+PICTURES = ["roster/icons", "suit_icons"]  # KEY.png of characters.txt and suits.txt (tools/test_menu_pages.py: one for each)
 # The game's data files, as GameFiles.java and RedMemories' SetupActivity know them.
 PATCH_OBB = "assets/obb/patch.obb"
 GAME_DATA = ["assets/obb/main.obb", PATCH_OBB, "assets/obb/hd_textures.pak"]
@@ -590,6 +605,16 @@ def assemble(base_apk, dex3, libs, ver_name):
             if p.is_file():
                 zi = zipfile.ZipInfo(f"assets/vr/{name}", date_time=(2026, 1, 1, 0, 0, 0))
                 zi.compress_type = zipfile.ZIP_DEFLATED
+                out.writestr(zi, p.read_bytes())
+        for p in sorted((ROOT / "assets" / ROSTER).glob("*")):  # 1.0.1 (item 62): the characters, in both APKs
+            if p.suffix in (".bin", ".pic", ".txt"):
+                zi = zipfile.ZipInfo(f"assets/vr/{ROSTER}/{p.name}", date_time=(2026, 1, 1, 0, 0, 0))
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                out.writestr(zi, p.read_bytes())
+        for folder in PICTURES:  # 1.0.1: the lists' small faces (Tables.picture), in both APKs
+            for p in sorted((ROOT / "assets" / folder).glob("*.png")):
+                zi = zipfile.ZipInfo(f"assets/vr/{folder}/{p.name}", date_time=(2026, 1, 1, 0, 0, 0))
+                zi.compress_type = zipfile.ZIP_STORED  # (a PNG is packed already)
                 out.writestr(zi, p.read_bytes())
         # what the launcher checks the headset's copies by: the sizes and CRC-32s as just written
         zi = zipfile.ZipInfo(GAME_DATA_LIST, date_time=(2026, 1, 1, 0, 0, 0))

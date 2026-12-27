@@ -11,9 +11,14 @@
 #include "core/crash.h"
 #include "core/log.h"
 #include "vr/climb_physics.h"
+#include "vr/crime_waypoint.h"
 #include "vr/game_events.h"
 #include "vr/pad_asks.h"
 #include "vr/player.h"
+#include "vr/steady_view.h"  // 1.0.1 (item 96)
+#include "vr/swing_drive.h"  // 1.0.1 (item 76: the world's ray)
+#include "vr/view_place.h"   // 1.0.1 (item 76)
+#include "vr/web_line_life.h"
 
 namespace tvr {
 namespace {
@@ -92,6 +97,9 @@ long g_wrote_frame = -1;
 // to tell its yaw), and the HUD panel in the world as that basis puts the room (the markers)
 float g_basis[3][3] = {};
 bool g_basis_valid = false;
+bool g_place_on = false;       // 1.0.1 (item 76): third person, the player's own place of the camera: its way from the game's
+float g_place_way[3] = {};     // ... (world, game units), and how much of it is free
+CameraRoom g_place_room;
 long g_basis_frame = -1000;  // (held for half a second at most: never from an earlier cutscene)
 bool g_cine_now = false;  // the last build hung at the game's camera (a cutscene around him; 0.6.5 a far shot)
 CamPlan::Hud g_hud_mapped;
@@ -133,6 +141,9 @@ constexpr std::uint32_t kPlayerIcons = 0x61c;      // his four spider-sense icon
 constexpr std::uint32_t kNodeVisible = 0x8;        // node+0xf4 bit 3: setVisible (0x745f50)
 std::uint32_t g_icons_hidden[4] = {};
 std::uint32_t g_arrow_hidden = 0;
+ArrowTurn g_arrow_turn;  // 1.0.1 (item 23d, crime_waypoint.h)
+int g_arrow_crime = minimap::kNoId;
+long g_arrow_crime_frame = -10, g_arrow_turned = 0;
 std::uint32_t g_web_nodes[64] = {};  // 0.6.10: the nodes of the game's web lines (hide_web_models)
 int g_web_node_count = 0;
 void hide_web_models();
@@ -238,6 +249,36 @@ const float* head_for_eyes(const float raw[3], float scale) {
 // 0.6.5 what the view holds back of a jump of his (CamPlan.ease_jumps; world, game units)
 ViewEase g_view_ease;
 quest::Vec3 g_ease_now;
+// 1.0.1 (item 96): the view held over his place (steady_view.h)
+SteadyView g_steady_view;
+SteadyView::Out g_steady_now;
+float g_steady_head[3] = {};
+SteadyTale g_steady_tale;
+long g_steady_frame = -1;
+float g_steady_was = 0, g_steady_over = 0;  // last frame's part, and the eyes' height over his place then (m)
+void steady_told(const HeadFix& head, const float eyes[3], float dt);
+
+// (the first build of a frame: once a frame)
+void steady_told(const HeadFix& head, const float eyes[3], float dt) {
+    if (g_steady_frame == g_frame) return;
+    g_steady_frame = g_frame;
+    const float part = g_steady_now.part, sc = std::max(g_plan.scale, 1e-3f);
+    const float* u = g_plan.world_up;
+    float over = 0, off = 0, flat = 0;
+    for (int i = 0; i < 3; i++) over += (eyes[i] - head.player[i]) * u[i] / sc, off += (head.pos[i] - eyes[i]) * u[i] / sc;
+    for (int i = 0; i < 3; i++) {
+        const float d = (head.pos[i] - eyes[i]) / sc - off * u[i];
+        flat += d * d;
+    }
+    if (part > 0 && g_steady_was <= 0) g_steady_tale.begins++;
+    if (part >= 1 && std::isfinite(over + off + flat)) {
+        g_steady_tale.held_s += dt;
+        g_steady_tale.down = std::max(g_steady_tale.down, -off), g_steady_tale.up = std::max(g_steady_tale.up, off);
+        g_steady_tale.level = std::max(g_steady_tale.level, std::sqrt(flat));
+        if (g_steady_was >= 1 && dt > 1e-3f) g_steady_tale.jolt = std::max(g_steady_tale.jolt, std::fabs(over - g_steady_over) / dt);
+    }
+    g_steady_was = part, g_steady_over = over;
+}
 
 const float* steady_head(const float raw[3], float scale) {
     if (g_pending && g_pending_frame != g_frame) {
@@ -373,6 +414,25 @@ bool game_camera_basis(const float pos[3], const float target[3], const float up
     r[1] = mirror * (f[2] * u[0] - f[0] * u[2]);
     r[2] = mirror * (f[0] * u[1] - f[1] * u[0]);
     return std::isfinite(r[0] + r[1] + r[2] + u[0] + u[1] + u[2] + f[0] + f[1] + f[2]);
+}
+
+// 1.0.1 (item 76): the world's own ray (the one the webs use) from the game's camera, which stands free, along the way to the
+// player's; the next step's view is as far along as that leaves. In the game's update, where the webs' and the climb's are cast.
+void engine_camera_room_step() {
+    if (!g_place_on || !g_plan.at_game_camera) {
+        g_place_room.part = 1;
+        return;
+    }
+    const float scale = std::max(1.0f, g_plan.scale);
+    const float way = std::sqrt(g_place_way[0] * g_place_way[0] + g_place_way[1] * g_place_way[1] + g_place_way[2] * g_place_way[2]);
+    float met = -1;
+    if (way > 1e-2f * scale) {
+        const float past = 1.0f + CameraRoom::kFromWall * scale / way;
+        float to[3], at[3];
+        for (int i = 0; i < 3; i++) to[i] = g_game_in.pos[i] + g_place_way[i] * past;
+        if (swing_drive_world_ray(g_game_in.pos, to, at) == 1) met = dist3(g_game_in.pos, at) / scale;
+    }
+    g_place_room.step(met, way / scale, g_plan.frame_dt);
 }
 
 void engine_camera_plan(const CamPlan& plan, long frame) {
@@ -532,12 +592,22 @@ bool build_inputs(std::uint32_t node, std::uint32_t site) {
         const auto map = [&](const float v[3], float out[3]) {
             for (int i = 0; i < 3; i++) out[i] = v[0] * r[i] + v[1] * u[i] - v[2] * f[i];
         };
+        {  // 1.0.1 (item 76): the player's own third-person camera, from where the game's is this step
+            const CameraPlace p = camera_place(g_plan.cam_back_cm, g_plan.cam_up_cm,
+                                               dist3(g_game_in.pos, g_game_in.target) / std::max(1.0f, g_plan.scale));
+            g_place_on = g_plan.at_game_camera && p.any();
+            for (int i = 0; i < 3; i++) {
+                g_place_way[i] = (g_plan.world_up[i] * p.up - f[i] * p.back) * g_plan.scale;
+                if (!std::isfinite(g_place_way[i])) g_place_on = false;
+            }
+        }
         float off[3];
         map(g_plan.room_forward, view_f);
         map(g_plan.room_up, view_u);
         map(g_plan.room_offset, off);
         for (int i = 0; i < 3; i++) {
             mine.pos[i] = g_game_in.pos[i] + off[i] * g_plan.scale;
+            if (g_plan.at_game_camera && g_place_on) mine.pos[i] += g_place_way[i] * g_place_room.part;  // 1.0.1 (item 76)
             mine.target[i] = mine.pos[i] + view_f[i] * g_plan.scale;
             mine.up[i] = view_u[i];
         }
@@ -558,7 +628,15 @@ bool build_inputs(std::uint32_t node, std::uint32_t site) {
         // (his own body stays at his joint: only the eyes lag a jump of it)
         g_ease_now = g_view_ease.step(g_frame, g_plan.ease_jumps, {head.pos[0], head.pos[1], head.pos[2]},
                                       {head.player[0], head.player[1], head.player[2]}, g_plan.scale, g_plan.frame_dt);
-        const float ease[3] = {g_ease_now.x, g_ease_now.y, g_ease_now.z};
+        // 1.0.1 (item 96): in a fight, and on his feet, over his place at his calm height: his body comes under the eyes (the IK)
+        g_steady_now = g_steady_view.step({g_frame, g_plan.frame_dt, g_plan.scale, g_plan.steady, g_plan.steady_calm,
+                                           {head.pos[0], head.pos[1], head.pos[2]}, {head.player[0], head.player[1], head.player[2]},
+                                           {g_plan.world_up[0], g_plan.world_up[1], g_plan.world_up[2]}, {steady[0], steady[1], steady[2]}});
+        g_steady_head[0] = g_steady_now.head.x, g_steady_head[1] = g_steady_now.head.y, g_steady_head[2] = g_steady_now.head.z;
+        steady = g_steady_head;
+        steady_told(head, steady, g_plan.frame_dt);
+        const float loose = 1.0f - g_steady_now.part;
+        const float ease[3] = {g_ease_now.x * loose, g_ease_now.y * loose, g_ease_now.z * loose};
         for (int i = 0; i < 3; i++) {
             mine.pos[i] = steady[i] + ease[i] + g_plan.offset[i];
             mine.target[i] = mine.pos[i] + g_plan.forward[i] * g_plan.scale;
@@ -610,6 +688,7 @@ bool build_inputs(std::uint32_t node, std::uint32_t site) {
         // (his head was not read: the eye stands for it; his position as the game has it, where it can be read)
         std::memcpy(g_owned.head, mine.pos, 12);
         std::memcpy(g_owned.raw_head, mine.pos, 12);
+        g_owned.steady = 0;
         std::memcpy(g_owned.root, mine.pos, 12);
         std::uint32_t player = 0;
         if (!(rd(kPlayerGlobal + kGameLoadBias, &player, 4) && player != 0 && rd(player + kPlayerPos, g_owned.player, 12))) {
@@ -618,6 +697,7 @@ bool build_inputs(std::uint32_t node, std::uint32_t site) {
         return true;  // his spider-sense icons stay: the eyes are not in his head
     }
     std::memcpy(g_owned.head, steady, 12);
+    g_owned.steady = g_steady_now.part;
     std::memcpy(g_owned.raw_head, head.pos, 12);
     std::memcpy(g_owned.player, head.player, 12);
     std::memcpy(g_owned.root, head.root, 12);
@@ -824,6 +904,7 @@ bool engine_camera_occluder_hook(Cpu& cpu) {
 
 namespace {
 WebLine g_web_line[2];
+web_line_life::Lives g_web_lives[2];  // 1.0.1 (item 35) each hand's lines of the game's: how long in each state
 
 // 0.6.3: the line as it is now: W+0x310 its state, W+0x300 its hand, W+0x308 its start (his hand joint: his own web),
 // W+0x30c its end node (its place at +0x40, as the start's) or W+0x2f4 its end point
@@ -842,9 +923,28 @@ void note_web_line(std::uint32_t web) {
     if (!ok) ok = rd(web + 0x2f4, l.end, 12);
     for (float v : l.end) ok = ok && std::isfinite(v) && std::fabs(v) < 1e7f;
     if (!ok || (l.end[0] == 0 && l.end[1] == 0 && l.end[2] == 0)) return;
+    // 1.0.1 (item 35, web_line_life.h): his web only while the game shows the line (W+0x14c bit 0) and its clips run: a line
+    // stuck flying (its "start" clip stopped) or held without being his swing line (player +0x420 / +0x424) is none of his
+    {
+        std::uint32_t flags = 0, player = 0, right = 0, left = 0;
+        const bool shown = rd(web + 0x14c, &flags, 4) && (flags & 1u) != 0;
+        const bool his = rd(kPlayerGlobal + kGameLoadBias, &player, 4) && player != 0 && rd(player + 0x420, &right, 4) &&
+                         rd(player + 0x424, &left, 4) && (web == right || web == left);
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        const web_line_life::Why why = g_web_lives[port].step(web, l.state, his, shown, secs);
+        l.drawn = why == web_line_life::Why::kDrawn;
+        static web_line_life::Why s_told[2] = {web_line_life::Why::kDrawn, web_line_life::Why::kDrawn};
+        if (why != s_told[port] && !l.drawn) {
+            TVR_LOG_LIMITED(40, kInfo, "vr: 1.0.1 a web line of the game's at his %s hand is no web of his now (state %d): %s; "
+                                       "its strand is not drawn", port == 0 ? "left" : "right", l.state,
+                            web_line_life::why_text(why));
+        }
+        s_told[port] = why;
+    }
     // two lines of one hand in a step (the last one still going as the next is shot): the one that flies or holds
     const WebLine& was = g_web_line[port];
     if (was.frame == g_frame && l.state == 3 && was.state < 3) return;
+    if (was.frame == g_frame && was.drawn && !l.drawn) return;  // 1.0.1 (and a live one before one that is none of his)
     g_web_line[port] = l;
 }
 }  // namespace
@@ -852,7 +952,7 @@ void note_web_line(std::uint32_t web) {
 bool engine_camera_web_line(int hand, WebLine& out) {
     if (hand < 0 || hand > 1) return false;
     out = g_web_line[hand];
-    return out.frame >= 0 && g_frame - out.frame <= 1 && out.state >= 1;
+    return out.frame >= 0 && g_frame - out.frame <= 1 && out.state >= 1 && out.drawn;
 }
 
 // 0x2c313c, the web line's update (r0 = the web line W): W+0x300 its hand (0 his right, 1 his left), W+0x308 its
@@ -913,7 +1013,7 @@ void web_line_before(std::uint32_t web) {
     // the actor may update before him this step (his joint then a step old): the filter's prediction for this frame
     float pred[3];
     for (int i = 0; i < 3; i++) pred[i] = g_head[i] + g_head_speed[i];
-    const float* steady = g_head_valid ? pred : g_latest;
+    const float* steady = g_steady_now.part > 0.01f ? g_steady_head : g_head_valid ? pred : g_latest;  // (1.0.1, item 96: the held view's)
     float palm[3];
     const float ease[3] = {g_ease_now.x, g_ease_now.y, g_ease_now.z};
     for (int i = 0; i < 3; i++) palm[i] = steady[i] + ease[i] + g_plan.offset[i] + g_plan.web_offset[port][i];
@@ -1168,6 +1268,12 @@ bool engine_camera_marker_hook(Cpu& cpu) {
     return true;  // r0 is the out pointer, as the function returns it
 }
 
+constexpr std::uint32_t kDockSignCall = 0x5719bc;  // where 0x571930 (a dock point's sign) has 0x18c3bc return to
+bool g_dock_true = false;
+long g_dock_moved = 0;
+void engine_camera_dock_true(bool on) { g_dock_true = on; }
+long engine_camera_dock_moved() { return g_dock_moved; }
+
 // P2, 0x18c3bc: r0 the out int[2] (returned), r1 the world point, r2 / r3 the x / y margins (float bits), [sp] the
 // side's int (written only when the point is kept at an edge: 1 left, 3 right, 2 top, 0 bottom). Behind the eyes the
 // point goes to the edge its direction leaves by, as the game's own.
@@ -1194,6 +1300,17 @@ bool engine_camera_marker_edge_hook(Cpu& cpu) {
         g_stats.markers_placed++;
         return true;
     }
+    // 1.0.1 a car's sign with a press for it on its way: where the car is (the touch is two shorts, and 0 is none)
+    if (front && g_dock_true && (r[14] & ~1u) == kDockSignCall + kGameLoadBias) {
+        const auto touch = [](float v) {
+            const int i = clamp_int(std::max(-30000.0f, std::min(30000.0f, v)));
+            return i == 0 ? 1 : i;
+        };
+        write_ints(r[0], touch(x), touch(y));
+        g_stats.markers_placed++;
+        g_dock_moved++;
+        return true;
+    }
     // kept at the edge, on the line from the centre toward it
     float vx = front ? x - 0.5f * w : dx, vy = front ? y - 0.5f * h : dy;
     if (vx == 0 && vy == 0) vy = 1;  // straight behind: the bottom edge
@@ -1207,9 +1324,24 @@ bool engine_camera_marker_edge_hook(Cpu& cpu) {
     return true;
 }
 
+void engine_camera_arrow_to(int crime, long frame) {
+    g_arrow_crime = crime;
+    g_arrow_crime_frame = frame;
+}
+long engine_camera_arrow_turned() { return g_arrow_turned; }
+
 bool engine_camera_arrow_hook(Cpu& cpu) {
     const std::uint32_t* r = guest_regs(cpu);
-    if (r == nullptr || r[0] == 0 || !g_plan.own || held_camera() || g_wrote_frame != g_frame) return false;
+    if (r == nullptr || r[0] == 0) return false;
+    if (!g_plan.own || held_camera() || g_wrote_frame != g_frame) {
+        // 1.0.1 (item 23d, crime_waypoint.h): the arrow shows: for this update to the crime he chose, the game's target after the step
+        if (g_arrow_crime != minimap::kNoId && g_frame - g_arrow_crime_frame <= 1 &&
+            g_arrow_turn.turn([](std::uint32_t a, void* v, std::size_t n) { return rd(a, v, n); }, write_bytes, kGameLoadBias, r[0],
+                              g_arrow_crime)) {
+            g_arrow_turned++;
+        }
+        return false;
+    }
     std::uint8_t hidden = 0;
     if (!rd(r[0] + 0x2f1, &hidden, 1) || hidden != 0) return false;
     hidden = 1;
@@ -1236,6 +1368,7 @@ void engine_camera_after_step() {
         write_bytes(g_web_nodes[i] + 0xf4, &flags, 4);
     }
     g_web_node_count = 0;
+    g_arrow_turn.back([](std::uint32_t a, void* v, std::size_t n) { return rd(a, v, n); }, write_bytes);  // 1.0.1 (item 23d)
     if (g_arrow_hidden != 0) {
         std::uint8_t hidden = 1;
         if (rd(g_arrow_hidden + 0x2f1, &hidden, 1) && hidden == 1) {
@@ -1264,6 +1397,13 @@ void engine_camera_after_step() {
 GameCam engine_camera_game() { return g_game; }
 
 OwnedView engine_camera_owned() { return g_owned; }
+
+SteadyTale engine_camera_steady_tale() {
+    SteadyTale t = g_steady_tale;
+    t.calm = g_steady_view.calm() / 100.0f;  // (his own metres: a hundred of the game's units)
+    g_steady_tale = SteadyTale{};
+    return t;
+}
 
 CamStats engine_camera_stats() { return g_stats; }
 

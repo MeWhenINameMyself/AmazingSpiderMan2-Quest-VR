@@ -192,6 +192,50 @@ int main() {
             }
             check(changes == 1, "turns one after the other: wide all the while", changes);
         }
+        // 1.0.1 (option turn_sharp; the owner: "the picture blurs when the head moves"): as many dots a degree while he
+        // looks round as while he holds still, and no dark edge in a frame shown on time, whatever the turn
+        for (const float speed : {30.0f, 60.0f, 80.0f, 100.0f, 150.0f, 200.0f, 250.0f, 300.0f}) {
+            const float rise = speed > 250 ? 0.25f : speed > 150 ? 0.2f : 0.15f;
+            const auto yaw = [&](float at) {
+                const float a = std::clamp(at / rise, 0.0f, 1.0f);
+                return at <= rise ? speed * rise * (a * a * a - 0.5f * a * a * a * a) : speed * rise * 0.5f + speed * (at - rise);
+            };
+            int wide = 0, changes = 0;
+            float worst = 99, worst_late = 99;
+            for (int phase = 0; phase < 8; phase++) {
+                SpareView s;
+                s.sharp = true;
+                for (int i = 0; i < 40; i++) s.step(0, 0, 0, 1 / 36.0f);
+                float last = 0, before = s.across;
+                int turned = 0;
+                for (int i = 0; i < 40; i++) {
+                    const float shown = (i + phase / 8.0f) / 36.0f - 0.2f, known = std::max(0.0f, shown - 0.045f);
+                    const float foretold = yaw(known) + (yaw(known) - yaw(std::max(0.0f, known - 0.01f))) * 4.5f;
+                    s.step((foretold - last) * 36.0f, 0, 0, 1 / 36.0f);
+                    last = foretold;
+                    wide += s.across > kSpareStill ? 1 : 0;
+                    for (int k = 0; k < 4; k++) {
+                        const float left = s.across - std::fabs(yaw(std::max(0.0f, shown + k / 72.0f)) - foretold);
+                        (k < 2 ? worst : worst_late) = std::min(k < 2 ? worst : worst_late, left);
+                    }
+                    turned += s.across != before ? 1 : 0;
+                    before = s.across;
+                }
+                for (int i = 0; i < 11; i++) {  // the head at rest: sharp again in 0.3 s (0.7 s in 1.0.0)
+                    s.step(0, 0, 0, 1 / 36.0f);
+                    turned += s.across != before ? 1 : 0;
+                    before = s.across;
+                }
+                check(s.across == kSpareStill && s.down == kSpareStill, "sharp again at once after a whip", int(speed));
+                changes = std::max(changes, turned);
+            }
+            std::printf("  turn_sharp, %.0f deg/s: %d of 320 frames wide, %.1f deg to spare at the worst on time, %.1f shown "
+                        "twice as long, %d changes\n", speed, wide, worst, worst_late, changes);
+            if (speed <= 100) check(wide == 0 && changes == 0, "a look round keeps the picture sharp", int(speed), wide);
+            if (speed <= 100) check(worst_late > 0.5f, "no dark edge in it, late frames too", int(speed), int(worst_late * 100));
+            if (speed >= 150) check(wide > 0 && changes <= 2, "a whip: wide, once up and once down", int(speed), changes);
+            check(worst > 1.0f, "no dark edge on time", int(speed), int(worst * 100));
+        }
         SpareView v;
         check(v.across == kSpareMost && v.down == kSpareMost, "until the head is known: the most");
         v.step(std::nanf(""), 0, 0, 1 / 36.0f);

@@ -1,6 +1,7 @@
 # Builds tests/climb_test.cpp (climb_physics.h) and tests/climb_drive_test.cpp (climb.cpp and swing_drive.cpp against a small
 # stand-in for the game) for the PC and runs them; then looks at what tasm2vr.cpp, which no PC test builds, has to do for them.
 # Usage: python -I tools/test_climb.py     Exit 0 when every case holds.
+import os
 import re
 import subprocess
 import sys
@@ -40,11 +41,76 @@ struct JNIEnv;
 """
 
 
-def build_and_run(name, args):
+def build_and_run(name, args, env=None):
     exe = ROOT / "build/tests" / (name + ".exe")
     if subprocess.run([str(CLANG)] + BASE + args + [str(ROOT / "tests" / (name + ".cpp")), "-o", str(exe)]).returncode != 0:
         sys.exit("test_climb: the build of %s failed" % name)
-    return subprocess.run([str(exe)]).returncode == 0
+    return subprocess.run([str(exe)], env=env, stdin=subprocess.DEVNULL).returncode == 0
+
+
+def run_again(name, env):
+    return subprocess.run([str(ROOT / "build/tests" / (name + ".exe"))], env=env, stdin=subprocess.DEVNULL).returncode == 0
+
+
+# 1.0.1 (item 55 c): climb_drive_test compares every case frame by frame with the golden trace recorded on the 1.0.1 joined
+# tree before item 55's changes (the praised swing-catch-climb flow line by line); CLIMB_GOLDEN_RECORD=1 writes it anew.
+GOLDEN = ROOT / "tests/data/climb_catch_trace.txt"
+# 1.0.1 (item 55 a, option climb_from_feet_direct): GOLDEN is the option On (its default): re-recorded ON PURPOSE for the
+# ways from his feet only (G4, the older from-his-feet case, the random runs: goldens_differ_only_from_feet); GOLDEN_OFF is
+# the trace recorded on the joined tree before item 55 a, byte for byte: Off = 1.0.0's, every case, every frame.
+GOLDEN_OFF = ROOT / "tests/data/climb_catch_trace_off.txt"
+
+
+def golden_env(path=GOLDEN, direct=True):
+    env = dict(os.environ)
+    env["CLIMB_GOLDEN"] = str(path)
+    env["CLIMB_FEET_DIRECT"] = "1" if direct else "0"
+    if not direct:
+        env.pop("CLIMB_GOLDEN_RECORD", None)  # (the Off trace is never recorded again)
+    if env.get("CLIMB_GOLDEN_RECORD") == "1":
+        path.parent.mkdir(parents=True, exist_ok=True)
+    elif not path.is_file():
+        print("FAIL golden trace: %s is missing" % path)
+    return env
+
+
+def goldens_differ_only_from_feet():
+    """1.0.1 (item 55 a): the option On and Off differ ONLY where a hold takes him from his feet: G4, the older from-his-feet
+    case (the one before G1) and the random runs (the last); G1-G3 (the praised catch, the game's own, the wall run) and
+    every other case are the same line for line."""
+    if not GOLDEN.is_file() or not GOLDEN_OFF.is_file():
+        print("FAIL golden traces: missing")
+        return False
+    on = GOLDEN.read_text(encoding="utf-8").splitlines()
+    off = GOLDEN_OFF.read_text(encoding="utf-8").splitlines()
+    names = {}
+    for line in off:
+        m = re.match(r"#case (\d+) (.*?): \d+ frames", line)
+        if m:
+            names[int(m.group(1))] = m.group(2)
+    g1 = min((n for n, s in names.items() if s.startswith("G1 ")), default=-1)
+    g4 = [n for n, s in names.items() if s.startswith("G4 ")]
+    allowed = {g1 - 1, max(names) if names else -1} | set(g4)
+    bad, differ, g4_differ = [], 0, 0
+    if len(on) != len(off):
+        bad.append("On %d lines, Off %d" % (len(on), len(off)))
+    for a, b in zip(on, off):
+        if a == b:
+            continue
+        differ += 1
+        m = re.match(r"#case (\d+) ", a) or re.match(r"(\d+) ", a)
+        n = int(m.group(1)) if m else -1
+        g4_differ += 1 if n in g4 else 0
+        if n not in allowed:
+            bad.append("case %d (%s) differs: %s" % (n, names.get(n, "?"), a[:80]))
+    if g1 < 0 or not g4 or g4_differ == 0:
+        bad.append("G4 does not differ: the option changed nothing from his feet")
+    for b in bad[:6]:
+        print("FAIL golden On against Off:", b)
+    if not bad:
+        print("the golden traces On and Off: %d lines, %d differ, all from his feet (G4 %d, cases %s)" %
+              (len(on), differ, g4_differ, sorted(allowed)))
+    return not bad
 
 
 def lead_holds():
@@ -56,6 +122,11 @@ def lead_holds():
         bad.append("a hold taken does not end a web's pull off the wall, which lets go of every hold (he would fall)")
     if "g_climb_web.pulled(now);" not in text or "ask.web = g_climb_web.step(now, type >= 26 && type <= 31);" not in text:
         bad.append("a web pulled off the wall is not asked of climb.cpp as climb_physics.h WebOff has it")
+    # 1.0.1 (move87): a blow's or a warning's 8 s are no fight for hands on a wall off his feet; a snap turn is no slip
+    if "const bool fight = climb_fight(player_fighting(), in_combat(now)," not in text:
+        bad.append("a spider-sense warning makes hands that hold him on a wall let go (climb_physics.h climb_fight)")
+    if "ask.turned = now - s_turned < kClimbTurned;" not in text:
+        bad.append("a snap turn makes a hand on a wall slip (climb.h ClimbAsk.turned)")
     hands = re.search(r"\nvoid phys_web_hands\(.*?\n\}\n", text, re.S)
     if not hands or not re.search(r"other = .*climb_held\(h\);", hands.group(0)) or ".step(grip[h], other);" not in hands.group(0):
         bad.append("a grip left closed by a hold on a wall may take the other hand's web (WebGrip)")
@@ -162,7 +233,9 @@ def main():
     vr = ROOT / "src/native/vr"
     ok = build_and_run("climb_test", [])
     ok = build_and_run("climb_drive_test", ["-include", str(pc / "test_clock.h"), "-I", str(pc), str(vr / "climb.cpp"),
-                                            str(vr / "swing_drive.cpp")]) and ok
+                                            str(vr / "swing_drive.cpp")], golden_env()) and ok
+    ok = run_again("climb_drive_test", golden_env(GOLDEN_OFF, False)) and ok  # (1.0.1: Off = the joined tree's trace)
+    ok = goldens_differ_only_from_feet() and ok
     ok = lead_holds() and ok
     ok = lead_near_and_push() and ok
     ok = near_and_push_texts() and ok

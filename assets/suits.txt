@@ -1,0 +1,58 @@
+# Every suit the headset menu and the launcher can put on him: the ONE list. Nothing about a suit is written anywhere else.
+#
+# To add a suit: one more block below, [key] and then "word = value" lines. The order here is the order in the menus.
+#   key    a short word that never changes: the option "suit" keeps it, so adding, sorting or removing blocks never changes
+#          what somebody has chosen. An unknown key is his shop's suit and a line in the log.
+#   name   as shown
+#   group  the heading it stands under (blocks of one group stand together)
+#   suit   its number in the game's table: 0 to 7 the game's own eight, 8 and 9 the two Revived 1.12 brought back.
+
+[classic]
+name = The Amazing Spider-Man 2
+group = The game's suits
+suit = 0
+
+[ultimate]
+name = Ultimate Comics
+group = The game's suits
+suit = 1
+
+[symbiote]
+name = Symbiote
+group = The game's suits
+suit = 2
+
+[superior]
+name = Superior Spider-Man
+group = The game's suits
+suit = 3
+
+[scarlet]
+name = Scarlet Spider
+group = The game's suits
+suit = 4
+
+[iron]
+name = Iron Spider
+group = The game's suits
+suit = 5
+
+[future]
+name = Future Foundation
+group = The game's suits
+suit = 6
+
+[endsoftheearth]
+name = Ends of the Earth
+group = The game's suits
+suit = 7
+
+[bigtime]
+name = Big Time
+group = Brought back by Revived
+suit = 8
+
+[bagman]
+name = Bombastic Bag-Man
+group = Brought back by Revived
+suit = 9

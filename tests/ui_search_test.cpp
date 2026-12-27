@@ -16,6 +16,7 @@
 #include "vr/ui_search.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -48,11 +49,17 @@ void fail(const char* what, long trial = -1) {
     if (++g_fail <= 25) std::printf("FAIL: %s%s\n", what, trial >= 0 ? (" (trial " + std::to_string(trial) + ")").c_str() : "");
 }
 
+// 1.0.1 (fight): what the searches do, counted (the work bounds of part 4): bytes read, words read inside [g_vt_lo, g_vt_hi) (the
+// trees' vtables: the is() lookups), words written one by one, prefetch hints
+long g_n_u8 = 0, g_n_vt = 0, g_n_put32 = 0, g_n_hint = 0;
+u32 g_vt_lo = 0, g_vt_hi = 0;
+
 // guest memory as vr/ui_search.h reads it (GuestMem's interface; a read or write outside the test's memory fails the test)
 struct TestMem {
     std::uint8_t* base;
     bool ok(std::uint32_t a) const { return a >= 0x10000u && a < kMemSize - 0x100u; }
     std::uint32_t u32(std::uint32_t a) const {
+        if (a >= g_vt_lo && a < g_vt_hi) g_n_vt++;
         if (a > kMemSize - 4) {
             std::printf("FAIL: the native search read 0x%x, outside the test's memory\n", a);
             std::exit(1);
@@ -62,6 +69,7 @@ struct TestMem {
         return v;
     }
     std::uint8_t u8(std::uint32_t a) const {
+        g_n_u8++;
         if (a >= kMemSize) {
             std::printf("FAIL: the native search read 0x%x, outside the test's memory\n", a);
             std::exit(1);
@@ -69,11 +77,27 @@ struct TestMem {
         return base[a];
     }
     void put32(std::uint32_t a, std::uint32_t v) const {
+        g_n_put32++;
         if (a < kHeapLo || a + 4 > kHeapHi) {
             std::printf("FAIL: the native search wrote 0x%x, outside the trees' heap\n", a);
             std::exit(1);
         }
         std::memcpy(base + a, &v, 4);
+    }
+    // 1.0.1: GuestMem's block write and prefetch hint (a hint reads nothing: only counted, and it must be a guest address)
+    void put_words(std::uint32_t a, const std::uint32_t* w, size_t n) const {
+        if (a < kHeapLo || static_cast<std::uint64_t>(a) + 4u * n > kHeapHi) {
+            std::printf("FAIL: the native search wrote 0x%x (%zu words), outside the trees' heap\n", a, n);
+            std::exit(1);
+        }
+        std::memcpy(base + a, w, 4 * n);
+    }
+    void prefetch(std::uint32_t a) const {
+        g_n_hint++;
+        if (a < 0x10000u) {
+            std::printf("FAIL: a prefetch hint at 0x%x, under the guest's memory\n", a);
+            std::exit(1);
+        }
     }
 };
 
@@ -749,6 +773,190 @@ void fuzz_eval_is(std::mt19937& rng) {
     if (answered < total / 20) fail("fuzz: too few answered to mean anything");
 }
 
+// ---- 1.0.1 (fight): 0.6.11's search and commit, VERBATIM from 1.0.0's vr/ui_search.h (the reference the new one must equal)
+namespace old611 {
+
+template <class M>
+void commit(const M& m, std::uint32_t self, const Scratch& s) {
+    for (size_t k = 0; k < s.q.size(); k++)
+        m.put32(s.q_data + 8u * static_cast<std::uint32_t>(s.q_size0) + 4u * static_cast<std::uint32_t>(k), s.q[k]);
+    for (size_t k = 0; k < s.lv.size(); k++)
+        m.put32(s.lv_data + 4u * static_cast<std::uint32_t>(s.lv_size0) + 4u * static_cast<std::uint32_t>(k), s.lv[k]);
+    if (!s.q.empty()) m.put32(self + kQueue + 4, static_cast<std::uint32_t>(s.q_size0) + static_cast<std::uint32_t>(s.q.size() / 2));
+    if (!s.lv.empty()) m.put32(self + kLevels + 4, static_cast<std::uint32_t>(s.lv_size0) + static_cast<std::uint32_t>(s.lv.size()));
+}
+
+// 0xf3d8c4(self, level) natively. `commit_now`: write the game's arrays when answered (else a dry run: nothing written;
+// commit() later writes them).
+template <class M>
+Result search(const M& m, std::uint32_t self, std::uint32_t level, Scratch& s, bool commit_now) {
+    Result res;
+    if (!m.ok(self) || !m.ok(self + 0x24)) return res;
+    const std::uint32_t lv_data = m.u32(self + kLevels), q_data = m.u32(self + kQueue);
+    const std::int32_t lv_size0 = static_cast<std::int32_t>(m.u32(self + kLevels + 4));
+    const std::int32_t lv_cap = static_cast<std::int32_t>(m.u32(self + kLevels + 8));
+    const std::int32_t q_size0 = static_cast<std::int32_t>(m.u32(self + kQueue + 4));
+    const std::int32_t q_cap = static_cast<std::int32_t>(m.u32(self + kQueue + 8));
+    if (!m.ok(lv_data) || !m.ok(q_data) || lv_size0 < 1 || q_size0 < 0 || lv_size0 > lv_cap || q_size0 > q_cap ||
+        lv_cap > static_cast<std::int32_t>(kMostEntries) || q_cap > static_cast<std::int32_t>(kMostEntries) ||
+        static_cast<std::int32_t>(level) < 0 || static_cast<std::int32_t>(level) >= lv_size0 ||
+        !m.ok(lv_data + 4u * static_cast<std::uint32_t>(lv_cap)) || !m.ok(q_data + 8u * static_cast<std::uint32_t>(q_cap)))
+        return res;
+    s.q.clear();
+    s.lv.clear();
+    s.n_unproven = 0;
+    s.q_data = q_data;
+    s.lv_data = lv_data;
+    s.q_size0 = q_size0;
+    s.lv_size0 = lv_size0;
+    s.q_cap = q_cap;
+    s.lv_cap = lv_cap;
+    std::int32_t lv_size = lv_size0, q_size = q_size0;
+    const auto lv_at = [&](std::int32_t i) -> std::uint32_t {
+        return i < lv_size0 ? m.u32(lv_data + 4u * static_cast<std::uint32_t>(i)) : s.lv[static_cast<size_t>(i - lv_size0)];
+    };
+    const auto q_word = [&](std::int32_t i, std::uint32_t k) -> std::uint32_t {
+        return i < q_size0 ? m.u32(q_data + 8u * static_cast<std::uint32_t>(i) + 4u * k)
+                           : s.q[static_cast<size_t>(i - q_size0) * 2u + k];
+    };
+    std::uint32_t found = 0;
+    bool answered = false;
+    for (std::int32_t L = static_cast<std::int32_t>(level); !answered; L++) {
+        res.levels++;
+        const std::int32_t start = static_cast<std::int32_t>(lv_at(L));
+        const std::int32_t end = L + 1 < lv_size ? static_cast<std::int32_t>(lv_at(L + 1)) : q_size;
+        if (lv_size + 1 > lv_cap) {  // 0xf3d804 would grow the levels
+            res.outcome = kGrow;
+            return res;
+        }
+        s.lv.push_back(static_cast<std::uint32_t>(q_size));
+        lv_size++;
+        if (end > start) {
+            if (start < 0 || end > q_size) return res;  // entries the game never pushed: odd
+            std::int32_t i = start;
+            std::uint32_t path = q_word(i, 1);
+            if (path == 0) {
+                found = 0;
+                answered = true;
+                break;
+            }
+            for (;;) {
+                res.visited++;
+                const std::uint32_t node = q_word(i, 0);
+                if (!m.ok(path) || !m.ok(node)) return res;
+                // the segment: up to the first '.', else the end
+                std::uint32_t dot = path;
+                for (std::uint32_t k = 0;; k++, dot++) {
+                    if (k >= kMostChars || !m.ok(dot)) return res;
+                    const std::uint8_t c = m.u8(dot);
+                    if (c == '.' || c == 0) break;
+                }
+                const std::uint32_t seg = dot - path;
+                const std::uint32_t name = m.u32(node + kNodeName);
+                if (!m.ok(name)) return res;
+                const std::int32_t b0 = static_cast<std::int8_t>(m.u8(name));
+                std::uint32_t len, chars;
+                if (b0 == -1) {
+                    len = m.u32(name + 4) - 1u;
+                    chars = m.u32(name + 12);
+                } else {
+                    len = static_cast<std::uint32_t>(b0 - 1);
+                    chars = name + 1;
+                }
+                if (seg == len) {
+                    bool same = true;  // strncmp(chars, path, seg) == 0
+                    if (seg > 0 && !m.ok(chars)) return res;
+                    for (std::uint32_t k = 0; k < seg; k++) {
+                        const std::uint8_t x = m.u8(chars + k), y = m.u8(path + k);
+                        if (x != y) {
+                            same = false;
+                            break;
+                        }
+                        if (x == 0) break;
+                    }
+                    if (same) {
+                        if (m.u8(dot) == 0) {
+                            found = node;
+                            answered = true;
+                            break;
+                        }
+                        path = dot + 1;
+                    }
+                }
+                const std::uint32_t vt = m.u32(node);
+                if (!m.ok(vt)) return res;
+                const std::uint32_t is_fn = m.u32(vt + 8);
+                int slot = -1;
+                const int sprite = s.is.get(m, is_fn, &slot);
+                if (sprite < 0) {
+                    s.refused_fn = is_fn;
+                    s.refused_word = m.ok(is_fn) ? m.u32(is_fn) : 0;
+                    s.refused_vt = vt;
+                    res.outcome = kUnknownIs;
+                    return res;
+                }
+                if (slot >= 0) {  // a learned answer not proven yet: this search is checked against the game's own
+                    bool have = false;
+                    for (int k = 0; k < s.n_unproven; k++) have = have || s.unproven[k] == slot;
+                    if (!have && s.n_unproven < Scratch::kMostUnproven) s.unproven[s.n_unproven++] = slot;
+                }
+                if (sprite > 0) {
+                    const std::int32_t n = static_cast<std::int32_t>(m.u32(node + kNodeKidCount));
+                    if (n > 0) {
+                        if (n > q_cap - q_size) {  // the game's queue would grow
+                            res.outcome = kGrow;
+                            return res;
+                        }
+                        const std::uint32_t kids = m.u32(node + kNodeKids);
+                        if (!m.ok(kids) || !m.ok(kids + 4u * static_cast<std::uint32_t>(n))) return res;
+                        for (std::int32_t k = 0; k < n; k++) {
+                            s.q.push_back(m.u32(kids + 4u * static_cast<std::uint32_t>(k)));
+                            s.q.push_back(path);
+                        }
+                        q_size += n;
+                    }
+                }
+                i++;
+                if (i == end) break;
+                path = q_word(i, 1);
+                if (path == 0) {
+                    found = 0;
+                    answered = true;
+                    break;
+                }
+            }
+            if (answered) break;
+        }
+        // the level done: nothing pushed in it ends the search
+        if (static_cast<std::int32_t>(lv_at(lv_size - 1)) == q_size) {
+            found = 0;
+            answered = true;
+        }
+    }
+    res.outcome = kDone;
+    res.found = found;
+    res.pushed = static_cast<std::uint32_t>(s.q.size() / 2);
+    if (commit_now) old611::commit(m, self, s);
+    return res;
+}
+
+}  // namespace old611
+
+// 1.0.1 (fight): the new search's answer = 0.6.11's: the result, the entries and levels it pushed, the arrays' places, the
+// learned answers it named and the is() cache as it left it (the same input, the same cache before)
+bool same_as_611(const Result& a, const Scratch& s, const Result& b, const Scratch& o) {
+    if (a.outcome != b.outcome || a.found != b.found || a.visited != b.visited || a.pushed != b.pushed || a.levels != b.levels) return false;
+    if (s.q != o.q || s.lv != o.lv || s.q_data != o.q_data || s.lv_data != o.lv_data || s.q_size0 != o.q_size0 ||
+        s.lv_size0 != o.lv_size0 || s.q_cap != o.q_cap || s.lv_cap != o.lv_cap)
+        return false;
+    if (s.n_unproven != o.n_unproven || std::memcmp(s.unproven, o.unproven, sizeof s.unproven) != 0) return false;
+    if (s.refused_fn != o.refused_fn || s.refused_word != o.refused_word || s.refused_vt != o.refused_vt) return false;
+    const IsCache &x = s.is, &y = o.is;
+    return x.used == y.used && x.learned_n == y.learned_n && std::memcmp(x.fn, y.fn, sizeof x.fn) == 0 &&
+           std::memcmp(x.answer, y.answer, sizeof x.answer) == 0 && std::memcmp(x.learned, y.learned, sizeof x.learned) == 0 &&
+           std::memcmp(x.proven, y.proven, sizeof x.proven) == 0;
+}
+
 // ---- part 2: the search on random trees
 struct Heap {
     u32 top = kHeapLo;
@@ -962,7 +1170,10 @@ void run_trees(const IsSets& sets, std::mt19937& rng, long trials, Counts& cn, S
         after_game.assign(g_mem.begin() + kHeapLo, g_mem.begin() + kHeapLo + used);
         // the live check's comparison on the game's own result (its dry run on the input first)
         std::memcpy(&g_mem[kHeapLo], before.data(), used);
+        Scratch sc_old = sc;  // 1.0.1 (fight): 0.6.11's search on the same input and the same is() cache
+        const Result dry_old = old611::search(m, self, level, sc_old, false);
         const Result dry = search(m, self, level, sc, false);
+        if (!same_as_611(dry, sc, dry_old, sc_old)) fail("1.0.1's search is not 0.6.11's (result, entries, levels or is() state)", t);
         if (std::memcmp(&g_mem[kHeapLo], before.data(), used) != 0) fail("the dry run wrote", t);
         if (dry.outcome == kDone) {
             std::memcpy(&g_mem[kHeapLo], after_game.data(), used);
@@ -1082,6 +1293,400 @@ void check_patched(const Elf& e, const IsSets& sets, std::mt19937& rng) {
     g_clean.clear();
 }
 
+// ---- part 4 (1.0.1, fight; item 45): the fights' storm (work75/readings/pass81.md) on trees of the logged size (~5,600 entries):
+// the paths the runtime's hide_buttons asks (all misses in the Android movies) and a few that hit; 1.0.1's search against 0.6.11's
+// (a verbatim copy) and the game's own code: the same node and the same memory byte for byte, and the work it saves counted:
+//  - the path's first segment found once per path (0.6.11: per entry): its bytes read (L + 1) x (entries - 1) fewer, exactly;
+//  - the is() answers by vtable: under 1 lookup in 20 entries (0.6.11: one per entry);
+//  - the commit one block (no word-by-word writes);
+// then the time on the PC (GuestMem, as in play): 0.6.11 against 1.0.1, ns an entry, the tree packed and spread out.
+const char* const kStormPaths[] = {"btnSupport", "btnTerms", "btnTerm", "btnPrivacy", "btnexcalmatory", "Result.btnShare",
+                                   "Result2.btnShare", "Photo0.btnShare", "Shop.btnRestore", "igm.btnSocial", "Trophy.btnGGS",
+                                   "mainmenu.btnMe", "mainmenu.Events.btnEvents"};
+const char* const kHitPaths[] = {"txt_living", "mainmenu.btnPlay", "hud.mcCombo.comboCounter"};
+const char* const kHudNames[] = {"", "", "", "", "mc", "btn", "txt", "icon", "bg", "Y_icon", "A_icon", "B_icon", "X_icon", "mcHealth",
+                                 "txtScore", "Skip", "hud", "pause", "menu", "frame", "anim", "shadow", "fill", "bar", "label",
+                                 "item0", "item1", "item2", "instance12", "instance345", "Result", "Shop", "mainmenu", "igm", "Events",
+                                 "Trophy", "btnBack", "btnPlay", "btnOk", "txtTitle", "mcCombo", "comboCounter", "btnSupporx",
+                                 "btnTermz", "btnTerX", "btnPrivacZ", "mcHealthBar"};
+
+struct StormTree {
+    u32 self = 0, root = 0, top = 0;
+    long nodes = 0;
+};
+
+// a HUD-like display tree: ~40% sprites, each node under one of the last sprites made (depth like the game's movies), the names the
+// HUD and menus use (and some the storm's length with another letter); `spread`: each node in its own place over ~10 MB
+StormTree make_storm_tree(const IsSets& sets, std::mt19937& rng, int count, bool spread, int hits) {
+    Heap h;
+    StormTree st;
+    std::vector<u32> vt_yes, vt_no;
+    g_vt_lo = h.top;
+    for (int k = 0; k < 6; k++) {
+        const u32 v = h.alloc(16, 4);
+        wr32(v + 8, sets.sprite[rng() % sets.sprite.size()]);
+        vt_yes.push_back(v);
+    }
+    for (int k = 0; k < 8; k++) {
+        const u32 w = h.alloc(16, 4);
+        wr32(w + 8, sets.other[rng() % sets.other.size()]);
+        vt_no.push_back(w);
+    }
+    g_vt_hi = h.top;
+    std::vector<u32> node(static_cast<size_t>(count));
+    std::vector<int> parent(static_cast<size_t>(count), -1), sprites;
+    std::vector<std::string> name(static_cast<size_t>(count));
+    std::vector<std::vector<int>> kids(static_cast<size_t>(count));
+    for (int i = 0; i < count; i++) {
+        if (spread) h.alloc(rng() % 0xc00, 8);  // a gap
+        node[static_cast<size_t>(i)] = h.alloc(0x100, 8);
+        for (u32 k = 0; k < 0x100; k += 4) wr32(node[static_cast<size_t>(i)] + k, rng());
+        const bool sprite = i == 0 || rng() % 10 < 4;
+        if (i > 0) {
+            const size_t n = sprites.size(), back = std::min<size_t>(n, 48);
+            parent[static_cast<size_t>(i)] = sprites[n - 1 - rng() % back];
+            kids[static_cast<size_t>(parent[static_cast<size_t>(i)])].push_back(i);
+        }
+        if (sprite) sprites.push_back(i);
+        name[static_cast<size_t>(i)] = kHudNames[rng() % (sizeof kHudNames / sizeof kHudNames[0])];
+        wr32(node[static_cast<size_t>(i)], sprite ? vt_yes[rng() % vt_yes.size()] : vt_no[rng() % vt_no.size()]);
+    }
+    // the hits: a node of each hit path's last name under a chain of its first names
+    for (int k = 0; k < hits; k++) {
+        const std::string p = kHitPaths[k % (sizeof kHitPaths / sizeof kHitPaths[0])];
+        int at = sprites[rng() % sprites.size()];
+        size_t from = 0;
+        for (;;) {
+            const size_t dot = p.find('.', from);
+            const std::string part = p.substr(from, dot == std::string::npos ? std::string::npos : dot - from);
+            // a fresh node named `part` under `at` (a sprite while more parts follow)
+            const int i = static_cast<int>(node.size());
+            node.push_back(h.alloc(0x100, 8));
+            for (u32 w = 0; w < 0x100; w += 4) wr32(node.back() + w, rng());
+            wr32(node.back(), dot != std::string::npos ? vt_yes[0] : vt_no[0]);
+            name.push_back(part);
+            parent.push_back(at);
+            kids.emplace_back();
+            kids[static_cast<size_t>(at)].push_back(i);
+            if (dot == std::string::npos) break;
+            at = i;
+            from = dot + 1;
+        }
+    }
+    for (size_t i = 0; i < node.size(); i++) {
+        wr32(node[i] + kNodeName, make_name(h, name[i], rng));
+        const auto& ks = kids[i];
+        const u32 arr = h.alloc(4u * static_cast<u32>(ks.size()) + 4, 4);
+        for (size_t k = 0; k < ks.size(); k++) wr32(arr + 4u * static_cast<u32>(k), node[static_cast<size_t>(ks[k])]);
+        wr32(node[i] + kNodeKids, arr);
+        wr32(node[i] + kNodeKidCount, static_cast<u32>(ks.size()));
+    }
+    // the finder as the game keeps it: arrays grown long ago (old entries past the sizes), seeded later per ask
+    st.nodes = static_cast<long>(node.size());
+    st.root = node[0];
+    st.self = h.alloc(0x40, 8);
+    const u32 lv_cap = 256, q_cap = static_cast<u32>(node.size()) + 64;
+    const u32 lv_data = h.alloc(4 * lv_cap, 4), q_data = h.alloc(8 * q_cap, 4);
+    for (u32 k = 0; k < lv_cap; k++) wr32(lv_data + 4 * k, rng());
+    for (u32 k = 0; k < 2 * q_cap; k++) wr32(q_data + 4 * k, rng());
+    wr32(st.self + kLevels, lv_data);
+    wr32(st.self + kLevels + 8, lv_cap);
+    wr32(st.self + kQueue, q_data);
+    wr32(st.self + kQueue + 8, q_cap);
+    st.top = h.top;
+    return st;
+}
+
+// 0xf4db0c's seed: levels = [0], queue = [{start, path}]
+void seed(const StormTree& st, u32 start, u32 path) {
+    wr32(rd32(st.self + kLevels), 0);
+    wr32(st.self + kLevels + 4, 1);
+    wr32(rd32(st.self + kQueue), start);
+    wr32(rd32(st.self + kQueue) + 4, path);
+    wr32(st.self + kQueue + 4, 1);
+}
+
+void storm_trees(const IsSets& sets, std::mt19937& rng) {
+    TestMem m{g_mem.data()};
+    Scratch sc;
+    learn(m, kGameData + kBias, kGameDataEnd + kBias, kGameText + kBias, kGameTextEnd + kBias, kBias, sc.is);
+    Arm cpu;
+    cpu.max_steps = 60000000;
+    std::vector<std::uint8_t> before, after_game, after_old;
+    long asks = 0, hits = 0, walked = 0, u8_old = 0, u8_new = 0, vt_old = 0, vt_new = 0, put_old = 0, put_new = 0;
+    double bench_old[2] = {}, bench_new[2] = {}, bench_entries[2] = {}, commit_ns = 0, commit_entries = 0;
+    for (int t = 0; t < 6; t++) {
+        const bool spread = t >= 3;
+        const StormTree st = make_storm_tree(sets, rng, 5200 + static_cast<int>(rng() % 800), spread, 3);
+        Heap ph;  // the paths, past the tree
+        ph.top = (st.top + 64) & ~7u;
+        std::vector<std::pair<std::string, u32>> paths;
+        for (const char* p : kStormPaths) paths.push_back({p, ph.str(p)});
+        for (const char* p : kHitPaths) paths.push_back({p, ph.str(p)});
+        const u32 used = ph.top - kHeapLo;
+        for (const auto& [text, path] : paths) {
+            seed(st, st.root, path);
+            before.assign(g_mem.begin() + kHeapLo, g_mem.begin() + kHeapLo + used);
+            // the game's own code
+            cpu.alloc_top = kAllocLo;
+            if (!cpu.call(kSearchFn, st.self, 0)) {
+                char b[200];
+                std::snprintf(b, sizeof b, "storm: the game's code stopped on \"%s\": %s at 0x%x", text.c_str(), cpu.why, cpu.why_at - kBias);
+                fail(b, t);
+                std::memcpy(&g_mem[kHeapLo], before.data(), used);
+                continue;
+            }
+            const u32 game_found = cpu.r[0];
+            if (cpu.alloc_top != kAllocLo) fail("storm: the game's code grew an array (the test's capacities)", t);
+            after_game.assign(g_mem.begin() + kHeapLo, g_mem.begin() + kHeapLo + used);
+            // 0.6.11's
+            std::memcpy(&g_mem[kHeapLo], before.data(), used);
+            Scratch so = sc;
+            g_n_u8 = g_n_vt = g_n_put32 = 0;
+            const Result ro = old611::search(m, st.self, 0, so, true);
+            const long ou8 = g_n_u8, ovt = g_n_vt, oput = g_n_put32;
+            after_old.assign(g_mem.begin() + kHeapLo, g_mem.begin() + kHeapLo + used);
+            // 1.0.1's
+            std::memcpy(&g_mem[kHeapLo], before.data(), used);
+            g_n_u8 = g_n_vt = g_n_put32 = 0;
+            const Result rn = search(m, st.self, 0, sc, true);
+            const long nu8 = g_n_u8, nvt = g_n_vt, nput = g_n_put32;
+            char b[240];
+            if (rn.outcome != kDone || ro.outcome != kDone) {
+                std::snprintf(b, sizeof b, "storm: \"%s\" not answered (1.0.1 %d, 0.6.11 %d)", text.c_str(), rn.outcome, ro.outcome);
+                fail(b, t);
+            } else if (rn.found != game_found || std::memcmp(&g_mem[kHeapLo], after_game.data(), used) != 0) {
+                std::snprintf(b, sizeof b, "storm: \"%s\": 1.0.1 found 0x%x, the game's code 0x%x, or the memory differs", text.c_str(),
+                              rn.found, game_found);
+                fail(b, t);
+            } else if (!same_as_611(rn, sc, ro, so) || std::memcmp(after_old.data(), after_game.data(), used) != 0) {
+                std::snprintf(b, sizeof b, "storm: \"%s\": 1.0.1 is not 0.6.11", text.c_str());
+                fail(b, t);
+            }
+            const bool one_segment = text.find('.') == std::string::npos;
+            const long len = static_cast<long>(text.size());
+            if (one_segment && ou8 - nu8 != (static_cast<long>(rn.visited) - 1) * (len + 1)) {
+                std::snprintf(b, sizeof b, "storm: \"%s\": the path's bytes read %ld (0.6.11) - %ld (1.0.1) != (%u - 1) x %ld", text.c_str(),
+                              ou8, nu8, rn.visited, len + 1);
+                fail(b, t);
+            }
+            // (a found node is returned before its own is() is asked)
+            const long asked = static_cast<long>(rn.visited) - (rn.found ? 1 : 0);
+            if (nu8 >= ou8 || ovt != asked || (rn.visited >= 280 && nvt * 20 > asked) || nvt > 32 || nput > 2) {
+                std::snprintf(b, sizeof b, "storm: \"%s\": the work: bytes %ld / %ld, is() lookups %ld / %ld of %u entries, words written "
+                              "one by one %ld / %ld (0.6.11 / 1.0.1)", text.c_str(), ou8, nu8, ovt, nvt, rn.visited, oput, nput);
+                fail(b, t);
+            }
+            asks++;
+            if (rn.found) hits++;
+            walked += rn.visited;
+            u8_old += ou8, u8_new += nu8, vt_old += ovt, vt_new += nvt, put_old += oput, put_new += nput;
+            std::memcpy(&g_mem[kHeapLo], before.data(), used);
+        }
+        // the time (the storm's paths only, dry runs as the hook's, GuestMem as in play)
+        const GuestMem gm{g_mem.data()};
+        Scratch bo = sc, bn = sc;
+        double best[2] = {1e30, 1e30}, best_entries = 1;
+        for (int round = 0; round < 7; round++) {  // the two in turn; the quickest round of each (round 0 warms the caches)
+            for (int which = 0; which < 2; which++) {
+                const auto t0 = std::chrono::steady_clock::now();
+                long entries = 0;
+                for (int r = 0; r < 6; r++)
+                    for (size_t k = 0; k < sizeof kStormPaths / sizeof kStormPaths[0]; k++) {
+                        seed(st, st.root, paths[k].second);
+                        const Result x = which == 0 ? old611::search(gm, st.self, 0, bo, false) : search(gm, st.self, 0, bn, false);
+                        entries += x.visited;
+                    }
+                const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
+                if (round > 0 && ns < best[which]) best[which] = ns;
+                best_entries = static_cast<double>(entries);
+            }
+        }
+        {  // the commit's share of an ask (pass81's gain 2 would skip it after a miss: not the same memory, so not made)
+            seed(st, st.root, paths[0].second);
+            const Result x = search(gm, st.self, 0, bn, false);
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int r = 0; r < 200; r++) commit(gm, st.self, bn);
+            commit_ns += std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count() / 200.0;
+            commit_entries += x.visited;
+        }
+        bench_old[spread ? 1 : 0] += best[0];
+        bench_new[spread ? 1 : 0] += best[1];
+        bench_entries[spread ? 1 : 0] += best_entries;
+    }
+    std::printf("storm: %ld asks on 6 trees of ~5,600 entries (%ld found): 1.0.1 = 0.6.11 = the game's code, byte for byte; %ld entries "
+                "walked; bytes read %ld -> %ld, is() lookups %ld -> %ld, words written one by one %ld -> %ld\n", asks, hits, walked, u8_old,
+                u8_new, vt_old, vt_new, put_old, put_new);
+    for (int k = 0; k < 2; k++) {
+        const double o = bench_old[k] / std::max(1.0, bench_entries[k]), n = bench_new[k] / std::max(1.0, bench_entries[k]);
+        std::printf("storm, the PC's time (%s): 0.6.11 %.1f ns an entry, 1.0.1 %.1f ns (%.2fx)\n", k ? "spread over ~10 MB" : "packed", o, n,
+                    n > 0 ? o / n : 0.0);
+        if (n > o * 1.5) fail("storm: 1.0.1's search is much slower than 0.6.11's on the PC");
+    }
+    std::printf("storm, the PC's time: the commit of a miss (one block) %.2f ns an entry\n", commit_ns / std::max(1.0, commit_entries));
+    if (asks != 6 * static_cast<long>(sizeof kStormPaths / sizeof kStormPaths[0] + sizeof kHitPaths / sizeof kHitPaths[0]) || hits < 6)
+        fail("storm: too few asks answered or found to mean anything");
+    if (g_n_hint == 0) fail("storm: no entry fetched ahead");
+    g_vt_lo = g_vt_hi = 0;
+}
+
+// ---- part 5 (1.0.1, perf87): the runtime's 18 names asked in a row, as hide_buttons does (libtasmr.so 0xb4580), answered by one
+// walk (SharedWalk) where their first segment is no node's name: each answer and the memory it leaves = the game's own code's, byte
+// for byte; the entries walked at most one walk + one per name whose first segment is in the tree; and every way it must not be used.
+long run_names(TestMem& m, Arm& cpu, const StormTree& st, const std::vector<u32>& path, u32 used, Scratch& sc, SharedWalk& sw, long& shared,
+               long& found, int t) {
+    std::vector<std::uint8_t> before, after_game;
+    long walked = 0, now = 1000;
+    for (int k = 0; k < kRuntimeNames; k++) {
+        const u32 p = path[static_cast<size_t>(k)];
+        if (runtime_name(m, p) != k) fail("names: a runtime name not known by its text", k);
+        seed(st, st.root, p);
+        before.assign(g_mem.begin() + kHeapLo, g_mem.begin() + kHeapLo + used);
+        cpu.alloc_top = kAllocLo;
+        if (!cpu.call(kSearchFn, st.self, 0)) fail("names: the game's code stopped", t);
+        const u32 game = cpu.r[0];
+        after_game.assign(g_mem.begin() + kHeapLo, g_mem.begin() + kHeapLo + used);
+        std::memcpy(&g_mem[kHeapLo], before.data(), used);
+        Result r;
+        const bool by = sw.reuse(m, st.self, k, now, 1, sc, r);
+        if (!by) {
+            r = search(m, st.self, 0, sc, false, &sw);
+            sw.keep(m, st.self, k, sc, r, 1);
+        }
+        if (std::memcmp(&g_mem[kHeapLo], before.data(), used) != 0) fail("names: the dry run wrote", t);
+        shared += by;
+        found += r.found != 0;
+        walked += r.visited;
+        if (r.outcome != kDone || r.found != game) fail("names: not the game's answer", t * 100 + k);
+        std::memcpy(&g_mem[kHeapLo], after_game.data(), used);
+        if (!same_as_game(m, st.self, sc, r, game)) fail("names: same_as_game does not hold on the game's own run", t * 100 + k);
+        std::memcpy(&g_mem[kHeapLo], before.data(), used);
+        commit(m, st.self, sc);
+        if (std::memcmp(&g_mem[kHeapLo], after_game.data(), used) != 0) fail("names: the memory is not the game's", t * 100 + k);
+        sw.end_ns = now + 10;
+        now += 1000;
+    }
+    return walked;
+}
+
+void shared_names(const IsSets& sets, std::mt19937& rng) {
+    TestMem m{g_mem.data()};
+    Scratch sc;
+    learn(m, kGameData + kBias, kGameDataEnd + kBias, kGameText + kBias, kGameTextEnd + kBias, kBias, sc.is);
+    for (int i = 0; i < IsCache::kSize; i++) sc.is.proven[i] = IsCache::kProven;  // (as after the first checks in play)
+    Arm cpu;
+    cpu.max_steps = 60000000;
+    long one_walk = 0, all = 0, shared = 0, found = 0;
+    const char* const segs[] = {"mainmenu", "igm", "Trophy", "Result", "Result2", "Photo0", "Shop", "btnTerms", "btnTerm", "btnPrivacy",
+                                "btnexcalmatory", "btnSupport"};
+    for (int t = 0; t < 8; t++) {
+        // the HUD's names as in part 4, without the runtime's own; from t = 4 on one or more of their first segments put back (a
+        // node renamed), from t = 6 on a whole path
+        StormTree st = make_storm_tree(sets, rng, 5200 + static_cast<int>(rng() % 800), t % 2 == 1, 0);
+        Heap ph;
+        ph.top = (st.top + 64) & ~7u;
+        const u32 plain = make_name(ph, "mcOther", rng);
+        std::vector<u32> nodes = {st.root};
+        for (size_t i = 0; i < nodes.size(); i++) {
+            int sprite = 0;
+            for (const u32 fn : sets.sprite) sprite |= rd32(rd32(nodes[i]) + 8) == fn;
+            const u32 name = rd32(nodes[i] + kNodeName), len = g_mem[name] == 0xff ? rd32(name + 4) - 1 : g_mem[name] - 1u;
+            const char* chars = reinterpret_cast<const char*>(&g_mem[g_mem[name] == 0xff ? rd32(name + 12) : name + 1]);
+            for (const char* s : segs)
+                if (std::strlen(s) == len && std::memcmp(s, chars, len) == 0) wr32(nodes[i] + kNodeName, plain);
+            if (sprite)
+                for (u32 k = 0; k < rd32(nodes[i] + kNodeKidCount); k++) nodes.push_back(rd32(rd32(nodes[i] + kNodeKids) + 4 * k));
+        }
+        int put = 0;
+        if (t >= 4) {
+            for (int k = 0; k < t - 3; k++) wr32(nodes[nodes.size() / 2 + rng() % (nodes.size() / 2)] + kNodeName, make_name(ph, segs[rng() % 12], rng));
+            put = t - 3;
+        }
+        if (t >= 6) wr32(nodes[nodes.size() - 1 - rng() % 40] + kNodeName, make_name(ph, t == 6 ? "btnTerms" : "btnSupport", rng)), put++;
+        std::vector<u32> path;
+        for (const char* p : kRuntimeName) path.push_back(ph.str(p));
+        const u32 other = ph.str("btnSupporx");
+        const u32 used = ph.top + 64 - kHeapLo;
+        if (runtime_name(m, other) != -1 || runtime_name(m, 0) != -1) fail("names: another text taken for a runtime name");
+        seed(st, st.root, path[0]);
+        const long one = search(m, st.self, 0, sc, false).visited;
+        SharedWalk sw;
+        long sh = 0, fo = 0;
+        const long walked = run_names(m, cpu, st, path, used, sc, sw, sh, fo, t);
+        one_walk += one, all += walked, shared += sh, found += fo;
+        // no segment of theirs in the tree: ONE walk for the 18; else a walk more for each name that starts with one, and the next
+        if (t < 4 && (walked != one || sh != kRuntimeNames - 1)) {
+            char b[160];
+            std::snprintf(b, sizeof b, "names: %ld entries walked for the 18 names, one walk is %ld (%ld shared)", walked, one, sh);
+            fail(b, t);
+        }
+        if (put == 0 && fo != 0) fail("names: a name found that is not there", t);
+        // when it must not be used: each on a fresh walk for name 13 (t < 4: no segment in the tree)
+        if (t < 4) {
+            const auto fresh = [&] {
+                seed(st, st.root, path[13]);
+                Result r = search(m, st.self, 0, sc, false, &sw);
+                sw.keep(m, st.self, 13, sc, r, 1);
+                commit(m, st.self, sc);
+                sw.end_ns = 5000;
+                seed(st, st.root, path[15]);
+                return sw.have;
+            };
+            Result r;
+            if (!fresh() || !sw.reuse(m, st.self, 15, 5000 + SharedWalk::kGapNs, 1, sc, r)) fail("names: the plain reuse", t);
+            if (!fresh() || sw.reuse(m, st.self, 13, 5001, 1, sc, r) || sw.reuse(m, st.self, 15, 5001, 1, sc, r))
+                fail("names: reused for a name not after the last (or after such a refusal)", t);
+            if (!fresh() || sw.reuse(m, st.self, 15, 5001 + SharedWalk::kGapNs, 1, sc, r)) fail("names: reused after the gap", t);
+            if (!fresh() || sw.reuse(m, st.self, 15, 5001, 2, sc, r)) fail("names: reused on another thread", t);
+            fresh(), seed(st, nodes[1], path[15]);
+            if (sw.reuse(m, st.self, 15, 5001, 1, sc, r)) fail("names: reused for another start node", t);
+            fresh(), sw.clear();
+            if (sw.reuse(m, st.self, 15, 5001, 1, sc, r)) fail("names: reused after another ask", t);
+            fresh(), wr32(st.self + kQueue + 4, 2);
+            if (sw.reuse(m, st.self, 15, 5001, 1, sc, r)) fail("names: reused on a queue not seeded", t);
+            fresh(), wr32(st.self + kQueue + 8, rd32(st.self + kQueue + 8) - 1);
+            if (sw.reuse(m, st.self, 15, 5001, 1, sc, r)) fail("names: reused with another capacity", t);
+            wr32(st.self + kQueue + 8, rd32(st.self + kQueue + 8) + 1);
+        }
+    }
+    std::printf("names: the runtime's 18 names on 8 trees: %ld entries walked (a walk each: about %ld), %ld of 144 asks by another's walk, %ld "
+                "found; the game's answers and memory byte for byte\n", all, one_walk * kRuntimeNames, shared, found);
+    if (found == 0) fail("names: none found to mean anything");
+    g_vt_lo = g_vt_hi = 0;
+}
+
+// the live check's cadence (check_due): the first, then every 64th but at most one a second
+void check_cadence() {
+    const auto run = [](long asks, long long span_ns) {
+        long checks = 0;
+        long long last = 0;
+        std::uint32_t answered = 0;
+        for (long k = 0; k < asks; k++) {
+            const long long now = 7000000000LL + span_ns * k / asks;
+            if (check_due(answered++, now, last)) {
+                checks++;
+                last = now;
+            }
+        }
+        return checks;
+    };
+    const long storm = run(12281, 10000000000LL), calm = run(200, 10000000000LL), old_storm = 12281 / 64 + 1;
+    std::printf("checks over 10 s: the storm (12,281 searches) %ld (0.6.11: %ld), calm play (200) %ld (0.6.11: 4)\n", storm, old_storm, calm);
+    if (storm < 9 || storm > 11) fail("check_due: the storm's checks are not about one a second");
+    if (calm != 4) fail("check_due: calm play's checks are not 0.6.11's (every 64th)");
+    if (!check_due(0, 0, 0) || !check_due(0, 5, 4) || check_due(1, 2000000000LL, 0) || !check_due(64, 2000000000LL, 0) ||
+        check_due(64, 1500000000LL, 600000000LL))
+        fail("check_due: not the first, then every 64th at least a second apart");
+    // StepAsks: a pair again in the same step is seen; a cleared step starts anew; past its room nothing is noted
+    StepAsks sa;
+    if (sa.seen(1, 2) || !sa.seen(1, 2) || sa.seen(1, 3) || sa.seen(2, 2)) fail("StepAsks: a pair not told apart");
+    sa.clear();
+    if (sa.seen(1, 2)) fail("StepAsks: a cleared step remembers");
+    sa.clear();
+    for (u32 k = 0; k < 40; k++) sa.seen(100 + k, 7);
+    if (!sa.seen(100 + StepAsks::kSize - 1, 7) || sa.seen(100 + StepAsks::kSize, 7)) fail("StepAsks: its room");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1116,6 +1721,9 @@ int main(int argc, char** argv) {
     // the live check's cadence: the first answered search, then every 64th
     if (!check_now(0) || check_now(1) || check_now(63) || !check_now(64) || !check_now(128)) fail("check_now: not the first and every 64th");
     check_patched(e, sets, rng);
+    storm_trees(sets, rng);  // 1.0.1 (fight)
+    shared_names(sets, rng);  // 1.0.1 (perf87)
+    check_cadence();
     if (g_fail) {
         std::printf("ui_search_test: %d FAILED\n", g_fail);
         return 1;

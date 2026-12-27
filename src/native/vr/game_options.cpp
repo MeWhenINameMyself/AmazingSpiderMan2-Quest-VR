@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "vr/game_options.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <set>
+#include <string>
 #include <vector>
 
 #include "core/log.h"
 #include "vr/engine_camera.h"
+#include "vr/far_people.h"
+#include "vr/headset_model.h"
+#include "vr/profile_tree.h"
 #include "vr/player.h"
 #include "vr/render_distance.h"
 #include "vr/settings.h"
@@ -91,20 +97,25 @@ void build() {
     if (s.crowds == 0) {
         // 0.6.0: the processor is what holds the frame back (HANDOFF 15.4 A): the game's own low phone profiles'
         // values (GPU_0/GPU_1: 8 people, 5 cars in the pool, 5 simple cars, no dynamic count; CPU_C1/C2: no full car
-        // AI, no traffic lights' logic; GPU_0: Anim_FrameSkip_InSight 10, _Distance 2000: the animation steps of actors
-        // further than 20 m thinned, INFERRED from the names and the profiles: their readers were not traced)
+        // AI, no traffic lights' logic). 1.0.1: its Anim_FrameSkip_* (GPU_0's 10 / 2000) are Far people's now (below)
         v->emplace_back("NPC_PedestrianPoolSize", 8, "Crowds and traffic");
         v->emplace_back("Vehicle_VehiclePoolCount", 5, "Crowds and traffic");
         v->emplace_back("Vehicle_BasicVehicleCount", 5, "Crowds and traffic");
         v->emplace_back("Vehicle_IsDynamicCount", 0, "Crowds and traffic");
         v->emplace_back("Vehicle_FullAI", 0, "Crowds and traffic");
         v->emplace_back("Traffic_HasSemaphore", 0, "Crowds and traffic");
-        v->emplace_back("Anim_FrameSkip_InSight", 10, "Crowds and traffic");
-        v->emplace_back("Anim_FrameSkip_Distance", 2000, "Crowds and traffic");
     } else if (s.crowds == 2) {
         v->emplace_back("NPC_PedestrianPoolSize", 30, "Crowds and traffic");
         v->emplace_back("Vehicle_VehiclePoolCount", 45, "Crowds and traffic");
         v->emplace_back("Vehicle_BasicVehicleCount", 20, "Crowds and traffic");
+    }
+    // 1.0.1 (item 19) Far people (far_people.h, PROVEN): how often the animation of people away from the camera steps, for
+    // every Crowds value (1.0.0: 10 / 2000 with Light only, the game's profile's otherwise); far_people_step writes the
+    // same values live once the game has read these (a change in the headset applies at once)
+    {
+        const FarPeopleValues fp = far_people_values(s.far_people);
+        v->emplace_back("Anim_FrameSkip_InSight", fp.in_sight, "Far people");
+        v->emplace_back("Anim_FrameSkip_Distance", fp.distance_cm, "Far people");
     }
     // Dynamic occlusion (boxes hidden behind big occluders, rebuilt every 3rd draw from the camera): first person
     // builds the camera from the eyes before the occluders update (engine_camera_scene_hook). Without that (the
@@ -147,13 +158,36 @@ void told(Value& v, const char* as) {
     }
 }
 
+// 1.0.1 (items 49, 50; pass80b: "log the profile values the game really reads"): every other key the game reads, with
+// its own profile's value (vr/profile_tree.h, read only), gathered and logged together once no new key came for 8 s
+// (game_values_step, from render_distance_step): which graphics profile really ran on this headset.
+std::mutex g_seen_mutex;
+std::set<std::string> g_seen_keys;
+std::string g_seen_text;          // " key=value" each, not logged yet
+std::atomic<long> g_seen_serial{0};
+bool game_value(const std::uint32_t* r, ProfileKind kind) {
+    std::uint32_t chars = 0, len = 0;
+    if (!guest_read(r[1], &chars, 4) || chars < 0x10000 || !guest_read(chars - 12, &len, 4)) return false;
+    if (len < 2 || len > 64) return false;
+    char key[65];
+    if (!guest_read(chars, key, len)) return false;
+    key[len] = 0;
+    if (profile_key_skipped(key, len)) return false;
+    std::lock_guard<std::mutex> lock(g_seen_mutex);
+    if (g_seen_keys.size() >= 400 || !g_seen_keys.insert(std::string(key, len)).second) return false;
+    const auto rd = [](std::uint32_t a, void* out, std::size_t n) { return guest_read(a, out, n); };
+    g_seen_text += " " + std::string(key, len) + "=" + profile_value(rd, r[0], kind, key, len);
+    g_seen_serial.fetch_add(1);
+    return false;  // the game's own getter answers
+}
+
 }  // namespace
 
 bool option_bool_hook(Cpu& cpu) {
     std::uint32_t* r = guest_regs(cpu);
     if (r == nullptr) return false;
     Value* v = lookup(r);
-    if (v == nullptr) return false;
+    if (v == nullptr) return game_value(r, kProfileBool);  // 1.0.1: the game's own, for the log
     r[0] = v->value != 0 ? 1u : 0u;
     told(*v, "bool");
     return true;
@@ -163,7 +197,7 @@ bool option_int_hook(Cpu& cpu) {
     std::uint32_t* r = guest_regs(cpu);
     if (r == nullptr) return false;
     Value* v = lookup(r);
-    if (v == nullptr) return false;
+    if (v == nullptr) return game_value(r, kProfileInt);  // 1.0.1: the game's own, for the log
     r[0] = static_cast<std::uint32_t>(static_cast<std::int32_t>(std::lround(v->value)));
     told(*v, "int");
     return true;
@@ -173,7 +207,7 @@ bool option_float_hook(Cpu& cpu) {
     std::uint32_t* r = guest_regs(cpu);
     if (r == nullptr) return false;
     Value* v = lookup(r);
-    if (v == nullptr) return false;
+    if (v == nullptr) return game_value(r, kProfileFloat);  // 1.0.1: the game's own, for the log
     const float f = static_cast<float>(v->value);
     std::memcpy(&r[0], &f, 4);
     told(*v, "float");
@@ -204,6 +238,17 @@ struct DistanceLog {
 };
 RenderDistance g_dist;
 DistanceLog g_dist_log;
+
+// 1.0.1 Far people (far_people_step): the game's step time in the city by mode (this run), the A/B of its cost
+struct FarPeopleLog {
+    int was_mode = -1;
+    bool told_read = false, told_insane = false;
+    double next_log = 0;
+    double ms[3] = {};
+    long steps[3] = {};
+};
+FarPeopleState g_far;
+FarPeopleLog g_far_log;
 
 bool rd32(std::uint32_t a, std::uint32_t& out) { return a >= 0x10000 && guest_read(a, &out, 4); }
 
@@ -244,7 +289,60 @@ float farthest_car(std::uint32_t traffic, const float at[2]) {
 
 }  // namespace
 
+bool traffic_car_near(const float at[3], float within, float middle[3]) {  // 1.0.1 (item 79)
+    std::uint32_t node = 0;
+    const std::uint32_t traffic = g_dist.traffic;  // (render_distance_step reads it once a step)
+    float best = within;
+    if (traffic == 0 || !rd32(traffic + rdist::kTrafficCars, node)) return false;
+    for (int i = 0; node != 0 && i < 128; i++) {
+        std::uint32_t car = 0, body = 0, next = 0;
+        float p[3] = {};
+        if (!rd32(node, car) || !rd32(node + 8, next)) break;
+        if (rd32(car + rdist::kCarBody, body) && body >= 0x10000 && guest_read(body + 0x14, p, 12)) {
+            const float d = std::sqrt((p[0] - at[0]) * (p[0] - at[0]) + (p[1] - at[1]) * (p[1] - at[1]) + (p[2] - at[2]) * (p[2] - at[2])) / 100.0f;
+            if (std::isfinite(d) && d < best) best = d, std::copy(p, p + 3, middle);
+        }
+        node = next;
+    }
+    return best < within;
+}
+
+// 1.0.1 (items 49, 50): the game's own profile values gathered by game_value, logged once no new key came for 8 s (in
+// parts of at most ~800 characters), with the headset they ran on.
+void game_values_step(double now) {
+    static long s_serial = -1;
+    static double s_since = 0;
+    static int s_batch = 0;
+    const long serial = g_seen_serial.load();
+    if (serial != s_serial) {
+        s_serial = serial;
+        s_since = now;
+        return;
+    }
+    if (now - s_since < 8.0) return;
+    std::string text;
+    {
+        std::lock_guard<std::mutex> lock(g_seen_mutex);
+        if (g_seen_text.empty()) return;
+        text.swap(g_seen_text);
+    }
+    s_batch++;
+    const char* headset = headset_name(g_settings.headset_device.c_str(), g_settings.headset_model.c_str());
+    int part = 1;
+    for (std::size_t at = 0; at < text.size(); part++) {
+        std::size_t end = std::min(text.size(), at + 800);
+        if (end < text.size()) {
+            const std::size_t sp = text.rfind(' ', end);
+            if (sp != std::string::npos && sp > at) end = sp;
+        }
+        LOGI("1.0.1 game options in use (the game's own profile on this %s, as the game read them; batch %d part %d):%s",
+             headset, s_batch, part, text.substr(at, end - at).c_str());
+        at = end;
+    }
+}
+
 void render_distance_step(double now, bool first_person, double step_ms) {
+    game_values_step(now);  // 1.0.1 (items 49, 50)
     RenderDistance& s = g_dist;
     DistanceLog& l = g_dist_log;
     const bool on = g_settings.max_distance;
@@ -293,6 +391,46 @@ void render_distance_step(double now, bool first_person, double step_ms) {
          s.clip.game, first_person ? "first person" : "third person", s.writes, s.puts_back,
          l.on_steps > 0 ? l.on_ms / static_cast<double>(l.on_steps) : 0.0, l.on_steps,
          l.off_steps > 0 ? l.off_ms / static_cast<double>(l.off_steps) : 0.0, l.off_steps);
+}
+
+void far_people_step(double now, double step_ms) {
+    FarPeopleState& s = g_far;
+    FarPeopleLog& l = g_far_log;
+    const int mode = std::clamp(g_settings.far_people, 0, 2);
+    const FarPeopleValues want = far_people_values(mode);
+    if (mode != l.was_mode) {
+        LOGI("vr: 1.0.1 far people: %s (in the headset, at once): Anim_FrameSkip_InSight %d, Anim_FrameSkip_Distance "
+             "%.0f cm: people in view step every game frame to %.0f m, every %d frames at 70 m",
+             far_people_name(mode), want.in_sight, want.distance_cm, far_people_full_rate_m(want),
+             far_people_every(want, 70.0f));
+        l.was_mode = mode;
+    }
+    GuestMem mem;
+    far_people_apply(mem, s, kGameLoadBias, mode);
+    if (s.read && !l.told_read) {
+        l.told_read = true;
+        LOGI("vr: 1.0.1 far people: the game has read its animation thinning: InSight %d, OutSight %d, Distance %.0f cm "
+             "(%s)", s.in_sight, s.out_sight, s.distance_cm, s.sane ? "the option's in force" : "NOT its values: left alone");
+    }
+    if (s.read && !s.sane && !l.told_insane) {
+        l.told_insane = true;
+        LOGI("vr: 1.0.1 far people: the values at the game's animation thinning do not look like it (%d, %d, %.0f): "
+             "nothing written (another build of the game?)", s.in_sight, s.out_sight, s.distance_cm);
+    }
+    if (g_dist.mgr != 0 && step_ms > 0 && step_ms < 250) {  // (in the city, not loading)
+        l.ms[mode] += step_ms;
+        l.steps[mode]++;
+    }
+    if (now < l.next_log) return;
+    const bool first = l.next_log == 0;
+    l.next_log = now + 10.0;
+    if (first || g_dist.mgr == 0) return;  // (nothing to say outside the city)
+    const auto avg = [&](int m) { return l.steps[m] > 0 ? l.ms[m] / static_cast<double>(l.steps[m]) : 0.0; };
+    LOGI("vr: 1.0.1 far people over 10 s: %s; the game holds InSight %d, OutSight %d, Distance %.0f cm (%s, %ld "
+         "written); the game's step %.1f ms on average with Thinned (%ld steps), %.1f the game's own (%ld), %.1f "
+         "Smooth (%ld)", far_people_name(mode), s.in_sight, s.out_sight, s.distance_cm,
+         !s.read ? "not read by the game yet: its start values" : s.sane ? "the option's" : "NOT its values: left alone",
+         s.writes, avg(0), l.steps[0], avg(1), l.steps[1], avg(2), l.steps[2]);
 }
 
 }  // namespace tvr

@@ -19,7 +19,11 @@ ROOT = Path(__file__).resolve().parent.parent
 # prices, costumes::on_shop_item_row). A port hook on one of them, or overlapping its moved pair, would move their jump.
 RUNTIME_HOOKS = [0xA865E0, 0x3B1BAC, 0x3E9154, 0x626410, 0x330ED4, 0x61A08C, 0x61A094, 0x61A09C, 0x1B42F0, 0x1B656C,
                  0x1568BC, 0x1ABABC, 0xF83810, 0x13BFF8, 0x1D69D4, 0x5439A0, 0x1CCAB4, 0x20EA3C, 0x20E48C, 0x39AD64,
-                 0x43D758, 0x1CAD68, 0xF83DA8, 0xF83B88, 0x439850]
+                 0x43D758, 0x1CAD68, 0xF83DA8, 0xF83B88, 0x439850,
+                 # Revived 1.12 (item 106; all 33 read from the disassembly, session 109): a blow's damage (its cheat), the
+                 # near walk points (its traffic fix), and its two unreleased suits: the shop's list, a data file, a suit's
+                 # row by id, the shop's preview, the save's part, the save's worn suit
+                 0x1FB79C, 0x24AE30, 0x3986D4, 0x4D8698, 0x51E794, 0x44E794, 0x520EB8, 0x52D7C4]
 
 
 def can_move(w):

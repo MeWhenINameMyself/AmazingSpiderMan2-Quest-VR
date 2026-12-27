@@ -14,3 +14,36 @@ With thanks to
 • tasm2_nx by Bora Eskicioğlu / BESK Entertainment: notes on the game's controller and touch input.
 • Batman: Arkham Knight VR by Filippo Tarpini: a reference for the VR design (camera, combat, comfort).
 • The Khronos Group: the OpenXR loader.
+
+@jasariisari, creator of the fork Jasarii CITY RPG
+@jasariisari (Discord) built the fork Jasarii CITY RPG on version 1.0.0 of this VR mod, added a lot to it and shared its source. These ideas of theirs are in this version, written anew and refined: the extra characters to play as, the powers of Venom, Miles and Gwen, the mix of powers for anybody, the spawner, the cheats and the phone's extra apps. More of them are planned: the loft, the city calls and patrol, a crew. Thank you!
+
+The extra characters' models (each one changed for this game: put on Spider-Man's skeleton, new skin weights, fewer triangles, smaller pictures)
+• Spider-Gwen – Across the Spider-Verse by Kabiidev, CC BY 4.0
+https://sketchfab.com/3d-models/spider-gwen-across-the-spider-verse-297c91b697f7428ea634ab454a598219
+• Spiderman by daihao008, CC BY 4.0
+https://sketchfab.com/3d-models/spiderman-53a321fad8e34d199005c0aa389c0c72
+• Spiderman no way home by gavrielbaryshnikov, CC BY 4.0
+https://sketchfab.com/3d-models/spiderman-no-way-home-4e33ff9ba0404d3abf60cc3e069b4dcd
+• Spiderman black and golden suit by Ahad4940, CC BY 4.0
+https://sketchfab.com/3d-models/spiderman-black-and-golden-suit-cde60bfa234a4c1ea3469aacc3227e41
+• Symbiote Spiderman - Tobey Maguire by DEV STUDIOS 3D, CC BY 4.0
+https://sketchfab.com/3d-models/symbiote-spiderman-tobey-maguire-b95e7b8f860748089b7784525a3e340a
+• Spiderman Multiverse (Textured) (Rigged) by CAPTAAINR, CC BY 4.0
+https://sketchfab.com/3d-models/spiderman-multiverse-textured-rigged-9f5e4a9caa7a49fe831bd4777b09ab07
+• Spiderman 2099 Spiderman Across The Spider Verse by CVRxEarth, CC BY 4.0
+https://sketchfab.com/3d-models/spiderman-2099-spiderman-across-the-spider-verse-ebf113dae46f406388204bc283a40206
+• spiderman miles morales by eduardochelito, CC BY 4.0
+https://sketchfab.com/3d-models/spiderman-miles-morales-30b16113def24e18a4378cd5d7bdba45
+• Miles Morales by danmars, CC BY-NC 4.0 (never for anything sold)
+https://sketchfab.com/3d-models/miles-morales-1914c0450fab4ba784e4f14460c7d876
+• The Flash by Jacob Center, CC BY 4.0
+https://sketchfab.com/3d-models/the-flash-86b814063019432e8f32afc5b91b5e58
+• Arkham City Batman (Batman) by LKFisto1707, CC BY 4.0
+https://sketchfab.com/3d-models/arkham-city-batman-648984b9b606483383260c25099d81b9
+• Captain America by iqbalmulyawan, CC BY 4.0
+https://sketchfab.com/3d-models/captain-america-d4898ea3aac3474fa0661de3ade9b7c6
+• Doctor Strange - Marvel Rivals by Can U Be, CC BY 4.0
+https://sketchfab.com/3d-models/doctor-strange-marvel-rivals-7fbc1314fa054ee79731f17091e61ff8
+• Venom: his model comes from Ultimate Spider-Man (2005), Activision and Marvel; it is theirs.
+Licences: https://creativecommons.org/licenses/by/4.0/ and https://creativecommons.org/licenses/by-nc/4.0/

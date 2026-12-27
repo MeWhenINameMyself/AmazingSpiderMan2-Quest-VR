@@ -58,6 +58,7 @@ final class PhonePhotos {
     /** What to tell the player once ("Saved to your gallery", or what went wrong); the phone takes it. */
     static volatile String message = "";
     static volatile long saved, failed;
+    static volatile long deleted, deleteFailed;  // 1.0.1 (item 32)
     static volatile long lastSavedAt;
     static volatile boolean read;
 
@@ -320,6 +321,60 @@ final class PhonePhotos {
         return have;
     }
 
+    /**
+     * 1.0.1 (item 32): the picture `uri` deleted from the headset's gallery (its trash can, after its question), on this
+     * class's thread; the list without it, and the phone told how it went (PhotoTrash.said). This install's own pictures go
+     * at once; Android keeps one of an earlier install (a SecurityException: RecoverableSecurityException from Android 10,
+     * or nothing deleted while it is still there) and the player is told where to delete it. Never into the game.
+     */
+    static void delete(final Uri uri) {
+        if (uri == null) {
+            return;
+        }
+        handler().post(new Runnable() {
+            @Override
+            public void run() {
+                int how;
+                try {
+                    Context c = context();
+                    if (c == null) {
+                        throw new IOException("the game is not ready");
+                    }
+                    ContentResolver r = c.getContentResolver();
+                    if (r.delete(uri, null, null) > 0) {
+                        how = PhotoTrash.DELETED;
+                    } else {
+                        boolean still;
+                        try (Cursor q = r.query(uri, new String[] {MediaStore.MediaColumns._ID}, null, null, null)) {
+                            still = q != null && q.moveToFirst();
+                        }
+                        how = still ? PhotoTrash.KEPT : PhotoTrash.GONE;
+                    }
+                } catch (SecurityException e) {
+                    how = PhotoTrash.KEPT;
+                    GameHooks.log("phone: photos: Android keeps " + uri + ": " + e.getClass().getSimpleName());
+                } catch (Throwable e) {
+                    how = PhotoTrash.FAILED;
+                    GameHooks.log("phone: photos: " + uri + " could not be deleted: " + e);
+                }
+                if (how == PhotoTrash.DELETED || how == PhotoTrash.GONE) {
+                    List<Photo> all = new ArrayList<>();
+                    for (Photo p : photos) {
+                        if (!p.uri.equals(uri)) {
+                            all.add(p);
+                        }
+                    }
+                    photos = Collections.unmodifiableList(all);
+                    deleted++;
+                } else {
+                    deleteFailed++;
+                }
+                GameHooks.log("1.0.1 phone: photos: the trash can: " + PhotoTrash.said(how) + " (" + photos.size() + " left)");
+                say(PhotoTrash.said(how));
+            }
+        });
+    }
+
     /** The large pictures are let go (the Photos app closed). */
     static void closeLarge() {
         wanted = null;
@@ -374,6 +429,7 @@ final class PhonePhotos {
     }
 
     static String summary() {
-        return photos.size() + " pictures" + (read ? "" : " (not read yet)") + ", " + saved + " taken, " + failed + " failed";
+        return photos.size() + " pictures" + (read ? "" : " (not read yet)") + ", " + saved + " taken, " + failed + " failed"
+            + (deleted + deleteFailed > 0 ? ", " + deleted + " deleted, " + deleteFailed + " not deleted" : "");
     }
 }

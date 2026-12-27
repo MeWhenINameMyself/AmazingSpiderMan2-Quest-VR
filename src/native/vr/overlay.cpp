@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "vr/overlay.h"
 
+#include <atomic>
 #ifndef TVR_OVERLAY_NO_GL  // (tests/overlay_touch_test.cpp builds the touch's own work on the PC without GL)
 #include <EGL/egl.h>
 #include <GLES3/gl32.h>
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <string>
 
 namespace tvr {
 namespace {
@@ -76,6 +78,14 @@ Mat4 view_matrix(const Pose& eye) {
 // along the fingers from the palm's centre, as in SH3 Quest VR's hand (proven on the Quest over many tests: index
 // knuckle 0.030, -0.046, -0.026 in the right grip). 0.3.0 had it at +2.6 cm toward the thumb's side instead (the hand
 // sat 7 cm off, its wrist above the controller).
+// 1.0.1 (item 66, a player: "the hands do feel slightly angled forward too far"): the frame above lays the hand square to
+// the handle, and how a fist leans on a handle differs from hand to hand (the fingers' roots nearer the thumb's end, up to
+// about 15 degrees). The owner finds square right: it stays the default, and the option hand_angle (degrees, more is
+// fingers up) turns the hand about the palm's middle (the grip's origin, about the palm's own normal), so it stays on the
+// controller. All that is laid on the hand (his wrist and
+// arm, the fingertip on the phone, the palm on a wall, the wrist map) asks here, so they all turn as one.
+std::atomic<float> g_hand_lean[2] = {{0.0f}, {0.0f}};  // radians, left and right (hand_lean)
+
 Mat4 hand_in_grip(bool left) {
     Mat4 m = Mat4::identity();
     // columns: X_h = X_g, Y_h = -Z_g, Z_h = Y_g
@@ -91,6 +101,14 @@ Mat4 hand_in_grip(bool left) {
     m.at(0, 3) = 0.030f;
     m.at(1, 3) = -0.046f;
     m.at(2, 3) = 0.000f;
+    const float lean = g_hand_lean[left ? 0 : 1].load(std::memory_order_relaxed);
+    if (lean != 0.0f) {  // -Y (the fingers) toward -Z (the thumb's end of the handle)
+        Mat4 r = Mat4::identity();
+        r.at(1, 1) = r.at(2, 2) = std::cos(lean);
+        r.at(1, 2) = -std::sin(lean);
+        r.at(2, 1) = std::sin(lean);
+        m = r * m;
+    }
     if (left) {  // mirrored across the grip's YZ plane
         Mat4 s = Mat4::identity();
         s.at(0, 0) = -1;
@@ -750,6 +768,8 @@ uniform highp sampler2D u_depth;
 uniform vec4 u_rows;    // p22, p23, p32, p33
 uniform vec4 u_view;    // forward, scale, 1 / width, 1 / height
 uniform vec3 u_silk;
+uniform float u_sheen;  // 1.0.1 (item 87): a black web's wet shine (character_web.h); 0 adds nothing
+uniform float u_lay;    // 1.0.1 (item 104): how tight its threads are wound, radians a metre: a web's 95, a wire cable's more
 uniform int u_hide;
 uniform vec2 u_turn;    // 1: the depth copy lies the other way round in x, y (DepthSpace: the eye's picture is upright)
 in vec4 v_more;         // metres ahead, across, metres along, how solid
@@ -765,21 +785,247 @@ void main() {
             if (far > 0.0 && v_more.x > far + 0.03 + 0.01 * far) discard;
         }
     }
-    float turn = v_more.z * 95.0;
+    float turn = v_more.z * u_lay;
     float fine = clamp(fwidth(turn) * 0.8, 0.0, 1.0);
-    float lit = 0.0, solid = 0.0;
+    float lit = 0.0, solid = 0.0, wet = 0.0;
     for (int i = 0; i < 3; i++) {
         float a = turn + float(i) * 2.0944;
         float d = abs(v_more.y - 0.52 * sin(a));
         float s = smoothstep(0.46, 0.26, d);
         lit = max(lit, s * (0.80 + 0.20 * cos(a)));
         solid = max(solid, s);
+        float up = max(cos(a), 0.0);
+        wet = max(wet, up * up * up * smoothstep(0.17, 0.03, abs(v_more.y - 0.52 * sin(a) - 0.08)));
     }
     lit = mix(lit, 0.95, fine);
     solid = mix(solid, smoothstep(1.0, 0.55, abs(v_more.y)), fine);
-    o = vec4(vec3(lit) * u_silk, solid * v_more.w);
+    wet = mix(wet * 0.85, 0.09 + 0.26 * smoothstep(0.35, 0.60, abs(v_more.y)), fine);  // (far off: a pale rim round the black)
+    o = vec4(vec3(lit) * u_silk + u_sheen * wet * vec3(0.62, 0.68, 0.85), solid * v_more.w);
 }
 )";
+
+// 1.0.1 (item 51, combat_marks.h): the fight's prompts on the enemies, each a quad facing the eye: a double chevron (an arrow,
+// along its way on the quad), a ring with a dot (straight in), a pulsing ring (a strike circle), the spider-sense's lines (a
+// counter now), a triple chevron down (the finisher's slam). A white core in its colour's glow, as the game's target ring;
+// hidden where this eye's scene is nearer by more than a body's depth (a wall between).
+const char* kMarkVs = R"(#version 300 es
+layout(location = 0) in vec4 a_clip;
+layout(location = 1) in vec4 a_more;
+layout(location = 2) in vec4 a_kind;
+layout(location = 3) in vec4 a_rgb;
+layout(location = 4) in vec4 a_line;
+out vec4 v_more;
+out vec4 v_kind;
+out vec4 v_rgb;
+out vec4 v_line;
+void main() {
+    v_line = a_line;
+    v_more = a_more;
+    v_kind = a_kind;
+    v_rgb = a_rgb;
+    gl_Position = a_clip;
+}
+)";
+const char* kMarkFs = R"(#version 300 es
+precision highp float;
+uniform highp sampler2D u_depth;
+uniform vec4 u_rows;
+uniform vec4 u_view;
+uniform int u_hide;
+uniform vec2 u_turn;
+in vec4 v_more;   // metres ahead, u, v, how solid
+in vec4 v_kind;   // kind, beat (s), the way on the quad (cos, sin)
+in vec4 v_rgb;    // the rim
+in vec4 v_line;   // 1.0.1 (item 83) the line
+out vec4 o;
+float seg(vec2 p, vec2 a, vec2 b) {
+    vec2 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+float slab(vec2 p, vec2 b, float r) {  // a rounded box: below 0 in it
+    vec2 q = abs(p) - b + r;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+float limb(vec2 p, vec2 a, vec2 b, float ra, float rb) {  // a limb from a to b, ra thick there, rb here: below 0 in it
+    vec2 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    return length(pa - ba * h) - mix(ra, rb, h);
+}
+float arc(vec2 p, float r, float full) {  // a circle drawn from the top, clockwise, up to `full`
+    if (full > 0.995) return abs(length(p) - r);
+    float a = 6.2831853 * full;
+    if (fract(atan(p.x, p.y) / 6.2831853) < full) return abs(length(p) - r);
+    return min(length(p - vec2(0.0, r)), length(p - r * vec2(sin(a), cos(a))));
+}
+float figure(vec2 p, int n) {  // a figure of seven strokes, one wide and two high round its middle
+    int on = n == 0 ? 63 : n == 1 ? 6 : n == 2 ? 91 : n == 3 ? 79 : n == 4 ? 102 : n == 5 ? 109 : n == 6 ? 125 : n == 7 ? 7 : n == 8 ? 127 : 111;
+    float d = 10.0;
+    if ((on & 1) != 0) d = min(d, seg(p, vec2(-0.17, 0.42), vec2(0.17, 0.42)));
+    if ((on & 2) != 0) d = min(d, seg(p, vec2(0.21, 0.38), vec2(0.21, 0.04)));
+    if ((on & 4) != 0) d = min(d, seg(p, vec2(0.21, -0.04), vec2(0.21, -0.38)));
+    if ((on & 8) != 0) d = min(d, seg(p, vec2(-0.17, -0.42), vec2(0.17, -0.42)));
+    if ((on & 16) != 0) d = min(d, seg(p, vec2(-0.21, -0.04), vec2(-0.21, -0.38)));
+    if ((on & 32) != 0) d = min(d, seg(p, vec2(-0.21, 0.38), vec2(-0.21, 0.04)));
+    if ((on & 64) != 0) d = min(d, seg(p, vec2(-0.17, 0.0), vec2(0.17, 0.0)));
+    return d;
+}
+float chevron(vec2 p, float x) {
+    return min(seg(p, vec2(x - 0.34, 0.42), vec2(x, 0.0)), seg(p, vec2(x, 0.0), vec2(x - 0.34, -0.42)));
+}
+void main() {
+    if (u_hide != 0) {
+        vec2 uv = gl_FragCoord.xy * u_view.zw;
+        uv = mix(uv, 1.0 - uv, u_turn);
+        float ndc = textureLod(u_depth, uv, 0.0).r * 2.0 - 1.0;
+        float den = ndc * u_rows.z - u_rows.x;
+        if (abs(den) > 1e-9) {
+            float far = u_view.x * (u_rows.y - ndc * u_rows.w) / den / u_view.y;
+            if (far > 0.0 && v_more.x > far + 0.35 + 0.02 * far) discard;
+            if (far > 0.0 && v_kind.x > 5.5 && v_kind.x < 7.5 && v_more.x > far * 1.02 + 0.04) discard;  // 1.0.1 (item 73) blood lies on things
+            if (far > 0.0 && v_kind.x > 16.5 && v_more.x > far + 0.05) discard;  // (item 99) his arm's lights: not through his other hand
+        }
+    }
+    vec2 p = v_more.yz;
+    int kind = int(v_kind.x + 0.5);
+    float beat = v_kind.y;
+    float d = 10.0;
+    if (kind == 1 || kind == 5) {
+        vec2 q = vec2(p.x * v_kind.z + p.y * v_kind.w, -p.x * v_kind.w + p.y * v_kind.z);  // along its way: +x
+        float run = fract(beat * 1.6);
+        if (kind == 1) {
+            d = min(chevron(q, 0.05 + 0.10 * run), chevron(q, 0.55 + 0.10 * run));
+        } else {
+            d = min(min(chevron(q, -0.25 + 0.1 * run), chevron(q, 0.20 + 0.1 * run)), chevron(q, 0.65 + 0.1 * run));
+        }
+    } else if (kind == 2) {
+        d = min(abs(length(p) - 0.62), max(length(p) - 0.16, 0.0));
+    } else if (kind == 3) {
+        float r = 0.80 - 0.10 * (0.5 + 0.5 * sin(beat * 9.0));
+        d = min(abs(length(p) - r), max(length(p) - 0.12, 0.0) + 0.02);
+    } else if (kind == 4) {
+        float a = atan(p.y, p.x);
+        float k = floor(a / 0.785398 + 0.5) * 0.785398;
+        vec2 dir = vec2(cos(k), sin(k));
+        float wob = 0.06 * sin(beat * 31.0 + k * 3.0);
+        vec2 s0 = dir * (0.42 + wob), s1 = dir * 0.80 + vec2(-dir.y, dir.x) * 0.07;  // (item 99: whole in the square, their glow too)
+        d = seg(p, s0, s1);
+    }
+    // 1.0.1 (item 99, fight_signs.h) the language of signs; v_line.w: how full
+    float full = v_line.w;
+    if (kind == 8) {  // a trigger from its side: thick at its hinge, its tip hooked out to the finger; filled from below
+        float t = min(limb(p, vec2(-0.26, 0.48), vec2(-0.10, 0.02), 0.32, 0.25), min(limb(p, vec2(-0.10, 0.02), vec2(0.08, -0.38), 0.25, 0.17), limb(p, vec2(0.08, -0.38), vec2(0.44, -0.66), 0.17, 0.10)));
+        d = abs(t);
+        float level = -0.80 + 1.60 * full;
+        if (full > 0.01) d = min(d, max(max(t + 0.13, p.y - level), 0.0));
+    } else if (kind == 9) {  // a broken circle, drawn in with the moment
+        float r = 0.84 - 0.10 * fract(beat * 2.0);
+        float f = fract(atan(p.y, p.x) * 0.7957747 + 0.25) - 0.5;  // five pieces
+        float gap = max(abs(f) - 0.31, 0.0) * 1.2566371 * r;
+        d = length(vec2(length(p) - r, gap));
+    } else if (kind == 10) {  // a fist in a ring that fills
+        float hand = slab(p - vec2(0.02, 0.05), vec2(0.40, 0.33), 0.14);
+        d = abs(hand);
+        for (int i = 0; i < 3; i++) d = min(d, seg(p, vec2(-0.17 + 0.20 * float(i), 0.34), vec2(-0.17 + 0.20 * float(i), 0.04)) + 0.012);
+        d = min(d, seg(p, vec2(-0.36, -0.06), vec2(0.12, -0.06)));
+        d = min(d, max(slab(p - vec2(0.02, -0.40), vec2(0.27, 0.10), 0.05), 0.0) + 0.05);
+        d = min(d, min(arc(p, 0.86, full), abs(length(p) - 0.86) + 0.058));  // (the way it has to go: thin)
+    } else if (kind >= 11 && kind <= 14) {
+        if (kind == 11) {
+            d = min(min(seg(p, vec2(-0.30, -0.38), vec2(0.0, 0.42)), seg(p, vec2(0.30, -0.38), vec2(0.0, 0.42))), seg(p, vec2(-0.19, -0.10), vec2(0.19, -0.10)));
+        } else if (kind == 12) {
+            d = seg(p, vec2(-0.22, 0.42), vec2(-0.22, -0.42));
+            d = min(d, min(seg(p, vec2(-0.22, 0.42), vec2(0.06, 0.42)), seg(p, vec2(-0.22, 0.02), vec2(0.08, 0.02))));
+            d = min(d, seg(p, vec2(-0.22, -0.42), vec2(0.08, -0.42)));
+            d = min(d, p.x > 0.06 ? min(abs(length(p - vec2(0.06, 0.22)) - 0.20), abs(length(p - vec2(0.08, -0.20)) - 0.22)) : 10.0);
+        } else if (kind == 13) {
+            d = min(seg(p, vec2(-0.29, 0.40), vec2(0.29, -0.40)), seg(p, vec2(0.29, 0.40), vec2(-0.29, -0.40)));
+        } else {
+            d = min(min(seg(p, vec2(-0.29, 0.42), vec2(0.0, 0.0)), seg(p, vec2(0.29, 0.42), vec2(0.0, 0.0))), seg(p, vec2(0.0, 0.0), vec2(0.0, -0.42)));
+        }
+        d = min(d, abs(length(p) - 0.84));
+    } else if (kind == 15) {  // the target ring: thin
+        d = abs(length(p) - 0.90) * 2.2;
+    } else if (kind == 16) {  // a circle that runs out
+        d = arc(p, 0.84, full);
+    } else if (kind == 17) {  // a light
+        d = full > 0.995 ? min(abs(length(p) - 0.62), max(length(p) - 0.42, 0.0)) : full > 0.01 ? arc(p, 0.62, full) : 10.0;
+    } else if (kind == 18) {  // a bar, full from its near end
+        vec2 q = vec2(p.x * v_kind.z + p.y * v_kind.w, -p.x * v_kind.w + p.y * v_kind.z);
+        d = abs(slab(q, vec2(0.80, 0.34), 0.18));
+        if (full > 0.01) d = min(d, max(slab(q - vec2(0.64 * (full - 1.0), 0.0), vec2(0.64 * full + 0.02, 0.17), 0.02), 0.0));
+    } else if (kind == 19) {  // a number
+        int n = int(full * 1000.0 + 0.5);
+        if (n > 99) d = min(min(figure((p + vec2(0.58, 0.0)) * vec2(1.05, 1.0), n / 100), figure(p * vec2(1.05, 1.0), n / 10 % 10)), figure((p - vec2(0.58, 0.0)) * vec2(1.05, 1.0), n % 10));
+        else if (n > 9) d = min(figure(p + vec2(0.31, 0.0), n / 10), figure(p - vec2(0.31, 0.0), n % 10));
+        else d = figure(p, n);
+    }
+    float core = smoothstep(0.075, 0.035, d);
+    float glow = smoothstep(0.30, 0.0, d) * 0.55;
+    float edge = smoothstep(1.0, 0.92, max(abs(p.x), abs(p.y)));
+    float rim = kind < 17 ? smoothstep(1.0, 0.84, length(p)) : 1.0;  // (their glow ends round: cut straight by the square it had four flat sides)
+    glow *= rim;
+    if (kind == 6 || kind == 7) {  // 1.0.1 (item 73) blood: solid, a dark rim round it
+        float r;
+        if (kind == 6) {
+            vec2 q = vec2(p.x * v_kind.z + p.y * v_kind.w, -p.x * v_kind.w + p.y * v_kind.z);
+            r = length(vec2(q.x * 1.1, q.y * (1.9 + 0.7 * q.x)));
+        } else {
+            float a7 = atan(p.y, p.x) + beat;
+            r = length(p) / (0.62 + 0.16 * sin(a7 * 5.0 + beat * 3.0) + 0.10 * sin(a7 * 9.0 - beat * 2.0));
+        }
+        float in_it = smoothstep(1.0, 0.90, r) * v_more.w;
+        if (in_it < 0.01) discard;
+        o = vec4(mix(v_line.rgb, v_rgb.rgb, smoothstep(0.55, 0.80, r)), in_it);
+        return;
+    }
+    vec3 col = mix(v_rgb.rgb, v_line.rgb, core * 0.85);
+    float a = max(core, glow) * edge * v_more.w;
+    if (kind >= 11 && kind <= 14) {  // 1.0.1 (item 99) a button: its letter on a dark disc, read before any scene
+        float disc = smoothstep(0.88, 0.82, length(p));
+        col = mix(vec3(0.03, 0.04, 0.06), col, max(core, disc < 0.5 ? 1.0 : glow * 0.5));
+        a = max(core * edge, max(disc * 0.86, glow * edge)) * v_more.w;
+    } else if (kind == 16 && full < 0.34) {  // ... the last third of a moment: a green heart, now
+        float heart = smoothstep(0.42, 0.30, length(p));
+        col = mix(col, vec3(0.30, 1.0, 0.45), heart * (1.0 - core));
+        a = max(a, heart * 0.75 * v_more.w);
+    }
+    if (kind >= 17) {  // 1.0.1 (item 99) what his own arm shows: on a dark ground, whatever suit is under it
+        vec2 q = kind == 18 ? vec2(p.x * v_kind.z + p.y * v_kind.w, -p.x * v_kind.w + p.y * v_kind.z) : p;
+        float ground = kind == 17 ? smoothstep(0.90, 0.80, length(p)) : smoothstep(0.03, -0.05, slab(q, kind == 18 ? vec2(0.96, 0.50) : vec2(0.96, 0.66), 0.24));
+        float dim = kind == 17 && full < 0.995 ? smoothstep(0.10, 0.03, abs(length(p) - 0.62)) * 0.30 : 0.0;  // (the way its rim has to go)
+        col = mix(vec3(0.02, 0.03, 0.05), col, max(max(core, glow * 0.45), dim));
+        a = max(core * edge, max(ground * 0.88, glow * 0.4 * edge)) * v_more.w;
+    }
+    if (kind < 11 || kind == 15 || kind == 16) {  // 1.0.1 (item 99) a dark hem round the lines: read before a light wall in the sun
+        float hem = smoothstep(0.26, 0.04, d) * 0.42 * edge * rim * v_more.w * (1.0 - a);
+        col = (col * a + vec3(0.02, 0.02, 0.03) * hem) / max(a + hem, 0.001);
+        a += hem;
+    }
+    if (a < 0.004) discard;
+    o = vec4(col, a);
+}
+)";
+
+// 1.0.1 (item 59 B): the same shapes, hidden by the same rule, into SpaceWarp's motion image: their step (combat_marks.h
+// build_motion puts it where the colour was) and their own depth, as his webs' (space_warp.cpp kWebFs). A line never thinner
+// than two dots of that small image; the glow round it stays the scene's.
+std::string mark_motion_fs() {
+    std::string s = kMarkFs;
+    const std::string out = "out vec4 o;";
+    const size_t a = s.find(out), b = s.find("    float core =");
+    if (a == std::string::npos || b == std::string::npos || b < a) return "";
+    s.resize(b);
+    s.replace(a, out.size(), "layout(location = 0) out vec4 o;");
+    return s + R"(    if (d > max(0.10, v_rgb.a) || max(abs(p.x), abs(p.y)) > 0.96) discard;
+    float z = v_more.x * u_view.y * (u_view.x < 0.0 ? -1.0 : 1.0);
+    float w = u_rows.z * z + u_rows.w;
+    float at = abs(w) > 1e-9 ? (u_rows.x * z + u_rows.y) / w * 0.5 + 0.5 : 0.0;
+    gl_FragDepth = clamp(1.0 - at, 0.0, 1.0);
+    o = vec4(v_rgb.rgb, 0.0);
+}
+)";
+}
 
 // Each output pixel: the game's depth at one probe's place, in three bytes (64 probes: Overlay::kProbeMax).
 const char* kProbeFs = R"(#version 300 es
@@ -812,6 +1058,18 @@ quest::Vec3 index_tip(const Pose& grip, bool left, float curl, float size) {
     Vec3 p[4];
     finger_points(1, std::clamp(curl, 0.0f, 1.0f), size, p);
     return apply(hand_base(grip, left), p[3]);
+}
+
+void hand_lean(bool left, float degrees) {
+    if (!std::isfinite(degrees)) degrees = 0;
+    g_hand_lean[left ? 0 : 1].store(std::clamp(degrees, -kHandLeanMost, kHandLeanMost) * 0.01745329f, std::memory_order_relaxed);
+}
+
+float hand_lean_toward(float now_degrees, float wanted, float dt) {
+    if (!std::isfinite(now_degrees)) now_degrees = 0;
+    if (!std::isfinite(wanted)) wanted = 0;
+    const float step = kHandLeanTurn * (std::isfinite(dt) ? std::clamp(dt, 0.0f, 0.1f) : 0.0f);
+    return now_degrees + std::clamp(wanted - now_degrees, -step, step);
 }
 
 void glove_frame(const Pose& grip, bool left, Vec3& wrist, Vec3& fingers, Vec3& back) {
@@ -1281,6 +1539,9 @@ void Overlay::reset() {
     m_ready = false;
     m_failed = false;
     m_vig_prog = m_probe_prog = m_web_prog = m_web_vao = m_web_vbo = 0;
+    m_mark_prog = m_mark_vao = m_mark_vbo = 0;  // 1.0.1 (item 51)
+    m_mark_move = 0;
+    m_marks_was = MarksWas{};
     m_quad_vao = 0;
     m_fbo = 0;
     m_probe_fbo = m_probe_tex = 0;
@@ -1315,6 +1576,21 @@ bool Overlay::ensure() {
     glEnableVertexAttribArray(1);
     glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(StrandVertex), nullptr);
     glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(StrandVertex), reinterpret_cast<void*>(16));
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    // 1.0.1 (item 51): the fight's prompts (0: none drawn; the log says so once)
+    m_mark_prog = link(kMarkVs, kMarkFs);
+    if (m_mark_prog == 0) LOGE("vr: 1.0.1 combat: the prompts' program did not link: no prompts on the enemies");
+    m_mark_move = m_mark_prog != 0 ? link(kMarkVs, mark_motion_fs().c_str()) : 0;  // 1.0.1 (item 59 B)
+    if (m_mark_prog != 0 && m_mark_move == 0) LOGE("vr: 1.0.1 combat: the prompts are left out of the smoother motion (their shader)");
+    glGenVertexArrays(1, &m_mark_vao);
+    glGenBuffers(1, &m_mark_vbo);
+    glBindVertexArray(m_mark_vao);
+    glBindBuffer(GL_ARRAY_BUFFER, m_mark_vbo);
+    for (int i = 0; i < 5; i++) {  // (1.0.1, item 83: the line's colour the fifth)
+        glEnableVertexAttribArray(i);
+        glVertexAttribPointer(i, 4, GL_FLOAT, GL_FALSE, sizeof(marks::MarkVertex), reinterpret_cast<void*>(16 * i));
+    }
     glBindVertexArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glGenFramebuffers(1, &m_fbo);
@@ -1374,7 +1650,15 @@ void Overlay::draw_eye(const OverlayFrame& frame, unsigned texture, int w, int h
         for (int i = 0; i < 2; i++) corners[i] = build_strand(frame.web[i], eye, fov, h, strand[i]);
     }
     const bool webs = corners[0] + corners[1] > 0;
-    if (frame.vignette <= 0.001f && frame.blink <= 0.001f && !webs) return;
+    // 1.0.1 (item 51): the fight's prompts on the enemies
+    marks::MarkVertex mark_v[marks::kMarkVertices];
+    const int mark_n = frame.mark_count > 0 && finite_pose(eye) ? marks::build(frame.marks, frame.mark_count, eye, fov, mark_v) : 0;
+    const int blood_n = finite_pose(eye) ? std::clamp(frame.blood_count, 0, kBloodMarksMax) : 0;  // 1.0.1 (item 73)
+    if (frame.vignette <= 0.001f && frame.blink <= 0.001f && !webs && mark_n == 0 && blood_n == 0) {
+        if (frame.props != nullptr && finite_pose(eye)) frame.props(texture, w, h, eye, fov, which);  // 1.0.1 (item 78)
+        if (frame.mask != nullptr && finite_pose(eye)) frame.mask(texture, w, h, eye, fov, which);  // 1.0.1 (item 57)
+        return;
+    }
     if (!ensure()) return;
     glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
@@ -1394,6 +1678,8 @@ void Overlay::draw_eye(const OverlayFrame& frame, unsigned texture, int w, int h
         const unsigned rgb = frame.silk_rgb;
         glUniform3f(uloc(m_web_prog, "u_silk"), (rgb >> 16) / 255.f,
                     ((rgb >> 8) & 255) / 255.f, (rgb & 255) / 255.f);
+        glUniform1f(uloc(m_web_prog, "u_sheen"), frame.silk_sheen);
+        glUniform1f(uloc(m_web_prog, "u_lay"), frame.cable ? 420.0f : 95.0f);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, d.valid ? depth : 0);
         glUniform1i(uloc(m_web_prog, "u_depth"), 0);
@@ -1409,6 +1695,41 @@ void Overlay::draw_eye(const OverlayFrame& frame, unsigned texture, int w, int h
             glBufferData(GL_ARRAY_BUFFER, corners[i] * static_cast<GLsizeiptr>(sizeof(StrandVertex)), strand[i],
                          GL_STREAM_DRAW);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, corners[i]);
+        }
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+    if ((frame.mask != nullptr || frame.props != nullptr) && finite_pose(eye)) {  // 1.0.1 (item 57): and this pass's state again after it
+        if (frame.props != nullptr) frame.props(texture, w, h, eye, fov, which);  // (item 78)
+        if (frame.mask != nullptr) frame.mask(texture, w, h, eye, fov, which);
+        glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);
+        glViewport(0, 0, w, h);
+        glEnable(GL_BLEND);
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+    }
+    if ((mark_n > 0 || blood_n > 0) && m_mark_prog != 0) {  // 1.0.1 (item 51)
+        const DepthSpace& d = frame.depth;
+        const unsigned depth = which >= 0 && which < 2 ? frame.eye_depth[which] : 0;
+        glUseProgram(m_mark_prog);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, d.valid ? depth : 0);
+        glUniform1i(uloc(m_mark_prog, "u_depth"), 0);
+        glUniform1i(uloc(m_mark_prog, "u_hide"), d.valid && depth != 0 ? 1 : 0);
+        glUniform2f(uloc(m_mark_prog, "u_turn"), d.flip_x ? 1.0f : 0.0f, d.flip_y ? 1.0f : 0.0f);
+        glUniform4f(uloc(m_mark_prog, "u_rows"), d.p22, d.p23, d.p32, d.p33);
+        glUniform4f(uloc(m_mark_prog, "u_view"), d.forward, d.scale, 1.0f / static_cast<float>(w),
+                    1.0f / static_cast<float>(h));
+        glBindVertexArray(m_mark_vao);
+        glBindBuffer(GL_ARRAY_BUFFER, m_mark_vbo);
+        if (mark_n > 0) {
+            glBufferData(GL_ARRAY_BUFFER, mark_n * static_cast<GLsizeiptr>(sizeof(marks::MarkVertex)), mark_v, GL_STREAM_DRAW);
+            glDrawArrays(GL_TRIANGLES, 0, mark_n);
+        }
+        for (int from = 0; from < blood_n; from += kCombatMarksMax) {
+            const int n = marks::build(frame.blood + from, std::min(kCombatMarksMax, blood_n - from), eye, fov, mark_v);
+            if (n <= 0) continue;
+            glBufferData(GL_ARRAY_BUFFER, n * static_cast<GLsizeiptr>(sizeof(marks::MarkVertex)), mark_v, GL_STREAM_DRAW);
+            glDrawArrays(GL_TRIANGLES, 0, n);
         }
         glBindBuffer(GL_ARRAY_BUFFER, 0);
         glBindTexture(GL_TEXTURE_2D, 0);
@@ -1433,6 +1754,54 @@ void Overlay::draw_eye(const OverlayFrame& frame, unsigned texture, int w, int h
     glDisable(GL_BLEND);
     glBindVertexArray(0);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+void Overlay::draw_marks_motion(const OverlayFrame& frame, int w, int h, const Pose& eye, const float fov[4], int which) {
+    if (which < 0 || which > 1 || w < 1 || h < 1) return;
+    const DepthSpace& d = frame.depth;
+    const unsigned depth = frame.eye_depth[which];
+    if (frame.mark_count > 0 && m_mark_move != 0 && d.valid && depth != 0 && finite_pose(eye)) {
+        const auto depth_at = [&](float ahead) {
+            const float z = ahead * d.scale * (d.forward < 0 ? -1.0f : 1.0f);
+            const float cw = d.p32 * z + d.p33;
+            const float at = std::fabs(cw) > 1e-9f ? (d.p22 * z + d.p23) / cw * 0.5f + 0.5f : -1.0f;
+            return std::isfinite(at) ? at : -1.0f;
+        };
+        marks::MarkVertex v[marks::kMarkVertices];
+        const bool last = m_marks_was.valid && finite_pose(m_marks_was.eye[which]);
+        const int n = marks::build_motion(frame.marks, frame.mark_count, m_marks_was.m, m_marks_was.n, eye,
+                                          last ? &m_marks_was.eye[which] : nullptr, fov, h, depth_at, v, m_marks_moved, m_marks_fresh);
+        if (n > 0) {
+            GLint array_was = 0, vao_was = 0, prog_was = 0;
+            glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &array_was);
+            glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao_was);
+            glGetIntegerv(GL_CURRENT_PROGRAM, &prog_was);
+            glUseProgram(m_mark_move);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, depth);  // (as the pass has it)
+            glUniform1i(uloc(m_mark_move, "u_depth"), 0);
+            glUniform1i(uloc(m_mark_move, "u_hide"), 1);
+            glUniform2f(uloc(m_mark_move, "u_turn"), d.flip_x ? 1.0f : 0.0f, d.flip_y ? 1.0f : 0.0f);
+            glUniform4f(uloc(m_mark_move, "u_rows"), d.p22, d.p23, d.p32, d.p33);
+            glUniform4f(uloc(m_mark_move, "u_view"), d.forward, d.scale, 1.0f / static_cast<float>(w), 1.0f / static_cast<float>(h));
+            glBindVertexArray(m_mark_vao);
+            glBindBuffer(GL_ARRAY_BUFFER, m_mark_vbo);
+            glBufferData(GL_ARRAY_BUFFER, n * static_cast<GLsizeiptr>(sizeof(marks::MarkVertex)), v, GL_STREAM_DRAW);
+            glDrawArrays(GL_TRIANGLES, 0, n);
+            glBindVertexArray(static_cast<GLuint>(vao_was));
+            glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(array_was));
+            glUseProgram(static_cast<GLuint>(prog_was));
+        }
+    }
+    if (which == 0) {
+        m_marks_eye0 = eye;
+        return;
+    }
+    m_marks_was.valid = true;
+    m_marks_was.n = std::clamp(frame.mark_count, 0, kCombatMarksMax);
+    std::copy(frame.marks, frame.marks + m_marks_was.n, m_marks_was.m);
+    m_marks_was.eye[0] = m_marks_eye0;
+    m_marks_was.eye[1] = eye;
 }
 
 void Overlay::probe(const OverlayFrame& frame) {

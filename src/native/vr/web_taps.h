@@ -108,6 +108,26 @@ constexpr double kHold = 0.30;  // a trigger down longer than this is a hold (th
 constexpr int kBallSkill = 21;       // WEB_SHOOT_SILK_BULLET: the web balls
 constexpr float kBallLength = 266.7f;  // ms, its clip; its balls at:
 constexpr float kBall1 = 100.0f, kBall2 = 233.0f;
+// 1.0.1 (item 99): when a web shot begins a web combo: the game asks its web button for one only while a blow of his has landed, that clip's
+// window is open and the combo is bought. A clip it was asked in once has one from the moment its blow lands (a tap waits for the window).
+struct ComboWindow {
+    static constexpr double kSince = 0.06;   // s since it was asked last (it asks every step of the window)
+    unsigned long long has[2] = {0, 0};      // the clips (skills 0..127) it was asked in
+    int skill = -1;                          // the attack that runs
+    bool to_come = false;                    // ... its blow landed and its window is not over
+    double asked_at = -10, step_at = -10;
+    long asks = 0;
+    void asked(int s, double now) {
+        asks++, asked_at = now;
+        if (s >= 0 && s < 128) has[s / 64] |= 1ull << (s % 64);
+    }
+    void step(int s, bool lands, double now) { skill = s, to_come = lands, step_at = now; }
+    bool open(double now) const {
+        if (now - step_at > 0.25) return false;  // (no step of the game's: a pause, the fight over)
+        if (skill > 0 && now - asked_at >= 0 && now - asked_at < kSince) return true;
+        return to_come && skill >= 0 && skill < 128 && (has[skill / 64] >> (skill % 64) & 1ull) != 0;
+    }
+};
 inline bool web_combo(int skill) { return (skill >= 68 && skill <= 70) || (skill >= 74 && skill <= 76); }  // D4 D5 D6, E7 F6 F7
 
 enum Why : int {
@@ -138,6 +158,7 @@ struct Taps {
     struct Ask {
         bool on = false;
         bool aimed = false;  // the game's target was set by that hand's line since the tap
+        bool heard = false;  // 1.0.1 (item 77): its pull shot a long web that was heard, let go at once (web_hold.h)
         double at = 0, ready = 0;
     };
     struct Drop {
@@ -150,6 +171,14 @@ struct Taps {
     bool shot = false;   // the web balls' clip runs
     int shot_hand = -1;  // ... begun by this hand's tap (-1: by the B button)
     int balls = 0;       // ... balls out
+    // 1.0.1 (item 77, one pull is heard once): the web shot (or the web combo) that runs was asked for by a pull heard already: the
+    // game's sounds of its web are left out. A second ball that is another tap's has its own; of a combo, its first web's only.
+    static constexpr double kSameWeb = 0.12;  // s: the game sounds one web of a combo twice (F6: 300 and 333 ms)
+    enum Quiet : int { kSounds = 0, kShotQuiet = 1, kComboQuiet = 2 };
+    int quiet = kSounds;
+    bool took_heard = false;  // of the last taken
+    double quiet_at = -1;     // a combo's web: its first sound left out
+    long hushed = 0;
     long taps[2] = {0, 0};
     long shots = 0, combos = 0, seconds = 0, kept = 0;  // taken: by a shot begun, a web combo, a shot's second ball; kept > 0.1 s
     long refused[kWhys] = {};
@@ -183,7 +212,7 @@ struct Taps {
         tick(now);
         busy = b;
     }
-    void tap(int h, double now) {
+    void tap(int h, double now, bool heard = false) {
         tick(now);
         taps[h]++;
         if (ask[h].on) {
@@ -192,12 +221,14 @@ struct Taps {
         }
         ask[h].on = true;
         ask[h].aimed = false;
+        ask[h].heard = heard;
         ask[h].at = now;
         ask[h].ready = 0;
     }
     void held(int h, double now) { lose(h, kHeld, now); }
     void over(double now) {
         for (int h = 0; h < 2; h++) lose(h, kEnded, now);
+        quiet = kSounds;
         shot = false;
         shot_hand = -1;
         balls = 0;
@@ -223,6 +254,7 @@ struct Taps {
         if (w > 0.1) kept++;
         wait_sum += w;
         wait_most = std::max(wait_most, w);
+        took_heard = ask[h].heard;
         ask[h] = Ask{};
         return h;
     }
@@ -231,14 +263,33 @@ struct Taps {
         shot = skill == kBallSkill;
         balls = 0;
         shot_hand = -1;
+        quiet = kSounds;
+        quiet_at = -1;
         if (shot) {
             shot_hand = take(now);
             shots += shot_hand >= 0 ? 1 : 0;
+            if (shot_hand >= 0 && took_heard) quiet = kShotQuiet;
         } else if (web_combo(skill)) {
-            combos += take(now) >= 0 ? 1 : 0;
+            const bool taken = take(now) >= 0;
+            combos += taken ? 1 : 0;
+            if (taken && took_heard) quiet = kComboQuiet;
         }
     }
+    // The game sounds a web of his now: true = left out, that pull's web was heard as he pulled
+    bool hush(double now) {
+        if (quiet == kSounds) return false;
+        if (quiet == kComboQuiet) {
+            if (quiet_at < 0) quiet_at = now;
+            if (now - quiet_at > kSameWeb) {
+                quiet = kSounds;
+                return false;
+            }
+        }
+        hushed++;
+        return true;
+    }
     void end() {
+        quiet = kSounds;
         shot = false;
         shot_hand = -1;
         balls = 0;
@@ -253,6 +304,7 @@ struct Taps {
                 take(now);
                 seconds++;
                 shot_hand = h;
+                quiet = took_heard ? kShotQuiet : kSounds;  // (this ball is that tap's: its own sound)
             }
         }
         return shot_hand;

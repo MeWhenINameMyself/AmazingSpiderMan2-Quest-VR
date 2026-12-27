@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "vr/space_warp.h"
+#include "vr/warp_jump.h"
 
 using namespace tvr;
 using quest::Pose;
@@ -820,6 +821,169 @@ void frustum_changes() {
     check(without > worst_still * 1.5, "(taken as movement without the lens)", without);
 }
 
+// ---- 1.0.1 (item 107, vr/warp_jump.h): a jump of the room through the city is no movement ---------------------------
+// He plays at 36 pictures a second: his head 1.7 m up and up to 2 m off the room's middle, looking about at up to 600
+// degrees a second; the room carried by his swing and turned about his head by the stick. What SpaceWarp::frame asks.
+struct Play {
+    WarpJump jump;
+    WarpView then;
+    long frame = 100;
+    Vec3 at{0, 0, 0};    // his head in the city, metres
+    float yaw = 0;       // the room's, degrees
+    float look = 0;
+    Vec3 head{1.4f, 1.7f, -1.4f};
+    int cuts = 0;        // warp_motion's own
+    int picture(Vec3 move, float turn_deg, float look_deg = 0) {
+        at = at + move;
+        yaw += turn_deg;
+        look += look_deg;
+        Rig r;
+        r.turn = turn_about({0, 1, 0}, yaw);
+        r.scale = 100;
+        r.at = at * 100.0f - quest::rotate(r.turn, head * 100.0f);
+        const WarpView now = view_of(r, Pose{head, turn_about({0.2f, 1, 0}, look)}, kGame, frame++, true);
+        const WarpMotion m = warp_motion(then, now, {}, {});
+        cuts += m.cut ? 1 : 0;
+        const int why = jump.look(m, now);
+        then = now;
+        return why;
+    }
+};
+void test_jumps() {
+    const float dt = 1.0f / 36;
+    int wrong = 0, turned = 0, pictures = 0;
+    for (int run = 0; run < 40; run++) {  // swings, dives to 60 m/s, landings, walls, webs that pull at once (up to 25 m/s more)
+        Play p;
+        Vec3 v{0, 0, 0};
+        for (int i = 0; i < 400; i++) {
+            v = v + Vec3{rnd(-60, 60), rnd(-60, 60), rnd(-60, 60)} * dt;
+            if (i % 50 == 20) v = v + unit_of({rnd(-1, 1), rnd(-1, 1), rnd(-1, 1)}) * 25.0f;
+            if (i % 90 == 70) v = Vec3{0, 0, 0};
+            if (quest::length(v) > 60) v = unit_of(v) * 60.0f;
+            const float late = i % 37 == 36 ? 2.0f : 1.0f;  // a picture that came a display or two too late
+            const float stick = i % 200 < 120 ? rnd(-1, 1) * 344 * dt : 344 * dt * (i % 200 > 121 ? late : 1.0f);
+            const int why = p.picture(v * (dt * late), stick, rnd(-1, 1) * 400 * dt);
+            wrong += why == kCutStep ? 1 : 0;
+            turned += why == kCutTurn ? 1 : 0;
+            pictures++;
+        }
+    }
+    std::printf("jumps: %d pictures of play: %d taken for a placing, %d for a snap turn\n", pictures, wrong, turned);
+    check(wrong == 0 && turned == 0, "his play is no jump", wrong + turned);
+    for (const float deg : {15.0f, 22.5f, 30.0f, 45.0f, 90.0f, -15.0f, -45.0f}) {
+        for (const float speed : {0.0f, 8.0f, 45.0f}) {
+            Play p;
+            const Vec3 go = Vec3{0.6f, 0, -0.8f} * (speed * dt);
+            for (int i = 0; i < 5; i++) check(p.picture(go, 0, 3) < 0, "before a snap turn: none");
+            const int own = p.cuts;
+            const int why = p.picture(go, deg, 3);
+            check(why == kCutTurn || p.cuts > own, "a snap turn is marked", deg);
+            check(why != kCutStep, "a turn about his head is no step", deg);
+            for (int i = 0; i < 5; i++) check(p.picture(go, 0, 3) < 0, "after a snap turn: none");
+        }
+    }
+    for (const float far : {1.3f, 2.0f, 3.5f}) {
+        for (const float speed : {0.0f, 4.0f, 9.0f}) {
+            Play p;
+            const Vec3 go = Vec3{0, -0.5f, -0.8660254f} * (speed * dt);
+            for (int i = 0; i < 5; i++) p.picture(go, 0);
+            check(p.picture(go + Vec3{far, 0, 0}, 0) == kCutStep, "a placing is marked", far);
+            for (int i = 0; i < 5; i++) check(p.picture(go, 0) < 0, "after a placing: none");
+        }
+    }
+    {
+        Play p;  // two in a row: the second goes through (a wrong call costs one made picture, never a run of them)
+        for (int i = 0; i < 4; i++) p.picture({0, 0, 0}, 0);
+        check(p.picture({1.5f, 0, 0}, 0) == kCutStep && p.picture({1.5f, 0, 0}, 0) < 0 && p.picture({1.5f, 0, 0}, 0) < 0,
+              "one mark for a start, not a run of them");
+        p.picture({0, 0, 0}, 0), p.picture({0, 0, 0}, 0);
+        check(p.picture({0, 0, 0}, 20) == kCutTurn && p.picture({1.5f, 0, 0}, 0) < 0, "never two pictures in a row marked by this rule");
+    }
+    WarpView a, b;
+    a.valid = b.valid = true;
+    a.frame = 4, b.frame = 5;
+    WarpMotion m;
+    m.cut = true;
+    check(warp_cut_why(a, b, m) == kCutFar, "why: over 4 m or 25 degrees");
+    m.lens_cut = true;
+    check(warp_cut_why(a, b, m) == kCutLens, "why: another frustum");
+    b.anchor = 2;
+    check(warp_cut_why(a, b, m) == kCutRecentre, "why: recentred");
+    b.kind = 1;
+    check(warp_cut_why(a, b, m) == kCutView, "why: another view");
+    b.frame = 7;
+    check(warp_cut_why(a, b, m) == kCutFirst, "why: the first after a pause");
+}
+
+// ---- 1.0.1 (item 107, option warp_edges): thin things and edges in the made pictures --------------------------------
+// The sizes his headset has: a picture of 2016 dots across, its depth's copy every second dot (an edge's depth the mean of
+// the four anti-aliasing looks), a motion image of 420. A post 6 m away before a wall 60 m away, his swing 0.8 m sideways
+// in a picture: how many of the post's picture dots are carried on with the wall's movement. And a road under his feet,
+// where nothing is an edge.
+struct Look {
+    const WarpView* v = nullptr;
+    double x0 = 0, x1 = 0;  // the post's columns
+    bool road = false;
+    float depth_at(double metres) const {
+        const Mat4& c = v->base_to_clip[0];
+        const double z = metres * 100 * (c.at(3, 2) > 0 ? 1 : -1);
+        return float((c.at(2, 2) * z + c.at(2, 3)) / (c.at(3, 2) * z) * 0.5 + 0.5);
+    }
+    static float of(void* ctx, float u, float v) {
+        const Look& l = *static_cast<const Look*>(ctx);
+        if (l.road) {  // (the eye 1.7 m over it, level; 45 degrees down at the picture's edge)
+            const double down = std::fabs(std::floor(double(v) * 1056) + 0.5 - 528) / 528;
+            return l.depth_at(std::min(1.7 / std::max(1e-4, down), 2000.0));
+        }
+        const double col = std::floor(double(u) * 1008) * 2;
+        int on = 0;
+        for (int s = 0; s < 4; s++) on += col + (s + 0.5) / 4 > l.x0 && col + (s + 0.5) / 4 < l.x1 ? 1 : 0;
+        return (l.depth_at(6) * on + l.depth_at(60) * (4 - on)) / 4;
+    }
+};
+void test_thin() {
+    Rig r;
+    r.turn = Quat{0, 0, 0, 1}, r.at = Vec3{0, 0, 0}, r.scale = 100;
+    Rig moved = r;
+    moved.at = Vec3{80, 0, 0};
+    const Pose head{{0, 0, 0}, {0, 0, 0, 1}};
+    const WarpView a = view_of(r, head, kGame, 1, false), b = view_of(moved, head, kGame, 2, false);
+    const WarpMotion m = warp_motion(a, b, {}, {});
+    Look l;
+    l.v = &b;
+    const float post = l.depth_at(6), wall = l.depth_at(60);
+    for (const double wide : {3.0, 6.0, 12.0}) {
+        long dots = 0, torn[2] = {}, drawn_along[2] = {}, wall_dots = 0;
+        for (int k = 0; k < 400; k++) {
+            l.x0 = 900 + rnd(0, 200), l.x1 = l.x0 + wide;
+            for (int edges = 0; edges < 2; edges++) {
+                for (int d = int(l.x0) - 8; d < int(l.x1) + 8; d++) {
+                    const bool on = d + 0.5 > l.x0 && d + 0.5 < l.x1;
+                    const int mx = int((d + 0.5) / 4.8);  // the motion image's dot this picture dot is carried by
+                    const WarpSample s = warp_pixel(m, 0, mx + 0.5f, 220.5f, 420, 440, false, Look::of, &l, edges ? kWarpEdgeNearer : 0.0f);
+                    const bool as_post = s.depth < 0.5f * (post + wall);
+                    if (on) torn[edges] += as_post ? 0 : 1, dots += edges;
+                    else drawn_along[edges] += as_post ? 1 : 0, wall_dots += edges;
+                }
+            }
+        }
+        std::printf("a post %.0f dots wide: %.1f %% of it torn off in the made pictures, with clean edges %.1f %% (of the wall within 8 "
+                    "dots carried with it: %.1f %%, then %.1f %%)\n", wide, 100.0 * torn[0] / dots, 100.0 * torn[1] / dots,
+                    100.0 * drawn_along[0] / wall_dots, 100.0 * drawn_along[1] / wall_dots);
+        check(torn[0] > 0 && torn[1] * 3 < torn[0], "a thin thing stays whole with clean edges", double(torn[1]) / torn[0]);
+    }
+    l.road = true;
+    int bent = 0, rows = 0;
+    for (int y = 0; y < 440; y++) {
+        const WarpSample one = warp_pixel(m, 0, 210.5f, y + 0.5f, 420, 440, false, Look::of, &l, 0);
+        const WarpSample five = warp_pixel(m, 0, 210.5f, y + 0.5f, 420, 440, false, Look::of, &l, kWarpEdgeNearer);
+        if (one.depth > l.depth_at(30)) continue;
+        rows++;
+        bent += std::memcmp(&one, &five, sizeof one) != 0 ? 1 : 0;
+    }
+    check(rows > 100 && bent == 0, "a road to 30 m is no edge: as before", bent);
+}
+
 int main() {
     frustum_changes();
     const float kAxes[2][3] = {{1, 1, -1 * -1.0f}, {1, -1, -1}};  // GL's view, and the game's (y flipped, looks along +z)
@@ -936,6 +1100,8 @@ int main() {
     test_columns();
     test_edges();
     test_auto();
+    test_jumps();
+    test_thin();
     std::printf(g_bad == 0 ? "ALL PASS\n" : "%d FAILED\n", g_bad);
     return g_bad == 0 ? 0 : 1;
 }

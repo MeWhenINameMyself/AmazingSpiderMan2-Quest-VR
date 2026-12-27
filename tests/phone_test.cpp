@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "vr/phone.h"
+#include "vr/phone_map.h"
 
 using namespace tvr;
 using quest::Pose;
@@ -429,6 +430,98 @@ int main() {
         CHECK(u == 0.2f && v == 0.3f && !slop.moving, "0.6.9 I: a new touch where it went down");
     }
 
+    // 1.0.1 (item 44): the Game app's Close closes the game's menu, every way, and says how it ended. A frame every 1/72 s.
+    {
+        using C = PhoneMenuCloser;
+        struct Run { int starts = 0, bs = 0; double first_press = -1; C::End end = C::kBusy; double end_at = -1; };
+        // menus(t): the game's menu up at t; presses change it via the lambda's state
+        auto run = [](C& c, double from, double to, auto menus_at, auto blocked_at, auto press) {
+            Run r;
+            for (double t = from; t < to; t += 1.0 / 72) {
+                const C::Press p = c.step(menus_at(t), blocked_at(t), t);
+                if (p != C::kNone && r.first_press < 0) r.first_press = t;
+                if (p == C::kStart) r.starts++;
+                if (p == C::kB) r.bs++;
+                if (p != C::kNone) press(p, t);
+                if (c.end != C::kBusy && r.end == C::kBusy) r.end = c.end, r.end_at = t;
+            }
+            return r;
+        };
+        auto never = [](double) { return false; };
+        // (a) the menu up: Start at once, it closes, said closed; no B after it went
+        {
+            C c;
+            double gone = 1e9;
+            c.arm(0.0, 0.0, 0.0);
+            Run r = run(c, 0.0, 3.0, [&](double t) { return t < gone; }, never,
+                        [&](C::Press p, double t) { if (p == C::kStart) gone = t + 0.15; });
+            CHECK(r.starts == 1 && r.bs == 0 && r.first_press < 0.02 && r.end == C::kClosed && !c.armed(),
+                  "44: the menu up, Close: one Start (%d), no B (%d), closed (%d)", r.starts, r.bs, r.end);
+        }
+        // (b) Close before the menu came (its opening Start already sent): nothing pressed until it stands, then closed as it
+        // comes, never a Start within the settle of its coming (0.6.5 went Home and the menu then opened over Home)
+        {
+            C c;
+            double gone = 1e9;
+            const double came = 0.8;
+            c.arm(0.3, C::kSettle, 0.0 + 1.5);
+            Run r = run(c, 0.3, 4.0, [&](double t) { return t >= came && t < gone; }, never,
+                        [&](C::Press p, double t) { if (p == C::kStart) gone = t + 0.15; });
+            CHECK(r.starts == 1 && r.first_press >= came + C::kSettle - 1e-6 && r.end == C::kClosed,
+                  "44: closed before the menu came: it waits, then one Start %.2f s after it came (%d), closed (%d)",
+                  r.first_press - came, r.starts, r.end);
+        }
+        // (c) Close before the menu came, and it never does: nothing pressed, said so at the card's own 1.5 s
+        {
+            C c;
+            c.arm(0.3, C::kSettle, 1.5);
+            Run r = run(c, 0.3, 3.0, never, never, [](C::Press, double) {});
+            CHECK(r.starts + r.bs == 0 && r.end == C::kNeverCame && r.end_at >= 1.5 && r.end_at < 1.53 && !c.armed(),
+                  "44: the menu never came: no press (%d), said at %.2f s (%d)", r.starts + r.bs, r.end_at, r.end);
+        }
+        // (d) a sub-screen: Start then B a level each press until it goes (here two levels after the Start)
+        {
+            C c;
+            int levels = 3;
+            c.arm(0.0, 0.0, 0.0);
+            Run r = run(c, 0.0, 6.0, [&](double) { return levels > 0; }, never, [&](C::Press, double) { levels--; });
+            CHECK(r.starts == 1 && r.bs == 2 && r.end == C::kClosed, "44: a sub-screen: Start + 2 B (%d + %d), closed (%d)",
+                  r.starts, r.bs, r.end);
+        }
+        // (e) it stays open whatever is pressed: Start + kMaxB B, then SAID (kStayed), never a silent give-up; Close again works
+        {
+            C c;
+            c.arm(0.0, 0.0, 0.0);
+            Run r = run(c, 0.0, 8.0, [](double) { return true; }, never, [](C::Press, double) {});
+            CHECK(r.starts == 1 && r.bs == C::kMaxB && r.end == C::kStayed && !c.armed(),
+                  "44: it stays open: Start + %d B (%d + %d), then said (%d)", C::kMaxB, r.starts, r.bs, r.end);
+            c.arm(8.0, 0.0, 8.0);
+            CHECK(c.armed() && c.step(true, false, 8.0) == C::kStart, "44: Close again after it stayed: a fresh Start");
+        }
+        // (f) under the VR menu nothing is pressed (the Start would be swallowed, a B would close the VR menu); after it
+        // closes a settle, then the close goes on (0.6.5's presses waited with no settle)
+        {
+            C c;
+            double gone = 1e9;
+            c.arm(0.0, 0.0, 0.0);
+            Run r = run(c, 0.0, 6.0, [&](double t) { return t < gone; }, [](double t) { return t < 3.0; },
+                        [&](C::Press p, double t) { if (p == C::kStart) gone = t + 0.15; });
+            CHECK(r.first_press >= 3.0 + C::kSettle - 1e-6 && r.starts == 1 && r.end == C::kClosed,
+                  "44: under the VR menu: the first press %.2f s after it closed (%d Start), closed (%d)", r.first_press - 3.0,
+                  r.starts, r.end);
+        }
+        // (g) a second Close while closing is the same close (no second Start: Start is the game's toggle)
+        {
+            C c;
+            c.arm(0.0, 0.0, 0.0);
+            CHECK(c.step(true, false, 0.0) == C::kStart, "44: the first Start");
+            c.arm(0.1, 0.0, 0.1);
+            CHECK(c.step(true, false, 0.7) == C::kB, "44: a second Close while closing sent another Start");
+        }
+        std::printf("phone_test: 1.0.1 (item 44) the Game app's Close: closed at once, closed as a late menu comes, never-came "
+                    "said, sub-screens backed out, a menu that stays said, nothing pressed under the VR menu\n");
+    }
+
     // 7. the holding hand's stick: one press at a push, again after 0.45 s held, then every 0.12 s; a stick held as it
     // began says nothing until the centre
     {
@@ -640,8 +733,157 @@ int main() {
 #endif
     }
 
+    {  // 1.0.1 (item 23) the Map app and its crime alerts (phone_map.h)
+        const float logged[9] = {-108008.0f, 194546.0f, 120013.0f, -174650.0f, 1704.0f, 2762.4f, 80.0f, 0.0f, 0.0f};
+        CHECK(map_frame_usable(logged), "23: the game's own frame (every log) is the city map's");
+        float bad[9];
+        std::copy(logged, logged + 9, bad);
+        bad[2] = NAN;
+        CHECK(!map_frame_usable(bad), "23: a frame not read right (NaN) is not used");
+        std::copy(logged, logged + 9, bad);
+        bad[3] = 0.0f;  // (another shape)
+        CHECK(!map_frame_usable(bad), "23: a frame of another shape is not used");
+        const float zero[9] = {};
+        CHECK(!map_frame_usable(zero), "23: an empty frame is not used");
+        float x = -1, y = -1;
+        CHECK(map_px(kMapWorld, kMapWorld[0], kMapWorld[1], x, y) && std::fabs(x) < 1e-3f && std::fabs(y) < 1e-3f,
+              "23: the world rect's first corner is the map's top left (%.3f, %.3f)", x, y);
+        CHECK(map_px(kMapWorld, kMapWorld[2], kMapWorld[3], x, y) && std::fabs(x - kMapW) < 0.01f &&
+                  std::fabs(y - kMapH) < 0.01f, "23: its second the bottom right (%.2f, %.2f)", x, y);
+        CHECK(map_px(kMapWorld, 0.5f * (kMapWorld[0] + kMapWorld[2]), 0.5f * (kMapWorld[1] + kMapWorld[3]), x, y) &&
+                  std::fabs(x - kMapW / 2) < 0.01f && std::fabs(y - kMapH / 2) < 0.01f, "23: its middle the middle");
+        // the world's square on the map is square (the picture's shape is the rect's): 100 m east = 100 m south in map px
+        float ax, ay, bx, by, cx, cy;
+        map_px(kMapWorld, 0, 0, ax, ay);
+        map_px(kMapWorld, 10000, 0, bx, by);
+        map_px(kMapWorld, 0, -10000, cx, cy);
+        CHECK(std::fabs((bx - ax) - (cy - ay)) < 0.01f * (bx - ax) && std::fabs(by - ay) < 1e-3f && std::fabs(cx - ax) < 1e-3f,
+              "23: a world square is a map square (%.3f x %.3f map px)", bx - ax, cy - ay);
+        float ux, uy;
+        CHECK(map_way(kMapWorld, 1, 0, ux, uy) && std::fabs(ux - 1) < 1e-5f && std::fabs(uy) < 1e-5f,
+              "23: the world's +x is the map's right");
+        CHECK(map_way(kMapWorld, 0, 1, ux, uy) && std::fabs(ux) < 1e-5f && std::fabs(uy + 1) < 1e-5f,
+              "23: the world's +y is the map's up (its rect's y falls down the picture)");
+        CHECK(map_way(kMapWorld, 3, 3, ux, uy) && std::fabs(ux * ux + uy * uy - 1) < 1e-5f && std::fabs(ux + uy) < 2e-3f,
+              "23: a way between them, unit, at 45 degrees on the map too (the rect is square to 0.1%%)");
+
+        CHECK(!map_way(kMapWorld, 0, 0, ux, uy), "23: no way from a standstill");
+        CHECK(!map_px(kMapWorld, NAN, 0, x, y), "23: no place from an unread one");
+        const float least = map_zoom_least(), bw = kMapBoxR - kMapBoxL, bh = kMapBoxB - kMapBoxT;
+        CHECK(kMapW * least <= bw + 1e-3f && kMapH * least <= bh + 1e-3f &&
+                  (std::fabs(kMapW * least - bw) < 1e-3f || std::fabs(kMapH * least - bh) < 1e-3f),
+              "23: the slider's bottom shows the whole city in the box (%.0f x %.0f of %.0f x %.0f)", kMapW * least,
+              kMapH * least, bw, bh);
+        CHECK(std::fabs(map_zoom_at(0) - least) < 1e-6f && std::fabs(map_zoom_at(1) - kMapZoomMost) < 1e-4f &&
+                  map_zoom_at(-1) == map_zoom_at(0) && map_zoom_at(2) == map_zoom_at(1),
+              "23: the slider from the whole city to %.0f picture px a map px, held at its ends", kMapZoomMost);
+        bool rising = true;
+        for (int i = 1; i <= 16; i++) {
+            const float r = map_zoom_at(i / 16.0f) / map_zoom_at((i - 1) / 16.0f);
+            rising = rising && r > 1.0f && std::fabs(r - std::pow(kMapZoomMost / least, 1.0f / 16.0f)) < 1e-3f;
+        }
+        CHECK(rising, "23: the slider zooms evenly (the same ratio each step)");
+        float px, py;
+        map_on_picture(600, 900, 2.0f, 600, 900, px, py);
+        CHECK(std::fabs(px - 0.5f * (kMapBoxL + kMapBoxR)) < 1e-3f && std::fabs(py - 0.5f * (kMapBoxT + kMapBoxB)) < 1e-3f,
+              "23: the view's centre is the box's");
+        map_on_picture(600, 900, 2.0f, 610, 880, px, py);
+        CHECK(std::fabs(px - 0.5f * (kMapBoxL + kMapBoxR) - 20) < 1e-3f && std::fabs(py - 0.5f * (kMapBoxT + kMapBoxB) + 40) < 1e-3f,
+              "23: a map px is `zoom` picture px");
+        CHECK(kMapBoxL < kMapSlideX - 40 && kMapSlideX + 40 < kMapBoxR && kMapBoxT < kMapSlideT && kMapSlideB < kMapBoxB,
+              "23: the slider inside the box's right side");
+        // the crime's sound, read no further than its end
+        CHECK(crime_sound("ev_sfx_map_new_mision") && crime_sound("ev_sfx_map_new_mision||0|3000"),
+              "23: the game's sound of a crime started (and with the game's suffix)");
+        const char cut[] = {'e', 'v', '_', 's', 'f', 'x', 0, 'm', 'a', 'p'};
+        CHECK(!crime_sound("ev_sfx_map_new_mis") && !crime_sound("ev_sfx_map_new_mision2") && !crime_sound(nullptr) &&
+                  !crime_sound("EV_VO_SPIDERMAN_NEWMISSION") && !crime_sound("ev_sfx_phone_ring_lp") && !crime_sound(cut),
+              "23: no other sound (nor a part, a longer one, the voice line, a name cut short)");
+        // the alert: its place is the game's target as it changes after the sound; the buzz after a fight
+        CrimeAlerts a;
+        float cx2 = -1, cy2 = -1;
+        CHECK(a.step(0.0, true, 5, 1, 2, cx2, cy2) == CrimeAlerts::kNothing, "23: no alert without the sound");
+        a.sound(10.0, 5);
+        CHECK(a.step(10.1, true, 5, 100, 200, cx2, cy2) == CrimeAlerts::kNothing && a.waiting(),
+              "23: the target it had before the sound is not the crime's");
+        a.sound(10.5, 7);  // (a second sound meanwhile: the target before the first still the one to differ from)
+        CHECK(a.step(10.6, false, CrimeAlerts::kNoTarget, NAN, NAN, cx2, cy2) == CrimeAlerts::kNothing,
+              "23: no target read: waits");
+        CHECK(a.step(10.7, true, 9, 300, 400, cx2, cy2) == CrimeAlerts::kPlaced && cx2 == 300 && cy2 == 400 && !a.waiting(),
+              "23: a new target after the sound is the crime's place");
+        CHECK(!a.buzz(10.7, true) && !a.buzz(25.0, true), "23: no buzz in a fight");
+        CHECK(a.buzz(26.0, false) && !a.buzz(26.1, false) && a.buzz(26.0 + CrimeAlerts::kTickGap, false) &&
+                  !a.buzz(27.0, false), "23: a soft double tick once the fight is over, once");
+        CrimeAlerts b;
+        b.sound(0.0, CrimeAlerts::kNoTarget);
+        CHECK(b.step(CrimeAlerts::kWait - 0.01, true, CrimeAlerts::kNoTarget, 0, 0, cx2, cy2) == CrimeAlerts::kNothing &&
+                  b.step(CrimeAlerts::kWait, true, CrimeAlerts::kNoTarget, 0, 0, cx2, cy2) == CrimeAlerts::kUnplaced,
+              "23: no new target within %.0f s: an alert without a place", CrimeAlerts::kWait);
+        CHECK(!b.buzz(CrimeAlerts::kWait + CrimeAlerts::kBuzzWait + 0.1, true) &&
+                  !b.buzz(CrimeAlerts::kWait + CrimeAlerts::kBuzzWait + 1, false) && b.unbuzzed == 1,
+              "23: a buzz kept back by a fight longer than %.0f s is dropped (the alert waits on the phone)",
+              CrimeAlerts::kBuzzWait);
+        // 1.0.1 (item 53): the buzz never nags: once per crime, and at least kBuzzGap between buzzes
+        CrimeAlerts d;
+        float dx = 0, dy = 0;
+        d.sound(0.0, 1);
+        CHECK(d.step(0.5, true, 9, 1, 1, dx, dy) == CrimeAlerts::kPlaced && d.buzz(0.5, false) &&
+                  d.buzz(0.5 + CrimeAlerts::kTickGap, false) && d.buzzed == 1, "53: a new crime: its double tick");
+        d.sound(5.0, 9);  // the game's crime sound again for the same crime (its target goes 9 -> 4 -> 9)
+        d.step(5.1, true, 4, 2, 2, dx, dy);
+        d.sound(6.0, 4);
+        CHECK(d.step(6.1, true, 9, 1, 1, dx, dy) == CrimeAlerts::kPlaced && !d.buzz(6.1, false) && !d.buzz(7.0, false) &&
+                  d.same == 1, "53: the same crime told again: no buzz");
+        d.sound(10.0, 9);
+        CHECK(d.step(10.1, true, 11, 3, 3, dx, dy) == CrimeAlerts::kPlaced && !d.buzz(10.1, false) && d.quieted >= 1,
+              "53: another crime 10 s later: told on the phone, no buzz (%.0f s apart at least)", CrimeAlerts::kBuzzGap);
+        d.sound(60.0, 11);
+        CHECK(d.step(60.1, true, 12, 4, 4, dx, dy) == CrimeAlerts::kPlaced && d.buzz(60.1, false) && d.buzzed == 2,
+              "53: a new crime a minute later: its double tick");
+        long ticks = 0;
+        CrimeAlerts e;
+        for (int i = 0; i < 40; ++i) {  // the crime sound 40 times in 10 minutes, a new target each time
+            e.sound(i * 15.0, i);
+            e.step(i * 15.0 + 0.2, true, 100 + i, 1, 1, dx, dy);
+            for (double t = i * 15.0 + 0.2; t < i * 15.0 + 1.0; t += 0.05) ticks += e.buzz(t, false) ? 1 : 0;
+        }
+        CHECK(e.buzzed <= 600 / CrimeAlerts::kBuzzGap + 1 && ticks == 2 * e.buzzed, "53: 40 crimes in 10 min: %ld buzzes, at most "
+              "one per %.0f s", e.buzzed, CrimeAlerts::kBuzzGap);
+        // 1.0.1 (item 53): a crime he reaches or begins: no alert, or it leaves the phone; its buzz dropped
+        CrimeAlerts r;
+        r.sound(0.0, 1);
+        CHECK(r.step(0.3, true, 20, 5, 5, dx, dy) == CrimeAlerts::kPlaced && r.reached(0.3, 20, 25.0f, false) &&
+                  !r.buzz(0.3, false) && !r.buzz(1.0, false) && r.buzzed == 0, "53: a crime 25 m away as it starts: no alert, no buzz");
+        CrimeAlerts r2;
+        r2.sound(0.0, 1);
+        r2.step(0.3, true, 21, 5, 5, dx, dy);
+        CHECK(!r2.reached(0.3, 21, 300.0f, false) && !r2.reached(5.0, 21, 200.0f, true), "53: 300 m off; a fight 200 m off: not reached");
+        CHECK(r2.reached(30.0, 21, 90.0f, true) && !r2.reached(31.0, 21, 10.0f, false), "53: a fight 90 m from it: reached, once");
+        CrimeAlerts r3;
+        r3.sound(0.0, 1);
+        r3.step(0.3, true, 22, 5, 5, dx, dy);
+        CHECK(!r3.reached(1.0, 22, 120.0f, false) && r3.reached(60.0, 22, 35.0f, false), "53: he swings to it: reached at 35 m");
+        CrimeAlerts r4;
+        r4.sound(0.0, CrimeAlerts::kNoTarget);
+        r4.step(CrimeAlerts::kWait, true, CrimeAlerts::kNoTarget, 0, 0, dx, dy);
+        CHECK(!r4.reached(10.0, 5, 10.0f, false) && r4.reached(60.0, 5, 500.0f, true), "53: no place: a fight soon after = reached");
+        CrimeAlerts r5;
+        r5.sound(0.0, CrimeAlerts::kNoTarget);
+        r5.step(CrimeAlerts::kWait, true, CrimeAlerts::kNoTarget, 0, 0, dx, dy);
+        CHECK(!r5.reached(CrimeAlerts::kUnplacedLife + 10.0, 5, 10.0f, true), "53: no place: a fight much later is another");
+        CrimeAlerts c2;
+        c2.sound(0.0, 3);
+        c2.clear();
+        CHECK(c2.step(1.0, true, 8, 1, 1, cx2, cy2) == CrimeAlerts::kNothing && !c2.buzz(1.0, false),
+              "23: the option off: nothing waits");
+        std::printf("phone_test: 1.0.1 (item 23) the Map: the world rect to the city map (corners, square, ways), the slider "
+                    "from the whole city (%.3f) to %.0f picture px a map px, the crime's sound alone, its place from the "
+                    "target's change, its buzz after fights\n", least, kMapZoomMost);
+    }
+
     std::vector<PhoneVertex> all;
     std::printf("phone_test: %d triangles in a %.1f x %.1f cm phone, its picture %.1f x %.1f cm; in a relaxed raised hand "
+
                 "its glass %.0f degrees off the eyes and %.0f from upright (anywhere before the chest at most %.0f and %.0f): %s\n", build_phone_mesh(s, all),
                 s.width * 100, s.length * 100, s.screen_w * 100, s.screen_h * 100, mid_face, mid_up, most_face, most_up,
                 g_bad == 0 ? "all cases hold" : "FAILED");

@@ -73,15 +73,37 @@ def wiring():
     # the shot: the swing's own sound as the web leaves the hand (and the zip and the catch keep theirs)
     shot = tasm2vr[tasm2vr.find("p.rope.shoot(shooter, dir"):]
     shot = shot[:shot.find("if (p.rope.state == RopeState::kNone)")]
-    if "p.sounded = game_sounds_work() && game_sound(web_sound::kShot);" not in shot:
+    if "p.sounded = p.sound.leaves(now, 0.35) || (game_sounds_work() && game_sound(web_sound::kShot));" not in shot or \
+            "p.sound.left(now, p.sounded);" not in shot:
         bad.append("tasm2vr.cpp: the shot plays the swing's web sound (web_sound::kShot) and notes that it did")
     if 'game_sound("ev_mc_web_shot")' in shot:
         bad.append("tasm2vr.cpp: the shot still plays the combat/zip shot sound")
-    # (0.6.11: and once as the zip where he looks, look_zip)
-    if tasm2vr.count('game_sound("ev_mc_web_shot")') != 2:
-        bad.append("tasm2vr.cpp: the zip keeps \"ev_mc_web_shot\" (once)")
-    if tasm2vr.count('game_sound("ev_mc_web_tension")') != 1:
-        bad.append("tasm2vr.cpp: the catch keeps \"ev_mc_web_tension\"")
+    # (0.6.11: and once as the zip where he looks, look_zip; 1.0.1, item 77: and the pull off the ground or a wall)
+    if tasm2vr.count('game_sound("ev_mc_web_shot")') != 3:
+        bad.append("tasm2vr.cpp: the zip, the zip where he looks and the pull off the ground have \"ev_mc_web_shot\"")
+    # 1.0.1 (item 77): the shot's sound is asked for before the game's step, in phys_webs_pulled, which runs before it
+    pulled = body_of(tasm2vr, "void phys_webs_pulled(const MotionEvents& mev, bool play, double now) {")
+    if "p.sound.trigger(now, game_sounds_work() && game_sound(web_sound::kShot));" not in pulled:
+        bad.append("tasm2vr.cpp: the shot's sound at the trigger (phys_webs_pulled)")
+    if "if (launch || l > sc) game_sound(\"ev_mc_web_shot\");" not in pulled:
+        bad.append("tasm2vr.cpp: the pull off the ground or a wall sounds")
+    call, step = tasm2vr.find("phys_webs_pulled(mev, play_3d, now);"), tasm2vr.find("const double t_step0 = now_seconds();")
+    if call < 0 or step < 0 or call > step:
+        bad.append("tasm2vr.cpp: phys_webs_pulled runs before the game's step")
+    if "if (!together) game_sound(\"ev_mc_web_shot\");" not in tasm2vr:
+        bad.append("tasm2vr.cpp: both hands' zip cracks once")
+    if "if (!p.sounded && p.sound.retry(now) && game_sounds_work() && game_sound(web_sound::kShot))" not in tasm2vr:
+        bad.append("tasm2vr.cpp: a shot whose sound could not play is tried again")
+    if tasm2vr.count("game_sound(web_sound::kTension);") != 2:
+        bad.append("tasm2vr.cpp: the catch and the other hand's take have \"ev_mc_web_tension\"")
+    # the game's own second tension: its name read as empty, never the port's own (t_port_sound), before anything else
+    ev = body_of(events, "bool sound_event_hook(Cpu& cpu) {")
+    k = ev.find("if (web_sound::drop_tension(n, true, port_sound_playing())) {")
+    if k < 0 or k > ev.find("if (!g_event_on") or 'w[2] += static_cast<std::uint32_t>(sizeof("ev_mc_web_tension") - 1);' not in ev:
+        bad.append("game_events.cpp: sound_event_hook leaves the game's own web tension out")
+    play = body_of(sense, "bool play_event(const char* name) {")
+    if not re.search(r"t_port_sound = true;\n    game_call\(kPlayEvent, args, 7\);\n    t_port_sound = false;", play):
+        bad.append("spidey_sense.cpp: the port's own sound calls are marked")
     if "bool sounded = false;" not in tasm2vr[tasm2vr.find("struct PhysWeb {"):tasm2vr.find("PhysWeb g_phys[2];")]:
         bad.append("tasm2vr.cpp: PhysWeb.sounded")
     flag = tasm2vr.find("web_sound_copies(play_3d && g_first_person && g_physics_on && copies);")
@@ -102,8 +124,9 @@ def wiring():
     first = hook.find('std::strcmp(n, "landing_sound")')
     if drop < 0 or first < 0 or drop > first or "return true;" not in hook[drop:first]:
         bad.append("game_events.cpp: anim_event_hook leaves the copy out (returns before the game's handler) ahead of its compares")
-    if hook.count("return true;") != 1:
-        bad.append("game_events.cpp: anim_event_hook skips the game's handler for that sound alone")
+    # (1.0.1, session 93: and for the web shot of a pull that was heard already, test_web_hold.py)
+    if hook.count("return true;") != 2 or "if (web_sound::shot_event(n) && web_shot_heard()) return true;" not in hook:
+        bad.append("game_events.cpp: anim_event_hook skips the game's handler for those two sounds alone")
     if "void web_sound_copies(bool on) { g_web_sound_copies.store(on, std::memory_order_relaxed); }" not in events or \
             "void web_sound_copies(bool on);" not in events_h:
         bad.append("game_events: web_sound_copies")
@@ -115,8 +138,22 @@ def wiring():
     works = body_of(sense, "bool game_sounds_work() {")
     if "calls_allowed()" not in works or "kSoundManager" not in works or "g_drained_at" not in works:
         bad.append("spidey_sense.cpp: game_sounds_work needs the calls, the sound manager and the game's step taking the queue")
-    if "g_drained_at.store(hit_stop_clock(), std::memory_order_relaxed);" not in sense:
-        bad.append("spidey_sense.cpp: the step hook notes when it took the queue")
+    # 1.0.1 (web_sound.h Takers): the gameplay's step hook takes the queue and notes it; the HUD's update takes it in a step
+    # whose gameplay the game skipped (it holds its play: the tutorial's cards after a load)
+    hook = body_of(sense, "bool spidey_slowmo_hook(Cpu& cpu) {")
+    if not re.search(r"g_takers\.step\(hit_stop_clock\(\)\);[^\n]*\n    take_sounds\(\);\n    return false;", hook):
+        bad.append("spidey_sense.cpp: the step hook takes the queue and notes it (g_takers.step, take_sounds)")
+    takes = body_of(sense, "int take_sounds() {")
+    if "play_event(name)" not in takes or "g_drained_at.store(g_takers.taken_at" not in takes:
+        bad.append("spidey_sense.cpp: take_sounds plays the queue and notes when")
+    if "if (!g_takers.hud(hit_stop_clock())) return;" not in body_of(sense, "void game_sounds_hud_step() {"):
+        bad.append("spidey_sense.cpp: game_sounds_hud_step takes the queue only in a step the gameplay skipped")
+    if "void game_sounds_hud_step();" not in sense_h:
+        bad.append("spidey_sense.h: no game_sounds_hud_step")
+    clips = body_of(events, "bool hud_clips_hook(Cpu& cpu) {")
+    i, j = clips.find("kLinesVt + kBias"), clips.find("game_sounds_hud_step();")
+    if i < 0 or j < 0 or j < i or j > clips.find("if (s_blocked)"):
+        bad.append("game_events.cpp: hud_clips_hook (the lines' widget alone) calls game_sounds_hud_step before its own guard")
     # fights: the port shoots no web of its own there (the game's own web sounds stay as they are)
     if "if (trig[h] > 0.55f && !m_trig_spent[h] && !in.pointer_trigger && !fighting && in.play && !in.menus) {" not in motion:
         bad.append("motion.cpp: the physics shot is out of fights only")
@@ -130,6 +167,10 @@ def wiring():
         bad.append("the game's file: his animation events' handler 0x2f1f38 is not as hooked")
     if word(data, 0x2f1fbc) != 0xe1a00004 or word(data, 0x2f1fc0) != 0xe1a01005 or branch_target(data, 0x2f1fc4) != 0x2c5a58:
         bad.append("the game's file: 0x2f1f38 does not hand a name to the base handler 0x2c5a58")
+    # 0x4ddf00 with an empty name: cmp r5, #0; beq; ldrb r3, [r5]; cmp r3, #0; bne -> on; else the empty handle (0x4ddf50)
+    if [word(data, 0x4ddf3c + 4 * i) for i in range(5)] != [0xe3550000, 0x0a000002, 0xe5d53000, 0xe3530000, 0x1a00000e] or \
+            word(data, 0x4ddf1c) != 0xe1a05002:
+        bad.append("the game's file: 0x4ddf00 no longer answers an empty name with an empty handle")
     # the base handler: strncmp(name, "S_", 2) == 0 -> 0x2c689c: the object's vfunc +0xac(name + 2), then its tail
     if word(data, 0x2c5ba0) is None or branch_target(data, 0x2c5ba8) != 0x2c689c or \
             literal_string(data, 0x2c5b90, 0x2c5b9c) != b"S_" or word(data, 0x2c5b98) != 0xe3a02002:
@@ -140,6 +181,15 @@ def wiring():
     # its tail keeps the name as the object's last event (+0x2cc); the graphs' conditions read no event name (session 18)
     if word(data, 0x2c5c38) != 0xe1a00004 or word(data, 0x2c5c3c) != 0xe2867fb3:
         bad.append("the game's file: the base handler's tail 0x2c5c38 (the last event's name at +0x2cc)")
+    # 1.0.1: the gate that skips the gameplay while the level's +0x1d holds it (ldrb r3, [r3, #0x1d]; cmp r3, #0; bne) goes past
+    # the call of 0x331168 (the step hook); the spoken lines' widget update 0x56a848 (hud_clips_hook) is the HUD widgets' slot
+    # +0x14, as the tutorial card's own step 0x349568 that runs (and ends the step) while the play is held
+    if word(data, 0x400b00) != 0xe5d3301d or word(data, 0x400b04) != 0xe3530000 or \
+            (word(data, 0x400b08) or 0) & 0xff000000 != 0x1a000000 or branch_target(data, 0x400b0c) != 0x331168:
+        bad.append("the game's file: the gate 0x400b00 (the level's +0x1d) before the step hook's call 0x400b0c")
+    if word(data, 0x1303f00 + 0x14) != 0x56a848 or word(data, 0x12fd050 + 0x14) != 0x349568 or \
+            word(data, 0x1303f00 + 0x1c) != 0x561d10 or word(data, 0x12fd050 + 0x1c) != 0x561d10:  # (their base's +0x1c)
+        bad.append("the game's file: 0x56a848 and the card's step 0x349568 not the same HUD widget slot +0x14")
     graphs = Path("C:/TASM2Quest/notes/swarm/session18/controls")
     if graphs.is_dir():
         for g in sorted(graphs.glob("*.gr.txt")):

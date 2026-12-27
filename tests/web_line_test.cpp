@@ -11,6 +11,7 @@
 //   the list's head), +0xd0 its parent. The scene's culler (0x50e8c8) takes a node only with flags & 0x18 == 0x18 and skips
 //   all that hangs under one it does not take.
 // Build and run: python -I tools/test_web_line.py. Exit 0 when every case holds.
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -47,6 +48,17 @@ HeadFix player_head_now(long) {  // his head where the game's camera is (first p
     return h;
 }
 void swing_anchor_line(std::uint32_t) {}
+// 1.0.1 (item 76): the world's ray, as the game's: 1 and the place where it met the wall `g_wall` units along it, else 0
+float g_wall = -1;
+int g_rays = 0;
+int swing_drive_world_ray(const float a[3], const float b[3], float hit[3]) {
+    g_rays++;
+    const float d[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+    const float n = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    if (g_wall < 0 || n < g_wall) return 0;
+    for (int i = 0; i < 3; i++) hit[i] = a[i] + d[i] * g_wall / n;
+    return 1;
+}
 }  // namespace tvr
 
 using namespace tvr;
@@ -281,6 +293,60 @@ void when_not() {
     check(told, "the log names what ran (once)");
 }
 
+// 1.0.1 (item 76): the player's own third-person camera, by the real hook: the game's camera at kAt looks along +x
+void his_camera() {
+    std::printf("-- third person: his own place of the camera\n");
+    g_host.cpu_call = &cpu_call;
+    world();
+    const float kAt[3] = {1000, 2000, 300}, kTo[3] = {1500, 2000, 300}, kUp[3] = {0, 0, 1};
+    const auto putf = [](std::uint32_t a, const float* v, int n) { std::memcpy(g_stub_memory + a, v, static_cast<std::size_t>(n) * 4); };
+    CamPlan plan;
+    plan.own = plan.at_game_camera = true;
+    plan.scale = 100;
+    plan.frame_dt = 1.0f / 72;
+    for (int i = 0; i < 3; i++) plan.world_up[i] = kUp[i], plan.room_offset[i] = 0;
+    // one frame: the game's step (the ray), then the camera built: how far the eyes are from the game's camera, back and up
+    float back = 0, up = 0, side = 0;
+    const auto frame = [&](const CamPlan& p) {
+        engine_camera_plan(p, ++g_frame);
+        engine_camera_room_step();
+        putf(kCamNode + 0x40, kAt, 3), putf(kCamNode + 0x10c, kTo, 3), putf(kCamNode + 0x118, kUp, 3);
+        const float lens[3] = {1.0f, 1.6f, 10.0f};
+        putf(kCamNode + 0x128, lens, 3);
+        Cpu cpu;
+        cpu.r[0] = kCamNode;
+        cpu.r[14] = 0x1000;
+        engine_camera_hook(cpu);
+        const OwnedView v = engine_camera_owned();
+        back = kAt[0] - v.eye[0], side = v.eye[1] - kAt[1], up = v.eye[2] - kAt[2];
+        return v.valid && v.frame == g_frame;
+    };
+    const auto near = [](float a, float b) { return std::fabs(a - b) < 0.05f; };
+    g_wall = -1, g_rays = 0;
+    bool built = frame(plan) && frame(plan);
+    check(built && back == 0 && up == 0 && side == 0 && g_rays == 0, "nothing chosen: at the game's camera to the bit, no ray cast (%.2f back, %.2f up, %d rays)",
+          back, up, g_rays);
+    plan.cam_back_cm = 200, plan.cam_up_cm = 50;
+    built = frame(plan) && frame(plan);
+    check(built && near(back, 200) && near(up, 50) && near(side, 0) && g_rays > 0, "2 m farther back, 50 cm higher, the way free: there (%.1f, %.1f)", back, up);
+    g_wall = 100;  // a wall 1 m behind the game's camera
+    built = frame(plan);
+    const float way = std::sqrt(back * back + up * up);
+    check(built && near(way, 70), "a wall 1 m along the way: 30 cm in front of it in the same step (%.1f units)", way);
+    g_wall = -1;
+    frame(plan);
+    const float first = std::sqrt(back * back + up * up);
+    for (int i = 0; i < 72; i++) frame(plan);
+    check(first > 70 && first < 80 && near(back, 200) && near(up, 50), "the wall gone: back out slowly, there within a second (%.1f, then %.1f)", first, back);
+    plan.cam_back_cm = -200, plan.cam_up_cm = 0;
+    frame(plan), frame(plan);
+    check(near(back, -200), "nearer to him instead: 2 m ahead (%.1f)", back);
+    plan.cam_back_cm = 0;
+    built = frame(plan);
+    check(built && back == 0 && up == 0, "nothing chosen again: the game's own at once");
+    engine_camera_plan(CamPlan{}, g_frame);
+}
+
 }  // namespace
 
 int main() {
@@ -290,6 +356,7 @@ int main() {
     spawn_step(true);
     spawn_step(false);
     when_not();
+    his_camera();
     std::printf("web_line_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

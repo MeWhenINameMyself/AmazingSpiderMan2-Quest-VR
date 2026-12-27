@@ -12,7 +12,10 @@ namespace tvr {
 
 inline constexpr int kHitStopFactor = 20;        // the world's speed in it, percent (SetSlowMotion's r0)
 inline constexpr int kHitStopMs = 60;            // its length, real ms (r1): four or five frames at 72 Hz
+inline constexpr int kHitStopLeastMs = 20, kHitStopMostMs = 120;  // 1.0.1: the lengths a blow may ask (combat_feel.h stop_ms)
 inline constexpr double kHitStopRest = 0.35;     // seconds from one to the next, at least
+inline constexpr double kHitStopRestUp = 0.15;   // 1.0.1 (session 87): ... to a longer one than the last (a hard blow right after a
+                                                 // firm one keeps its freeze: 1.0.0 gave the firm one none, so it never ate it)
 inline constexpr float kHitStopPeak = 3.2f;      // m/s: the haptics' own hard blow
 inline constexpr double kHitStopThrown = 0.8;    // a blow that lands this soon after the throw is that punch's (the haptics')
 inline constexpr double kHitStopLate = 0.15;     // ... and may prove hard this long after it landed (a punch that goes to the
@@ -28,6 +31,11 @@ struct PunchNow {
     int hand = -1;           // the hand that last punched or shot a web (-1 none)
     double thrown = -100;    // when
     float peak = 0;          // its stroke's peak so far, m/s (0 for a web)
+    // 1.0.1 (item 51, option combat_impact; combat_feel.h stop_ms): the peak that asks for one (a medium blow's too, then its
+    // length by its weight), and a heavy blow (a strike circle met, a counter's) asks whatever its speed. As 1.0.0 by default.
+    float least = kHitStopPeak;
+    bool heavy = false;
+    bool sure = false;       // 1.0.1 (session 87): this landing is known to be that throw's (combat_blow.h), however long it took
 };
 class HitStopPunches {
 public:
@@ -37,11 +45,11 @@ public:
             return false;
         }
         const double t = now - p.thrown;
-        const bool mine = p.hand >= 0 && t >= 0 && t < kHitStopThrown && p.thrown != m_asked_for;
+        const bool mine = p.hand >= 0 && t >= 0 && (p.sure || t < kHitStopThrown) && p.thrown != m_asked_for;
         if (!mine) return false;
         if (p.landed) m_soft_at = now, m_soft_for = p.thrown;
         const bool hit = m_soft_for == p.thrown && now - m_soft_at >= 0 && now - m_soft_at <= kHitStopLate;
-        if (!hit || !(p.peak >= kHitStopPeak)) return false;
+        if (!hit || !(p.heavy || p.peak >= p.least)) return false;
         m_asked_for = p.thrown;
         return true;
     }
@@ -80,8 +88,8 @@ public:
         return m_on && s.frames == 0 && s.factor == kHitStopFactor && s.ms > 0 && s.ms < m_left;
     }
     // `allowed`: the option on and 3D play (no cutscene, menu or VR options); `asked_at` when a hard punch asked (below 0:
-    // none).
-    HitStopDo step(const SlowNow& s, bool allowed, bool can_call, double asked_at, double now) {
+    // none), for how long (`ms`, combat_feel.h stop_ms).
+    HitStopDo step(const SlowNow& s, bool allowed, bool can_call, double asked_at, double now, int ms = kHitStopMs) {
         const bool ask = asked_at >= 0;
         if (ask) count.asked++;
         if (m_on) {
@@ -101,7 +109,7 @@ public:
             count.late++;
         } else if (slow_already(s)) {
             count.busy++;
-        } else if (now - m_at < kHitStopRest) {
+        } else if (now - m_at < (ms > m_ms ? kHitStopRestUp : kHitStopRest)) {
             count.rest++;
         } else if (!can_call) {
             count.blocked++;
@@ -110,10 +118,11 @@ public:
         }
         return HitStopDo::kNothing;
     }
-    // After the call: what the game has now.
-    void began(const SlowNow& s, double now) {
-        m_on = s.frames == 0 && s.factor == kHitStopFactor && s.ms == kHitStopMs;
-        m_left = kHitStopMs;
+    // After the call: what the game has now (1.0.1: `ms` the length asked, combat_feel.h stop_ms; 1.0.0's kHitStopMs).
+    void began(const SlowNow& s, double now, int ms = kHitStopMs) {
+        m_on = s.frames == 0 && s.factor == kHitStopFactor && s.ms == ms;
+        m_left = ms;
+        m_ms = ms;
         m_at = now;
         if (m_on) count.frozen++;
         else count.blocked++;
@@ -123,6 +132,7 @@ public:
 private:
     bool m_on = false;
     int m_left = 0;          // its timer when last seen
+    int m_ms = kHitStopMs;   // ... and how long it was asked for
     double m_at = -1e9;      // when the last one began
 };
 

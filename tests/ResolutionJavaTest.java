@@ -94,17 +94,19 @@ public final class ResolutionJavaTest {
         // Sharpening Off moved to Quality once (the lead's decision: the headset's filter sharpens only where it helps)
         File fresh = folder("fresh");
         new Config(new Context(fresh)).writeForGame();
-        check("120".equals(file(fresh).get("resolution")), "a first start's Resolution is not 120%");
+        // 1.0.1 (items 49, 50): the default is Auto (by headset): 120% on a Quest 3 or 3S as before, 100% on a Quest 2 or
+        // Pro (vr/clarity.h; tests/clarity_test.cpp); each earlier default ends at it
+        check("auto".equals(file(fresh).get("resolution")), "a first start's Resolution is not Auto (by headset)");
         check(String.valueOf(Options.DEFAULTS_VERSION).equals(file(fresh).get("defaults")), "the defaults' version not saved");
         check(Options.DEFAULTS_VERSION >= 14, "DEFAULTS_VERSION is not 14 or more");
         File old = folder("old");
         write(old, "resolution=100\nsharpen=0\ndefaults=11\n");
         new Config(new Context(old)).writeForGame();
-        check("120".equals(file(old).get("resolution")), "0.6.6's default 100% did not move to 120% (" + file(old).get("resolution") + ")");
+        check("auto".equals(file(old).get("resolution")), "0.6.6's default 100% did not move to Auto (" + file(old).get("resolution") + ")");
         File was = folder("was067");
         write(was, "resolution=150\nsharpen=2\ndefaults=12\n");
         new Config(new Context(was)).writeForGame();
-        check("120".equals(file(was).get("resolution")), "0.6.7's default 150% did not move to 120%");
+        check("auto".equals(file(was).get("resolution")), "0.6.7's default 150% did not move to Auto");
         check("2".equals(file(was).get("sharpen")), "0.6.7's sharpening (Quality) was changed");
         File chose = folder("chose150");
         write(chose, "resolution=150\ndefaults=13\n");
@@ -114,7 +116,17 @@ public final class ResolutionJavaTest {
         File was068 = folder("was068");
         write(was068, "resolution=110\nsharpen=0\ndefaults=13\n");
         new Config(new Context(was068)).writeForGame();
-        check("120".equals(file(was068).get("resolution")), "0.6.8's default 110% did not move to 120%");
+        check("auto".equals(file(was068).get("resolution")), "0.6.8's default 110% did not move to Auto");
+        File was100 = folder("was100");  // 1.0.1: 1.0.0's default 120% (defaults 15) moves to Auto once; chosen after, stays
+        write(was100, "resolution=120\nfoveation=3\ndefaults=15\n");
+        new Config(new Context(was100)).writeForGame();
+        check("auto".equals(file(was100).get("resolution")) && "auto".equals(file(was100).get("foveation")),
+            "1.0.0's default 120% / foveation High did not move to Auto");
+        File chose101 = folder("chose101");
+        write(chose101, "resolution=120\nfoveation=3\ndefaults=19\n");
+        new Config(new Context(chose101)).writeForGame();
+        check("120".equals(file(chose101).get("resolution")) && "3".equals(file(chose101).get("foveation")),
+            "120% / High chosen in 1.0.1 was moved again");
         check("2".equals(file(was068).get("sharpen")), "0.6.8's Sharpening Off did not move to Quality once");
         File chose069 = folder("chose069");
         write(chose069, "resolution=110\nsharpen=0\nscene_msaa=0\nscene_fov=0\ndefaults=14\n");
@@ -145,15 +157,16 @@ public final class ResolutionJavaTest {
         // 0.6.8 (perf44): the Texture sharpness and the headset's filter at once too; the sharpening Quality for new players
         check(!Options.nextStart(Options.ANISOTROPY) && !Options.nextStart(Options.LAYER_FILTER),
             "the Texture sharpness or the headset's filter counts from the next start");
-        check("4".equals(Options.ANISOTROPY.fallback) && "1".equals(Options.LAYER_FILTER.fallback)
+        // (1.0.1 item 54 R3, on purpose: the Texture sharpness Auto by headset, 8x on a Quest 3 / 3S, 4x elsewhere)
+        check("auto".equals(Options.ANISOTROPY.fallback) && "0".equals(Options.LAYER_FILTER.fallback)
                 && "2".equals(Options.SHARPEN.fallback),
-            "the defaults are not 4x, the headset's filter on, the sharpening Quality");
-        check("4".equals(file(fresh).get("anisotropy")) && "1".equals(file(fresh).get("layer_filter"))
+            "the defaults are not Auto (by headset), the headset's filter off (1.0.1), the sharpening Quality");
+        check("auto".equals(file(fresh).get("anisotropy")) && "0".equals(file(fresh).get("layer_filter"))
                 && "2".equals(file(fresh).get("sharpen")),
             "a first start's Texture sharpness, headset's filter or sharpening is not the default");
         check(Options.nextStart(Options.REFRESH) && Options.nextStart(Options.CPU_LEVEL) && !Options.nextStart(Options.FOVEATION),
             "another option's time changed");
-        check("120".equals(Options.RESOLUTION.fallback), "Options' Resolution default is not 120");
+        check("auto".equals(Options.RESOLUTION.fallback), "Options' Resolution default is not Auto (by headset)");
         check(!Options.RESOLUTION.help.toLowerCase().contains("next start") && Options.RESOLUTION.help.contains("at once"),
             "the Resolution's help does not say it changes at once");
         boolean has = false;
@@ -161,8 +174,9 @@ public final class ResolutionJavaTest {
             has |= v.equals("150");
         }
         check(has && Options.RESOLUTION.values[Options.RESOLUTION.values.length - 1].equals("200")
-                && Options.RESOLUTION.values[0].equals("60") && Options.RESOLUTION.values.length == 15,
-            "the Resolution's choices are not 60% to 200% in tens");
+                && Options.RESOLUTION.values[0].equals("auto") && Options.RESOLUTION.values[1].equals("60")
+                && Options.RESOLUTION.values.length == 16,
+            "the Resolution's choices are not Auto (by headset), then 60% to 200% in tens");
 
         System.out.println(bad == 0 ? "ResolutionJavaTest: every case holds" : "ResolutionJavaTest: " + bad + " FAILED");
         System.exit(bad == 0 ? 0 : 1);

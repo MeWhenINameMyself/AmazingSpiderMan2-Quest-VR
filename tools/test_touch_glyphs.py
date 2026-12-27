@@ -96,27 +96,28 @@ controls = (ROOT/'assets/controls.txt').read_text('utf8')
 for _,_,row in g.MEANING.values():
     assert row in controls, row
 motion = (ROOT/'src/native/vr/motion.cpp').read_text('utf8')
-for index,expr in [(14,'a_game'),(15,'(c.x'),(13,'c.y'),(16,'!in.menus && (c.b'),(17,'c.menu'),
+for index,expr in [(14,'a_game'),(15,'(x_is || m_x.on(now))'),(13,'c.y'),(16,'!in.menus && (c.b'),(17,'c.menu'),
                    (1,'click[0]'),(2,'r2'),(9,'m_a_skill')]:
     assert f'out.value[{index}] = {expr}' in motion
+assert 'x_is = c.x || (b_blow && c.b);' in motion  # (item 103: X, and B's blow for him who has no webs)
 assert 'c.a = c.x;' in motion and '"touch_glyphs.py"' in (ROOT/'tools/build.py').read_text('utf8')
 with tempfile.TemporaryDirectory() as folder:
     tmp = Path(folder)
-    with zipfile.ZipFile(os.getenv('TASM2_BASE_APK','D:/Downloads/revived-1.10/TASM2Revived.apk')) as apk:
+    with zipfile.ZipFile(os.getenv('TASM2_BASE_APK','D:/Downloads/revived-1.12/TASM2Revived.apk')) as apk:
         data = apk.read('assets/obb/patch.obb')
         before = entries(data)
         prompts(apk,before)
     subprocess.run(['C:/Program Files/LLVM/bin/clang++.exe','-std=c++20','-I',ROOT/'src/native',
                     ROOT/'tests/touch_glyphs_test.cpp','-o',tmp/'glyph.exe'],check=True)
     (tmp/'orig').write_bytes(data)
-    vr_data.make(tmp/'orig',tmp/'patched',os.getenv('TASM2_BASE_APK','D:/Downloads/revived-1.10/TASM2Revived.apk'))
+    vr_data.make(tmp/'orig',tmp/'patched',os.getenv('TASM2_BASE_APK','D:/Downloads/revived-1.12/TASM2Revived.apk'))
     after_list = [e['name'] for e in obb.read_all((tmp/'patched').read_bytes())[0]]
     after = entries((tmp/'patched').read_bytes())
     assert set(after) == set(before) | {g.INGAME} and g.INGAME not in before
     assert [k.lower() for k in after_list] == sorted(k.lower() for k in after_list)  # the game's name order
     assert {k for k in before if before[k]!=after[k]} == {'text.pak','GameOptions_Android.json','NAPng.pak','gfxIphone5.pak'}
     # session 62 (item L): the skill card (Tutorial_19) press frame upright, nothing else of Iphone5_Ingame.xxx changed
-    with zipfile.ZipFile(os.getenv('TASM2_BASE_APK','D:/Downloads/revived-1.10/TASM2Revived.apk')) as apk:
+    with zipfile.ZipFile(os.getenv('TASM2_BASE_APK','D:/Downloads/revived-1.12/TASM2Revived.apk')) as apk:
         with apk.open('assets/obb/main.obb') as main:
             ingame0 = obb.read_entry(main, g.INGAME)
         prompts(apk, after)  # the cells the patched SWF samples: all still drawn ones

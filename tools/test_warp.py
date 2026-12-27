@@ -35,7 +35,20 @@ def shader_mirrors():
             ("glUniformMatrix4fv(m_u_base, 1, GL_FALSE, m.to_base[eye].m);", gl, "u_base: this frame's base space"),
             ("mul4(m.to_base[eye], now, h);", cpp, "warp_sample: this frame's base space"),
             ("if (dot(o3, o3) < u_bound.w * u_bound.w) {", gl, "the shader's bound"),
-            ("glUniform4fv(m_u_bound, 1, m.bound);", gl, "u_bound given")):
+            ("glUniform4fv(m_u_bound, 1, m.bound);", gl, "u_bound given"),
+            # 1.0.1 (item 107, warp_edges)
+            ("} else if (u_edges > 0.0 && body <= 0.0 && e.w < c.w && 1.0 - e.w > edge) {", gl, "the shader's edge rule"),
+            ("else if (edges > 0.0f && c.body <= 0.0f && e.depth < c.depth && 1.0f - e.depth > edge) c = e;", cpp, "warp_pixel's edge rule"),
+            ("glUniform1f(m_u_edges, m_edges ? kWarpEdgeNearer : 0.0f);", gl, "u_edges given"),
+            ("g_warp.set_edges(g_settings.warp_edges);", (vr / "tasm2vr.cpp").read_text(encoding="utf-8"), "the option handed over each frame"),
+            ('b("warp_edges", s.warp_edges);', (vr / "settings.cpp").read_text(encoding="utf-8"), "the option read"),
+            ("bool warp_edges = true;", (vr / "settings.h").read_text(encoding="utf-8"), "the option's default"),
+            ("&& o != WARP_EDGES", (ROOT / "src/java/io/github/moistman42069/tasm2revr/vr/Options.java").read_text(encoding="utf-8"), "the option changes at once"),
+            # 1.0.1 (item 107): a jump of the room is looked for in every picture's motion and says nothing then; said in the log
+            ("if (const int why = m_jump.look(m, now); why >= 0) {\n        m_cuts_why.by[why]++;\n"
+             "        m = warp_motion(WarpView{}, now, WarpBody{}, WarpBody{});\n    }\n    m_then = now;", gl, "a jump is a cut"),
+            ("out.skip = m.cut;", gl, "a cut's skip mark"),
+            ("const SpaceWarp::CutsWhy cw = g_warp.cuts_why();", (vr / "tasm2vr.cpp").read_text(encoding="utf-8"), "the log: why")):
         if text not in where:
             bad.append("%s: not found: %s" % (what, text))
     for b in bad:

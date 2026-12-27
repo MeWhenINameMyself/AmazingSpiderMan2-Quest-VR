@@ -71,19 +71,45 @@ inline EyeCorners eye_corners(const float fov[2][4]) {
 // again after 0.7 s in a row under 20.
 constexpr float kSpareStill = 6.0f, kSpareMost = 13.0f;
 constexpr float kSpareTurns = 25.0f, kSpareRests = 20.0f, kSpareCalm = 0.7f;  // (degrees a second, twice; seconds)
+// 1.0.1 (the owner: "the picture blurs when the head moves"): the wide view holds the same dots over a wider field, 8.1 a
+// degree for 11.4 (his log's "the picture's way" line): every look round past 25 degrees a second went a quarter softer and
+// stayed so 0.7 s after it, and each change of the view cost SpaceWarp a frame. `sharp` (option turn_sharp): the still
+// head's view kept through ordinary turns (a frame shown on time lacks 2.5 degrees at the most at 100 a second, 5.8 at
+// 300; one shown twice as long 5.2 at 100: the test), wide only in a whip of the head past 130, sharp again 0.25 s after.
+constexpr float kSharpTurns = 130.0f, kSharpRests = 70.0f, kSharpCalm = 0.25f;
+// 1.0.1 (item 54, option edge_margin "Edge margin" Auto; work75/readings/clarity54.md R2): while the head is really still
+// (under 20 degrees a second for 0.7 s) 4.5 degrees to spare instead of 6: the same dots over a field 3 degrees narrower,
+// about 6% more dots a degree each way where sharpness is seen, at no cost (a turn of 20 degrees a second shown a whole
+// SpaceWarp frame late lacks 0.6 degrees); any turn past 20 degrees a second: 6 at once, as before; a whip: 13. `tight`
+// false: exactly the view without it. With it the scene is sized from the tight view (eyes_scene_size's `least`: an eye
+// there takes the largest share of the frustum), so no view is ever scaled; without it, 1.0.0's size exactly.
+constexpr float kSpareTight = 4.5f, kTightTurns = 20.0f, kTightCalm = 0.7f;
 struct SpareView {
+    bool sharp = false;                            // (1.0.1; false: 1.0.0's way)
+    bool tight = false;                            // (1.0.1 item 54: Edge margin Auto; false: 6 the least, as before)
     float across = kSpareMost, down = kSpareMost;  // (until the head's turn is known: the most)
     float calm = 0;                                // seconds in a row the head was calm
+    float tight_calm = 0;                          // (1.0.1 item 54) seconds in a row at 6 the head was really still
     // The head's turn rates about its own axes (degrees a second: up, across, ahead), `dt` seconds since the last call.
     void step(float yaw, float pitch, float roll, float dt) {
         const float rate = std::max({std::fabs(yaw), std::fabs(pitch), 0.5f * std::fabs(roll)});
         const bool known = std::isfinite(yaw) && std::isfinite(pitch) && std::isfinite(roll);
-        if (!known || rate > kSpareTurns) {
+        if (!known || rate > (sharp ? kSharpTurns : kSpareTurns)) {
             across = down = kSpareMost;
             calm = 0;
         } else if (across > kSpareStill) {
-            calm = rate < kSpareRests ? calm + (std::isfinite(dt) && dt > 0 ? std::min(dt, 0.25f) : 0.0f) : 0.0f;
-            if (calm >= kSpareCalm) across = down = kSpareStill, calm = 0;
+            calm = rate < (sharp ? kSharpRests : kSpareRests) ? calm + (std::isfinite(dt) && dt > 0 ? std::min(dt, 0.25f) : 0.0f) : 0.0f;
+            if (calm >= (sharp ? kSharpCalm : kSpareCalm)) across = down = kSpareStill, calm = 0;
+        }
+        // 1.0.1 (item 54): the tight view while the head is really still; back to 6 at once on any turn (or tight off)
+        if (across > kSpareStill + 0.01f) {
+            tight_calm = 0;
+        } else if (!tight || !known || rate > kTightTurns) {
+            if (across < kSpareStill) across = down = kSpareStill;
+            tight_calm = 0;
+        } else if (across > kSpareTight) {
+            tight_calm += std::isfinite(dt) && dt > 0 ? std::min(dt, 0.25f) : 0.0f;
+            if (tight_calm >= kTightCalm) across = down = kSpareTight, tight_calm = 0;
         }
     }
 };
@@ -161,13 +187,16 @@ constexpr double kSceneMost = 8192.0;
 // over 100%): as many rows as the eye's, as many columns as make the part an eye sees eye_w of them at any spare the view
 // can have: handed over dot for dot. `share`: of that (a Resolution under 100%: fewer dots, scaled up). `hand`: the columns
 // handed over. 0: nothing usable.
-inline SceneSize eyes_scene_size(int eye_w, int eye_h, double share, const float fov[2][4], int& hand) {
+inline SceneSize eyes_scene_size(int eye_w, int eye_h, double share, const float fov[2][4], int& hand,
+                                 float least = kSpareStill) {
     SceneSize s;
     hand = 0;
     if (eye_w < 64 || eye_h < 64) return s;
     const EyeCorners c = eye_corners(fov);
     float widest = 0;
-    for (float spare = kSpareStill; spare <= kSpareMost + 0.01f; spare += 0.5f) {
+    // (1.0.1 item 54: `least` kSpareTight with Edge margin Auto: an eye at 4.5 takes the largest share, so the scene is
+    // sized for it and no view is ever scaled; at 6 its columns then hold a hair more than its 6 degrees)
+    for (float spare = least; spare <= kSpareMost + 0.01f; spare += 0.5f) {
         const EyesFrustum f = eyes_frustum(c, spare, spare);
         if (!f.ok) return s;
         for (int e = 0; e < 2; e++) {
@@ -211,10 +240,11 @@ struct PictureChain {
     bool dot_for_dot = false;
     float still_dpd = 0, turning_dpd = 0, own_dpd = 0;  // dots a degree across, in the middle
 };
-inline PictureChain picture_chain(int rec_w, int rec_h, int max_w, int max_h, int percent, const float fov[2][4]) {
+inline PictureChain picture_chain(int rec_w, int rec_h, int max_w, int max_h, int percent, const float fov[2][4],
+                                  float least = kSpareStill) {  // (1.0.1 item 54: `least` as eyes_scene_size's)
     PictureChain p;
     eye_image_size(rec_w, rec_h, max_w, max_h, static_cast<float>(percent) / 100.0f, p.eye_w, p.eye_h);
-    const SceneSize s = eyes_scene_size(p.eye_w, p.eye_h, std::min(1.0, percent / 100.0), fov, p.hand);
+    const SceneSize s = eyes_scene_size(p.eye_w, p.eye_h, std::min(1.0, percent / 100.0), fov, p.hand, least);
     if (s.w <= 0 || s.h <= 0) return p;
     p.scene_w = s.w;
     p.scene_h = s.h;

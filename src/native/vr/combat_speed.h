@@ -229,6 +229,10 @@ struct Began {
     int skill = -1;
     int from = kFromNone;
     double waited = -1, ready = 0;  // s from the throw; of that, the game free to take it; -1: no throw
+    // 1.0.1 (session 87, combat_blow.h): when it began (steady clock, s), and whether it is another state than the attack
+    // button's (a counter, a web, the finisher; every one with the game's own pace): noted for whose blow lands, not logged
+    double at = 0;
+    bool other = false;
 };
 struct Begins {
     Began list[8];
@@ -237,7 +241,7 @@ struct Begins {
     void note(const Began& b) {
         list[n % 8] = b;
         n++;
-        (b.waited >= 0 ? thrown : none)++;
+        if (!b.other) (b.waited >= 0 ? thrown : none)++;
     }
 };
 

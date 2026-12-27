@@ -57,6 +57,9 @@ struct CamPlan {
     // ViewEase); frame_dt the seconds since the last frame
     bool ease_jumps = false;
     float frame_dt = 1.0f / 72.0f;
+    // 1.0.1 (item 96, steady_view.h): the eyes held over his place at his calm height, not on his animated head (a fight, on his
+    // feet); steady_calm: he stands and does nothing, his height may be learned
+    bool steady = false, steady_calm = false;
     float world_up[3] = {0, 0, 1};  // the world's up (unit; the game's is +Z: tasm2vr.cpp's WorldMap.u)
     // the scene's culling pass from the eyes (engine_camera_scene_hook) and its far-size test scaled to the game
     // camera's field of view (0x133c438)
@@ -81,6 +84,9 @@ struct CamPlan {
     float mirror = 1;                         // the room's right = mirror * (forward x up) in the world (world_map's)
     float room_forward[3] = {0, 0, -1};       // the view's forward and up (unit, room axes)
     float room_up[3] = {0, 1, 0};
+    // 1.0.1 (item 76, view_place.h): third person in play: the view farther back (or nearer: below 0) and higher than the game's
+    // camera (metres, its level back and the world's up), as far as no wall is in the way (engine_camera_room_step)
+    float cam_back_cm = 0, cam_up_cm = 0;
     float room_offset[3] = {};                // the eyes' centre from where it was as the cutscene began (metres, room)
     // the HUD panel from the eyes' centre in the room's axes (centre in game units, the rest unit): the hook maps it
     // into `hud` for the markers
@@ -115,6 +121,14 @@ struct GameCam {
     long frame = -1;
 };
 
+// 1.0.1 (item 96): the held view's tale for the log since the last ask: seconds held, how far his animated head went from the eyes'
+// place meanwhile (metres: down, up, level), the eyes' own fastest move up or down beside his place's (m/s), his calm height (m)
+struct SteadyTale {
+    float held_s = 0, down = 0, up = 0, level = 0, jolt = 0, calm = 0;
+    long begins = 0;
+};
+SteadyTale engine_camera_steady_tale();
+
 // What the hook put in the camera this frame.
 struct OwnedView {
     bool valid = false;
@@ -123,6 +137,7 @@ struct OwnedView {
     float player[3] = {};  // the player's own position (world)
     float root[3] = {};    // his model's root (world)
     float raw_head[3] = {};  // the head joint as read (world)
+    float steady = 0;        // 1.0.1 (item 96): how much of `head` is the held view's place (0 none, 1 all)
     float forward[3] = {};  // the view's forward and up the engine was given (unit, world)
     float up[3] = {};
     // every distinct eye written this frame (the first build sees the head a game step old, the render's this step's;
@@ -148,11 +163,14 @@ struct WebLine {
     int state = 0;
     float end[3] = {};
     long frame = -1;
+    bool drawn = true;  // 1.0.1 (web_line_life.h): the game shows it and its clips still run (else no web of his)
 };
 bool engine_camera_web_line(int hand, WebLine& out);
 
 void engine_camera_plan(const CamPlan& plan, long frame);
 bool engine_camera_hook(Cpu& cpu);
+// 1.0.1 (item 76): once a game step (the hook at 0x331168): what of the way to the player's third-person camera is free
+void engine_camera_room_step();
 // 0x2c313c: the web line's update (r0 the web): his web leaves the posed hand (CamPlan.web)
 bool engine_camera_web_hook(Cpu& cpu);
 // 0.6.5 (the owner: "never doubled"): first person draws his webs itself (the strands from the wrists: the shot's twirl,
@@ -171,10 +189,20 @@ WebHideStats engine_camera_web_hide_stats();  // since the last call
 // arrows): in first person, a world point to the HUD panel's pixels by the eyes (report_hudmarkers.md)
 bool engine_camera_marker_hook(Cpu& cpu);
 bool engine_camera_marker_edge_hook(Cpu& cpu);
+// 1.0.1 the chase from car to car: L1 / R1 touch the car's sign, and the game takes the touch only inside the car's own
+// rectangle (0x281ce0 -> 0x2aaacc: its corners by 0x7b6c48), which is not kept inside the screen. The sign is (0x571930, by
+// 0x18c3bc): with the car past the panel's edge the touch was at the edge, beside it, and nothing happened. While `on` (a
+// press for the car is on its way) the sign stands where the car is.
+void engine_camera_dock_true(bool on);
+long engine_camera_dock_moved();  // the times a sign kept at the edge stood past it so
 // 0x333e30: the objective's 3D arrow and its distance (r0 the arrow object): in first person it would be aimed through
 // the eyes' whole field of view and land far to the side; it is left out (the objective's HUD marker stays) until
 // after the step
 bool engine_camera_arrow_hook(Cpu& cpu);
+// 1.0.1 (item 23d, crime_waypoint.h): the crime (its start's id) that arrow leads to where it shows, in the steps of frame `frame`
+// and the next; kNoId: none. How often it was turned there.
+void engine_camera_arrow_to(int crime, long frame);
+long engine_camera_arrow_turned();
 // 0x4f7d98, the scene manager's draw (r0 the manager, r1 the root, r2 0: the pass that culls): in first person the
 // main camera is built from the eyes before its occluders and cullers run (game_events.cpp: e5903000 e92d4ff0)
 bool engine_camera_scene_hook(Cpu& cpu);

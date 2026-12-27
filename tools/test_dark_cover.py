@@ -139,7 +139,7 @@ def wiring():
     for want in ("g_dark_gl = DarkCoverGl{};", "g_snapfade_prog = g_snapfade_vao = 0;", "g_snapfade_failed = false;"):
         if want not in init:
             bad.append("j_init_gl: a new GL context does not reset: " + want)
-    end = block(cpp, "g_headset->finish_frame(eyes, false, panel);", "g_dark.step(false, false, now, 0.0f);") + \
+    end = block(cpp, "g_headset->finish_frame(eyes, eyes_still, panel);", "g_dark.step(false, false, now, 0.0f);") + \
         "g_dark.step(false, false, now, 0.0f);"
     for want in ("g_prev_3d = three_d && eyes;", "g_prev_stage_only = !eyes && g_settings.menu_room && g_headset->backdrop_ready();",
                  "if (!three_d || !fi.should_render) g_dark.step(false, false, now, 0.0f);"):

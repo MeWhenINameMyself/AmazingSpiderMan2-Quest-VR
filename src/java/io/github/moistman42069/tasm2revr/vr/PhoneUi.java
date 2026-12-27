@@ -11,6 +11,7 @@ import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PorterDuff;
+import android.graphics.PorterDuffXfermode;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
@@ -18,6 +19,7 @@ import android.os.BatteryManager;
 import android.util.Log;
 
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.ByteBuffer;
@@ -54,21 +56,27 @@ public final class PhoneUi {
     static final int UP = 1, DOWN = 2, LEFT = 4, RIGHT = 8, ACTIVATE = 16, BACK = 32;
     // input's answer
     static final int REDRAW = 1, CLICK = 2, CLOSE = 4, GAME = 8, VR_MENU = 16, SETTINGS_CHANGED = 32, CAMERA = 64,
-        SHUTTER = 128, FLIP = 256, GAME_CLOSE = 512;
+        SHUTTER = 128, FLIP = 256, GAME_CLOSE = 512, MAP = 1024, TROPHIES = 2048;
 
     static final int APP_HOME = 1, APP_GAME = 2, APP_MUSIC = 3, APP_STATUS = 4, APP_CAMERA = 5, APP_CONTROLS = 6,
-        APP_HINTS = 7, APP_SETTINGS = 8, APP_VR_MENU = 9, APP_PHOTOS = 10;
+        APP_HINTS = 7, APP_SETTINGS = 8, APP_VR_MENU = 9, APP_PHOTOS = 10, APP_MAP = 11,
+        APP_CHARACTERS = 12,  // 1.0.1 (item 89f)
+        APP_TROPHIES = 13;  // 1.0.1 (item 102)
     private static final String[] APP_NAMES = {"lock", "home", "game", "music", "status", "camera", "controls", "hints",
-        "settings", "vr menu", "photos"};
+        "settings", "vr menu", "photos", "map", "characters", "achievements"};
     private static final String[] APP_LABELS = {"", "Home", "Game", "Music", "Status", "Camera", "Controls", "Hints",
-        "Settings", "VR menu", "Photos"};
+        "Settings", "VR menu", "Photos", "Map", "Characters", "Achievements"};
     private static final int[] DOCK = {APP_GAME, APP_MUSIC, APP_CAMERA};
 
     // what a hit does
     private static final int A_APP = 1, A_HOME = 2, A_TOGGLE = 3, A_NEXT = 4, A_PREV = 5, A_SHUFFLE = 6, A_REPEAT = 7,
         A_VOL_DOWN = 8, A_VOL_UP = 9, A_TRACK = 10, A_ALLOW = 11, A_RESCAN = 12, A_SHUTTER = 13, A_LESS = 14, A_MORE = 15,
         A_ROW = 16, A_FLIP = 17, A_ZOOM = 18, A_PHOTO = 19, A_PAGE = 20, A_GAME_CLOSE = 21, A_GRID = 22,
-        A_NOW_PLAYING = 23;
+        A_NOW_PLAYING = 23, A_TRASH = 24, A_DELETE_YES = 25, A_DELETE_NO = 26, A_MAP_PAN = 27, A_MAP_SLIDE = 28,
+        A_MAP_ME = 29, A_MAP_ALERT = 30, A_ALERT_OPEN = 31,
+        A_SEEK = 32,  // 1.0.1 (item 52): the Music app's song bar, slid along by the finger
+        A_TIMER = 33, A_WHO = 34, A_GROUP = 35, A_CLOTHES = 36,  // 1.0.1 (item 89f): the camera's timer; the Characters app
+        A_TROPHY_TAB = 37, A_TROPHY_OPEN = 38;  // 1.0.1 (item 102): the Achievements app
 
     private static final String TAG = "TASM2VR";
 
@@ -127,12 +135,16 @@ public final class PhoneUi {
     private static int listColumns = 1;
     private static boolean focusMoved;          // the stick chose since the last picture: its row is brought in sight
     private static boolean wasPress, pressed, dragging;
+    // 1.0.1 (item 52): the finger sliding along the Music app's song bar: where (0..1), the bar's ends on the glass
+    private static boolean seeking;
+    private static float seekFrac, seekX0 = 44, seekX1 = 676;
     private static float pressX, pressY, pressScroll, lastX, lastY;
     private static long pressAt, movedAt;
     private static float fling;                 // pixels a millisecond: a list runs on after a finger's flick
     private static long flingAt;
     private static Hit pressHit;
     private static boolean dirty = true;
+    private static final PhoneScreenGuard guard = new PhoneScreenGuard();  // 1.0.1 (item 62e): no tap on a screen not drawn yet
     private static long lastDrawn, flashFrom = -1;
     private static String note = "";
     private static long noteUntil;
@@ -145,8 +157,34 @@ public final class PhoneUi {
     private static long taps, touches, opens, outs, shots;
     private static boolean selfieLens;
     private static int zoomed = 1;
+    // 1.0.1 (item 89f): the camera's timer: how long it is set to (s), when it is due (0: not running), the second last ticked;
+    // when the stick last chose one of the camera's buttons (after 4 s it is the shutter's again)
+    private static int timerSet, timerTicked;
+    private static long timerDue, cameraChose;
+    // ... the Characters app: everybody there is, in groups; the group shown; whose suit there is; the small pictures
+    private static final List<Tables.Entry> people = new ArrayList<>();
+    private static final List<String> groups = new ArrayList<>();
+    private static final List<Tables.Entry> shownPeople = new ArrayList<>();
+    private static final java.util.Set<String> ownSuits = new java.util.HashSet<>();
+    private static int group;
+    private static final Map<String, Bitmap> faces = new java.util.LinkedHashMap<String, Bitmap>(48, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Bitmap> e) {
+            return size() > 60;
+        }
+    };
     private static int photoSerial, photoOpen = -1;  // PhonePhotos.serial as last seen; the picture shown large (-1: the grid)
     private static boolean gameUp;               // the game's menu is up over the phone (gameOpened)
+    private static boolean gameClosing;          // 1.0.1 (item 44): its Close tapped, the menu not gone yet
+    private static final PhotoTrash trash = new PhotoTrash();  // 1.0.1 (item 32): the Photos trash can's question
+    // 1.0.1 (item 23): the Map app's view and crime alerts; the city map's pixels (PhoneMapFile: the player's own patch.obb,
+    // read once on its own thread when the Map first opens), or what went wrong
+    private static final PhoneMap map = new PhoneMap();
+    private static volatile ByteBuffer mapPixels;
+    private static volatile String mapProblem = "";
+    private static boolean mapAsked, mapReadyDrawn;
+    private static volatile long mapFrameAt;  // the native side's last mapFrame: it draws the map (else no clear box: never black)
+    private static long alertsTold;
 
     private PhoneUi() {}
 
@@ -185,9 +223,10 @@ public final class PhoneUi {
     // no finger counts until it has left the glass once
     private static void letGo() {
         wasPress = true;
-        pressed = dragging = false;
+        pressed = dragging = seeking = false;  // (1.0.1: a finger on the song bar or on the Map as the phone went: no part of the next touch)
         pressHit = null;
         fling = 0;
+        map.drop();
     }
 
     /** Raised and looked at (or tapped): the app it was on when put away (Home the first time). */
@@ -213,7 +252,9 @@ public final class PhoneUi {
         try {
             locked = true;
             letGo();
+            guard.forget();
             flashFrom = -1;
+            timerDue = 0;
             PhonePhotos.closeLarge();
             dirty = true;
         } catch (Throwable ignored) {
@@ -229,6 +270,7 @@ public final class PhoneUi {
             dirty = true;
             if (app != APP_GAME) {
                 app = APP_GAME;
+                gameClosing = false;
                 focusAction = focusArg = -1;
                 letGo();
             }
@@ -241,6 +283,7 @@ public final class PhoneUi {
     public static void gameClosed(boolean opened) {
         try {
             gameUp = false;
+            gameClosing = false;
             home(APP_GAME);
             if (!opened) {
                 note("The game's menu cannot open here.");
@@ -251,6 +294,23 @@ public final class PhoneUi {
             dirty = true;
         } catch (Throwable ignored) {
             // Home on the next picture
+        }
+    }
+
+    /**
+     * 1.0.1 (item 44): the card's Close is closing the game's menu (`stayed` false), or the game kept its menu open after
+     * every press the phone sent (`stayed`: said, and Close can be tapped again; 0.6.5 gave up without a word).
+     */
+    public static void gameClosing(boolean stayed) {
+        try {
+            gameClosing = !stayed;
+            if (stayed) {
+                note("The game's menu stayed open: tap Close again, or use its own Back (B).");
+                VrSound.play("error", 0.5f);
+            }
+            dirty = true;
+        } catch (Throwable ignored) {
+            // the card on the next picture
         }
     }
 
@@ -266,7 +326,7 @@ public final class PhoneUi {
                     status.put(l.substring(0, tab), l.substring(tab + 1));
                 }
             }
-            if (app == APP_STATUS && !locked) {
+            if (app == APP_STATUS && !locked || lines.startsWith("stick\t")) {
                 dirty = true;
             }
         } catch (Throwable ignored) {
@@ -315,9 +375,11 @@ public final class PhoneUi {
     public static String summary() {
         try {
             return "on " + (locked ? "the lock screen" : APP_NAMES[app]) + " (" + outs + " times out, " + touches
-                + " touches, " + taps + " taps, " + opens + " apps opened); music: " + PhoneMusic.summary() + "; photos: "
-                + shots + " shots, " + PhonePhotos.summary() + (selfieLens ? ", the selfie lens" : "") + "; sounds played: "
-                + VrSound.summary();
+                + " touches, " + taps + " taps, " + opens + " apps opened); music: " + PhoneMusic.summary() + " (1.0.1: moved on its bar "
+                + PhoneMusic.seeks + " times); photos: "
+                + shots + " shots, " + PhonePhotos.summary() + (selfieLens ? ", the selfie lens" : "") + "; map: "
+                + (mapPixels != null ? "read" : !mapProblem.isEmpty() ? "unreadable" : mapAsked ? "reading" : "not opened")
+                + ", " + alertsTold + " crime alerts; sounds played: " + VrSound.summary();
         } catch (Throwable e) {
             return "(no summary: " + e + ")";
         }
@@ -343,6 +405,108 @@ public final class PhoneUi {
         }
     }
 
+    /**
+     * 1.0.1 (item 23) each frame the Map app is up (input's MAP): his place (map px; NaN: not read) in, the view out for
+     * the native map (PhoneMap.view: cx, cy, zoom, slider, the shown alert's x, y, age; the crime he chose: PhoneMap.choice).
+     * False: not the Map now.
+     */
+    public static boolean mapFrame(float meX, float meY, float[] out) {
+        try {
+            if (locked || app != APP_MAP || out == null || out.length < 10) {
+                return false;
+            }
+            long now = System.currentTimeMillis();
+            mapFrameAt = now;
+            map.me(!Float.isNaN(meX) && !Float.isNaN(meY), meX, meY);
+            map.step(now);
+            map.view(out, now);
+            map.choice(out);
+            return true;
+        } catch (Throwable e) {
+            Log.e(TAG, "the phone's map failed", e);
+            return false;
+        }
+    }
+
+    /** 1.0.1 (item 23): the city map's pixels (RGB, PhoneMapFile.W x H, a direct buffer), or null (not read yet, or not
+     *  readable: mapProblem says why, on the Map's glass). */
+    public static ByteBuffer mapPixels() {
+        return mapPixels;
+    }
+
+    /**
+     * 1.0.1 (item 23): the game started a crime near him (native: phone_map.h CrimeAlerts): `placed` with its place (map
+     * px) and how far (metres), else somewhere near. Kept for the Map (its badge, its list); shown on the phone when it is
+     * next out (never in a fight: the phone is away then), its soft buzz native's. `id` (item 59 D): the crime's place in
+     * the game (PhoneMap.NO_ID: not known).
+     */
+    public static void crimeAlert(boolean placed, float x, float y, float metres, int id) {
+        try {
+            PhoneMap.Alert a = map.alert(System.currentTimeMillis(), placed, x, y, metres, id);
+            alertsTold++;
+            Log.i(TAG, "1.0.1 phone: a crime alert " + (a.placed ? "at map " + Math.round(x) + ", " + Math.round(y) + " ("
+                + PhoneMap.away(metres) + ")" : "without a place") + "; " + map.unseen + " unseen");
+            if (!locked && app != APP_MAP && app != APP_HOME) {
+                note("Crime alert" + (a.placed ? ", " + PhoneMap.away(metres) : "") + ": see the Map");
+            }
+            dirty = true;
+        } catch (Throwable e) {
+            Log.e(TAG, "the phone's crime alert failed", e);
+        }
+    }
+
+    // 1.0.1 (item 102): the achievements: the native side's list, the tab he is on (0 the nearest, then the game's six kinds), and
+    // what was reached since the app was last open
+    private static TrophyList trophyList = TrophyList.read("");
+    private static int trophyTab, trophyNew, trophyNewId = -1, trophyNewTier;
+    private static String trophyNews = "";
+
+    /** The list anew (vr/trophies.cpp, write_lines): while the app is open, as something in it changes. */
+    public static void trophies(String lines) {
+        try {
+            trophyList = TrophyList.read(lines);
+            dirty = true;
+        } catch (Throwable e) {
+            Log.e(TAG, "the phone's achievements failed", e);
+        }
+    }
+
+    /** One reached (`many`: so many at once), told after the fight: `words` as the card says them; the chime and the pulses are native's. */
+    public static void trophyCard(String words, int id, int tier, int many) {
+        try {
+            trophyNew += Math.max(1, many);
+            trophyNews = words;
+            trophyNewId = id;
+            trophyNewTier = tier;
+            if (!locked && app != APP_HOME && app != APP_TROPHIES) {
+                note(words);
+            }
+            if (!locked && app == APP_TROPHIES) {
+                trophyNew = 0;
+            }
+            dirty = true;
+        } catch (Throwable e) {
+            Log.e(TAG, "the phone's achievement card failed", e);
+        }
+    }
+
+    /** 1.0.1 (item 53): the native side: that alert's crime was reached or is over; it leaves the phone (its banner too). */
+    public static void crimeReached(int id) {
+        try {
+            int at = map.reached(id);
+            boolean off = at >= 0;
+            if (at == 0 && note.startsWith("Crime alert")) {
+                note = "";
+                noteUntil = 0;
+            }
+            Log.i(TAG, "1.0.1 phone: the crime alert's crime reached: " + (off ? "taken off the phone" : "none was on it") + "; "
+                + map.unseen + " unseen");
+            dirty = true;
+        } catch (Throwable e) {
+            Log.e(TAG, "the phone's crime reached failed", e);
+        }
+    }
+
     /** The picture into `out` (WIDTH x HEIGHT RGBA, premultiplied, the top row first). False: not drawn. */
     public static boolean render(ByteBuffer out) {
         try {
@@ -353,11 +517,14 @@ public final class PhoneUi {
                 bitmap = Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888);
                 canvas = new Canvas(bitmap);
             }
+            guard.drawing();
+            int shown = screen();
             draw();
             dirty = focusMoved = false;
             lastDrawn = System.currentTimeMillis();
             out.rewind();
             bitmap.copyPixelsToBuffer(out);
+            guard.drawn(shown);
             return true;
         } catch (Throwable e) {
             Log.e(TAG, "the phone could not be drawn", e);
@@ -367,6 +534,11 @@ public final class PhoneUi {
 
     // ---------------------------------------------------------------- input
 
+    // 1.0.1 (item 62e): which screen it is on, as its buttons go: the lock, a photo opened large, its "Delete?", or the app
+    private static int screen() {
+        return locked ? 0 : app == APP_PHOTOS && photoOpen >= 0 ? (trashAsking() ? -3 : -2) : app;
+    }
+
     private static int handle(float u, float v, boolean hover, boolean press, int nav) {
         int out = 0;
         long now = System.currentTimeMillis();
@@ -374,7 +546,20 @@ public final class PhoneUi {
             wasPress = press;
             return dirty || now - lastDrawn > 1000 ? REDRAW : 0;
         }
-        out |= finger(u * WIDTH, v * HEIGHT, hover, press, now);
+        if (pressed && guard.left(screen())) {  // 1.0.1 (item 62e): a button changed the screen under his finger: lifting it presses nothing
+            letGo();
+        }
+        boolean ready = guard.ready(screen(), now);  // 1.0.1 (item 62e): the glass shows this screen, its buttons are the ones seen
+        nav = guard.buttons(nav, ready);
+        if (ready) {
+            out |= finger(u * WIDTH, v * HEIGHT, hover, press, now);
+        } else {
+            if (pressed) {
+                letGo();
+            }
+            wasPress = press;
+            dirty = true;
+        }
         if (fling != 0) {
             float dt = Math.min(60, now - flingAt);
             flingAt = now;
@@ -398,7 +583,24 @@ public final class PhoneUi {
             }
             dirty |= app == APP_CAMERA || app == APP_PHOTOS;
         }
+        if (app != APP_CAMERA) {
+            timerDue = 0;
+        } else if (timerDue > 0) {  // 1.0.1 (item 89f): the timer runs: a tick each second, then the shutter
+            int left = (int) ((timerDue - now + 999) / 1000);
+            if (left <= 0) {
+                timerDue = 0;
+                out |= shutter();
+            } else if (left != timerTicked) {
+                timerTicked = left;
+                VrSound.play("tap", left <= 3 ? 0.7f : 0.4f);
+                dirty = true;
+            }
+        }
         if (app == APP_CAMERA) {
+            if (focusAction != -1 && now - cameraChose > 4000) {  // (A is the shutter again)
+                focus(-1, -1);
+                dirty = true;
+            }
             out |= CAMERA;
             if (flashFrom >= 0) {
                 if (now - flashFrom > 320) {
@@ -406,6 +608,19 @@ public final class PhoneUi {
                 }
                 dirty = true;
             }
+        }
+        if (app == APP_MAP) {  // 1.0.1 (item 23): the native map under the picture, every frame (mapFrame)
+            out |= MAP;
+            if ((mapShown(now) || !mapProblem.isEmpty()) != mapReadyDrawn) {
+                dirty = true;
+            }
+            if (map.unseen > 0) {  // (seen as it comes)
+                map.unseen = 0;
+                dirty = true;
+            }
+        }
+        if (app == APP_TROPHIES) {
+            out |= TROPHIES;
         }
         if (app == APP_MUSIC && now - accessAt > 1000) {
             accessAt = now;
@@ -417,7 +632,7 @@ public final class PhoneUi {
         }
         // (a page of fixed text only for its clock: each drawing is a picture to upload on the game's own thread; one that
         // moves at most every other frame)
-        boolean still = app == APP_CONTROLS || app == APP_HINTS || app == APP_SETTINGS || app == APP_GAME || app == APP_PHOTOS;
+        boolean still = app == APP_CONTROLS || app == APP_HINTS || app == APP_SETTINGS || app == APP_GAME || app == APP_PHOTOS || app == APP_TROPHIES;
         long period = app == APP_MUSIC && PhoneMusic.playing ? 500 : still ? 10000 : 1000;
         boolean moving = dragging || fling != 0 || flashFrom >= 0;
         if (dirty && (!moving || now - lastDrawn > 24) || now - lastDrawn > period) {
@@ -436,6 +651,7 @@ public final class PhoneUi {
         int out = 0;
         if (press && !wasPress && hover) {
             pressed = true;
+            guard.press(screen());
             touches++;
             pressX = lastX = x;
             pressY = lastY = y;
@@ -445,6 +661,48 @@ public final class PhoneUi {
             dragging = false;
             pressScroll = scrollOf(app);
             dirty = true;
+            if (app == APP_MAP && pressHit != null && (pressHit.action == A_MAP_PAN || pressHit.action == A_MAP_SLIDE)) {
+                map.press(pressHit.action == A_MAP_SLIDE, x, y, now);  // 1.0.1 (item 23): the map dragged, or zoomed
+                focusAction = focusArg = -1;
+            }
+            if (app == APP_MUSIC && pressHit != null && pressHit.action == A_SEEK && PhoneMusic.durationMs > 0) {
+                seeking = true;  // 1.0.1 (item 52): the knob goes to the finger and follows it
+                seekFrac = PhoneHitTest.seekFraction(x, seekX0, seekX1);
+                focusAction = focusArg = -1;
+                out |= CLICK;
+            }
+        } else if (press && pressed && seeking) {  // 1.0.1 (item 52): the song bar follows the finger
+            if (hover) {
+                lastX = x;
+                lastY = y;
+                movedAt = now;
+                float f = PhoneHitTest.seekFraction(x, seekX0, seekX1);
+                if (PhoneHitTest.seekTick(seekFrac, f)) {
+                    out |= CLICK;
+                }
+                if (f != seekFrac) {
+                    seekFrac = f;
+                    dirty = true;
+                }
+            }
+        } else if (!press && pressed && seeking) {  // 1.0.1 (item 52): let go: the song plays on from there
+            pressed = false;
+            pressHit = null;
+            seeking = false;
+            PhoneMusic.seek(PhoneHitTest.seekMs(seekFrac, PhoneMusic.durationMs));
+            PhoneMusic.positionMs = PhoneHitTest.seekMs(seekFrac, PhoneMusic.durationMs);
+            out |= CLICK;
+            dirty = true;
+        } else if (press && pressed && app == APP_MAP && map.held()) {  // 1.0.1 (item 23): the native map follows at the frame rate
+            if (!hover || now - movedAt > 100) {  // (off the glass, or the phone's hand lost for a moment: no leap as it is back)
+                map.away();
+            }
+            if (hover) {
+                lastX = x;
+                lastY = y;
+                movedAt = now;
+                map.move(x, y, now);
+            }
         } else if (press && pressed) {
             if (hover) {
                 long dt = now - movedAt;
@@ -469,6 +727,12 @@ public final class PhoneUi {
                     dirty = true;
                 }
             }
+        } else if (!press && pressed && app == APP_MAP && map.held()) {
+  // 1.0.1 (item 23): a flick runs on; never a tap
+            pressed = false;
+            pressHit = null;
+            map.release(now);
+            dirty = true;
         } else if (!press && pressed) {
             pressed = false;
             Hit h = pressHit;
@@ -477,7 +741,8 @@ public final class PhoneUi {
             if (dragging) {
                 fling = now - movedAt > 120 ? 0 : Math.max(-4, Math.min(4, fling));
                 flingAt = now;
-            } else if (app == APP_PHOTOS && photoOpen >= 0 && Math.abs(dx) > 110 && Math.abs(dx) > Math.abs(dy)) {
+            } else if (app == APP_PHOTOS && photoOpen >= 0 && !trashAsking() && Math.abs(dx) > 110
+                    && Math.abs(dx) > Math.abs(dy)) {
                 page(dx < 0 ? 1 : -1);  // a swipe
                 out |= CLICK;
             } else {
@@ -485,11 +750,15 @@ public final class PhoneUi {
                     h = hitAt(lastX, lastY);
                 }
                 if (h != null) {
-                    RectF near = new RectF(h.box.left - 70, h.box.top - 70, h.box.right + 70, h.box.bottom + 70);
-                    if (near.contains(lastX, lastY) || now - pressAt < 300) {
+                    boolean tap = PhoneHitTest.stillTap(box(h.box), lastX, lastY, now - pressAt);
+                    said("app " + app + ", its button " + h.action + ", " + (now - pressAt) + " ms, slid " + Math.round(Math.hypot(dx, dy)) + " px: "
+                        + (tap ? "a tap" : "NO tap (it left the button, or too long)"));
+                    if (tap) {
                         taps++;
                         out |= activate(h) | CLICK;
                     }
+                } else {
+                    said("app " + app + ", " + (now - pressAt) + " ms at " + Math.round(lastX) + ", " + Math.round(lastY) + ": beside every button");
                 }
             }
             dragging = false;
@@ -497,6 +766,21 @@ public final class PhoneUi {
         }
         wasPress = press;
         return out;
+    }
+
+    private static long saidFrom;
+    private static int saidN;
+
+    /** 1.0.1 (item 88): what a touch of the glass became, 40 a minute at most. */
+    private static void said(String what) {
+        long t = System.currentTimeMillis();
+        if (t - saidFrom > 60000 || t < saidFrom) {
+            saidFrom = t;
+            saidN = 0;
+        }
+        if (saidN++ < 40) {
+            Log.i(TAG, "1.0.1 phone touch: " + what);
+        }
     }
 
     private static int navigate(int nav) {
@@ -507,23 +791,58 @@ public final class PhoneUi {
             if (app == APP_HOME) {
                 return out | CLOSE;
             }
-            if (app == APP_PHOTOS && photoOpen >= 0) {
+            if (app == APP_PHOTOS && photoOpen >= 0 && trashAsking()) {  // 1.0.1 (item 32): B is Cancel
+                VrSound.play("back", 0.45f);
+                trash.cancel();
+            } else if (app == APP_PHOTOS && photoOpen >= 0) {
                 VrSound.play("back", 0.45f);
                 showGrid();
+            } else if (app == APP_GAME) {  // 1.0.1 (item 44): the game's menu closed, then Home (never Home under it)
+                gameClosing = true;
+                return out | GAME_CLOSE;
             } else {
                 goHome();
             }
             return out;
         }
         int dir = (nav & UP) != 0 ? UP : (nav & DOWN) != 0 ? DOWN : (nav & LEFT) != 0 ? LEFT : (nav & RIGHT) != 0 ? RIGHT : 0;
-        // the buttons are the camera's: A the shutter, the stick up and down the zoom. The lens only by its flip button
-        // (0.6.5, the owner: a finger's tap or the pointer on it; no stick flips it)
+        // the buttons are the camera's: A the shutter, the stick up and down the zoom. No push of the stick flips the lens (0.6.5, the
+        // owner). 1.0.1 (item 89f): left and right choose a button (it is ringed), A presses that one, and then A is the shutter again
         if (app == APP_CAMERA) {
             if ((nav & ACTIVATE) != 0) {
-                return out | shutter();
+                Hit h = focused();
+                if (h != null && h.action != A_TIMER) {
+                    focus(-1, -1);
+                }
+                cameraChose = System.currentTimeMillis();
+                return out | (h != null ? activate(h) : pressShutter());
             }
             if (dir == UP || dir == DOWN) {
                 setZoom(dir == UP ? 2 : 1);
+            } else if (dir != 0) {
+                int at = focusAction == A_APP ? 0 : focusAction == A_FLIP ? 2 : focusAction == A_TIMER ? 3 : 1;
+                at = Math.max(0, Math.min(3, at + (dir == RIGHT ? 1 : -1)));
+                focus(at == 0 ? A_APP : at == 1 ? A_SHUTTER : at == 2 ? A_FLIP : A_TIMER, at == 0 ? APP_PHOTOS : 0);
+                cameraChose = System.currentTimeMillis();
+            }
+            return out;
+        }
+        if (app == APP_MAP) {  // 1.0.1 (item 23): up and down zoom; left and right choose Me or the crime; A that one
+            if ((nav & ACTIVATE) != 0) {
+                return out | activate(new Hit(new RectF(), focusAction == A_MAP_ALERT ? A_MAP_ALERT : A_MAP_ME, 0, false));
+            }
+            if (dir == UP || dir == DOWN) {
+                map.zoomStep(dir == UP ? 1 : -1);
+            } else if (dir == LEFT || dir == RIGHT) {
+                focus(dir == RIGHT && lastPlaced() != null ? A_MAP_ALERT : A_MAP_ME, 0);
+            }
+            return out;
+        }
+        if (app == APP_PHOTOS && photoOpen >= 0 && trashAsking()) {
+            if ((nav & ACTIVATE) != 0) {
+                return out | activate(new Hit(new RectF(), focusAction == A_DELETE_YES ? A_DELETE_YES : A_DELETE_NO, 0, false));
+            } else if (dir == LEFT || dir == RIGHT) {
+                focus(dir == RIGHT ? A_DELETE_YES : A_DELETE_NO, 0);
             }
             return out;
         }
@@ -545,6 +864,14 @@ public final class PhoneUi {
         if (app == APP_CONTROLS || app == APP_HINTS) {  // the text: up and down, left and right a page
             float by = dir == DOWN ? 170 : dir == UP ? -170 : dir == RIGHT ? 1000 : -1000;
             scroll.put(app, Math.max(0, Math.min(scrollMax, scrollOf(app) + by)));
+            return out;
+        }
+        if (app == APP_TROPHIES) {  // 1.0.1 (item 102): up and down the list, left and right the kinds
+            if (dir == LEFT || dir == RIGHT) {
+                showTrophies((trophyTab + (dir == RIGHT ? 1 : TrophyList.KINDS)) % (TrophyList.KINDS + 1));
+            } else {
+                scroll.put(app, Math.max(0, Math.min(scrollMax, scrollOf(app) + (dir == DOWN ? 210 : -210))));
+            }
             return out;
         }
         if (app == APP_SETTINGS) {  // up and down the rows, left and right the value
@@ -602,7 +929,8 @@ public final class PhoneUi {
     }
 
     private static int listSize() {
-        return app == APP_MUSIC ? PhoneMusic.tracks.size() : app == APP_PHOTOS ? PhonePhotos.photos.size() : 1;
+        return app == APP_MUSIC ? PhoneMusic.tracks.size() : app == APP_PHOTOS ? PhonePhotos.photos.size()
+            : app == APP_CHARACTERS ? shownPeople.size() : 1;
     }
 
     private static void focus(int action, int arg) {
@@ -620,14 +948,21 @@ public final class PhoneUi {
         return null;
     }
 
+    // 1.0.1 (item 33): under the finger, or the nearest button within a fingertip's pad (PhoneHitTest)
     private static Hit hitAt(float x, float y) {
-        for (int i = hits.size() - 1; i >= 0; i--) {
-            Hit h = hits.get(i);
-            if (h.box.contains(x, y)) {
-                return h;
-            }
+        int n = hits.size();
+        float[][] boxes = new float[n][];
+        boolean[] list = new boolean[n];
+        for (int i = 0; i < n; i++) {
+            boxes[i] = box(hits.get(i).box);
+            list[i] = hits.get(i).list;
         }
-        return null;
+        int i = PhoneHitTest.pick(boxes, list, scrollBox == null ? null : box(scrollBox), x, y);
+        return i < 0 ? null : hits.get(i);
+    }
+
+    private static float[] box(RectF r) {
+        return new float[] {r.left, r.top, r.right, r.bottom};
     }
 
     private static float scrollOf(int a) {
@@ -637,6 +972,7 @@ public final class PhoneUi {
 
     /** Home, the stick on the app it came from. */
     private static void home(int from) {
+        map.release(System.currentTimeMillis());  // (1.0.1: a finger on the map as B came)
         app = APP_HOME;
         focus(A_APP, from == APP_HOME ? APP_GAME : from);
         photoOpen = -1;
@@ -645,6 +981,7 @@ public final class PhoneUi {
     }
 
     private static void goHome() {
+        trash.cancel();
         if (app != APP_HOME) {
             if (app == APP_PHOTOS) {
                 PhonePhotos.closeLarge();
@@ -667,6 +1004,7 @@ public final class PhoneUi {
         dirty = true;
         if (a == APP_GAME) {
             gameUp = false;  // (the card says it opens, until the game's menu is up)
+            gameClosing = false;
             return GAME;
         }
         if (a == APP_MUSIC) {
@@ -689,8 +1027,65 @@ public final class PhoneUi {
             }
         } else if (a == APP_SETTINGS) {
             focus(A_ROW, 0);
+        } else if (a == APP_MAP) {  // 1.0.1 (item 23): it follows him (or shows the alert it was opened for)
+            map.opened();
+            loadMap();
+            focus(A_MAP_ME, 0);
+        } else if (a == APP_TROPHIES) {  // 1.0.1 (item 102)
+            trophyNew = 0;
+            showTrophies(0);
+        } else if (a == APP_CHARACTERS) {  // 1.0.1 (item 89f): on who he is now
+            loadPeople();
+            String me = config.get(Options.CHARACTER);
+            Tables.Entry now = Tables.find(people, me);
+            showGroup(now == null ? 0 : groups.indexOf(now.group));
+            focus(A_WHO, Math.max(0, now == null ? 0 : shownPeople.indexOf(now)));
         }
         return 0;
+    }
+
+    // 1.0.1 (item 23): the city map read once, on its own thread (about a second), when the Map first opens: the game's
+    // own picture, from the player's own patch.obb (the folders and name SetupActivity copies it to)
+    private static void loadMap() {
+        final Context c = context();
+        if (mapAsked || c == null) {
+            return;
+        }
+        mapAsked = true;
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                long t0 = System.currentTimeMillis();
+                try {
+                    String name = GameFiles.fileName(GameFiles.PATCH, c.getPackageName());
+                    File obb = null;
+                    for (File folder : GameData.folders(c)) {
+                        File f = folder == null || name == null ? null : new File(folder, name);
+                        if (f != null && f.isFile()) {
+                            obb = f;
+                            break;
+                        }
+                    }
+                    if (obb == null) {
+                        throw new IOException("no " + name + " in the game's folders");
+                    }
+                    byte[] etc1 = PhoneMapFile.read(obb);
+                    byte[] rgb = new byte[PhoneMapFile.W * PhoneMapFile.H * 3];
+                    PhoneMapFile.decode(etc1, PhoneMapFile.W, PhoneMapFile.H, rgb);
+                    ByteBuffer b = ByteBuffer.allocateDirect(rgb.length);
+                    b.put(rgb);
+                    b.rewind();
+                    mapPixels = b;
+                    GameHooks.log("1.0.1 phone: the city map read from " + obb.getName() + " ("
+                        + (System.currentTimeMillis() - t0) + " ms)");
+                } catch (Throwable e) {
+                    mapProblem = "The city map could not be read from the game's files.";
+                    GameHooks.log("1.0.1 phone: the city map could not be read: " + e);
+                }
+            }
+        }, "TASM2VR map");
+        t.setDaemon(true);
+        t.start();
     }
 
     private static int shutter() {
@@ -698,6 +1093,25 @@ public final class PhoneUi {
         flashFrom = System.currentTimeMillis();
         dirty = true;
         return SHUTTER;
+    }
+
+    /** 1.0.1 (item 89f): the shutter pressed: at once, or the timer begins; pressed while it runs it stops. */
+    private static int pressShutter() {
+        long now = System.currentTimeMillis();
+        if (timerDue > 0) {
+            timerDue = 0;
+            VrSound.play("back", 0.45f);
+            note("Timer stopped");
+            return 0;
+        }
+        if (timerSet == 0) {
+            return shutter();
+        }
+        timerDue = now + timerSet * 1000L;
+        timerTicked = timerSet;
+        VrSound.play("tap", 0.6f);
+        dirty = true;
+        return 0;
     }
 
     private static int flip() {
@@ -716,6 +1130,7 @@ public final class PhoneUi {
     }
 
     private static void page(int by) {
+        trash.cancel();
         int n = PhonePhotos.photos.size(), to = Math.max(0, Math.min(n - 1, photoOpen + by));
         if (to != photoOpen && n > 0) {
             VrSound.play("tap", 0.4f);
@@ -725,10 +1140,22 @@ public final class PhoneUi {
     }
 
     private static void showGrid() {
+        trash.cancel();
         focus(A_PHOTO, Math.max(0, photoOpen));
         photoOpen = -1;
         PhonePhotos.closeLarge();
         dirty = true;
+    }
+
+    // 1.0.1 (item 32): the picture shown large, and whether the trash can's question is up over it
+    private static PhonePhotos.Photo shownPhoto() {
+        List<PhonePhotos.Photo> all = PhonePhotos.photos;
+        return app == APP_PHOTOS && photoOpen >= 0 && photoOpen < all.size() ? all.get(photoOpen) : null;
+    }
+
+    private static boolean trashAsking() {
+        PhonePhotos.Photo p = shownPhoto();
+        return p != null && trash.asking(p.uri);
     }
 
     private static int activate(Hit h) {
@@ -786,7 +1213,31 @@ public final class PhoneUi {
                 note("Looking for songs…");
                 return 0;
             case A_SHUTTER:
-                return shutter();
+                return pressShutter();
+            case A_TIMER:  // 1.0.1 (item 89f)
+                VrSound.play("tap", 0.45f);
+                timerDue = 0;
+                timerSet = timerSet == 0 ? 3 : timerSet == 3 ? 10 : 0;
+                note(timerSet == 0 ? "Timer off" : "A picture " + timerSet + " seconds after the shutter");
+                return 0;
+            case A_GROUP: {
+                VrSound.play("tap", 0.45f);
+                int n = Math.max(1, groups.size());
+                showGroup((group + h.arg + n) % n);
+                focus(A_GROUP, h.arg);
+                return 0;
+            }
+            case A_TROPHY_TAB:  // 1.0.1 (item 102)
+                VrSound.play("tap", 0.45f);
+                showTrophies(h.arg);
+                return 0;
+            case A_TROPHY_OPEN:
+                return openApp(APP_TROPHIES);
+            case A_WHO:
+                return become(h.arg);
+            case A_CLOTHES:
+                VrSound.play("tap", 0.45f);
+                return choose(Options.OUTFIT, "suit".equals(config.get(Options.OUTFIT)) ? "" : "suit", "");
             case A_FLIP:
                 return flip();
             case A_ZOOM:
@@ -803,8 +1254,56 @@ public final class PhoneUi {
                 VrSound.play("back", 0.45f);
                 showGrid();
                 return 0;
+            case A_TRASH:  // 1.0.1 (item 32): asks first, Cancel chosen for the stick
+                if (shownPhoto() != null) {
+                    VrSound.play("tap", 0.5f);
+                    trash.ask(shownPhoto().uri);
+                    focus(A_DELETE_NO, 0);
+                }
+                return 0;
+            case A_MAP_ME:  // 1.0.1 (item 23): centred on him, following him
+                VrSound.play("tap", 0.45f);
+                map.centreOnMe();
+                focus(A_MAP_ME, 0);
+                return 0;
+            case A_MAP_ALERT:  // ... on the newest crime's place
+                if (map.show(lastPlaced())) {
+                    VrSound.play("tap", 0.45f);
+                    focus(A_MAP_ALERT, 0);
+                }
+                return 0;
+            case A_ALERT_OPEN: {  // the alert's banner: the Map, on its place
+                PhoneMap.Alert a = map.fresh(System.currentTimeMillis());
+                int r = openApp(APP_MAP);
+                if (map.show(a != null && a.placed ? a : null)) {
+                    focus(A_MAP_ALERT, 0);
+                }
+                return r;
+            }
+            case A_MAP_PAN:
+            case A_MAP_SLIDE:
+                return 0;
+            case A_DELETE_NO:
+                VrSound.play("back", 0.45f);
+
+                trash.cancel();
+                focus(A_TRASH, 0);
+                return 0;
+            case A_DELETE_YES: {
+                PhonePhotos.Photo p = shownPhoto();
+                if (p != null && trash.confirm(p.uri)) {
+                    VrSound.play("close", 0.5f);
+                    PhonePhotos.delete(p.uri);  // (its own thread; the list and a note follow)
+                }
+                focus(-1, -1);
+                return 0;
+            }
             case A_GAME_CLOSE:
+                if (gameClosing) {  // (1.0.1: closing already; a second tap is the same close)
+                    return 0;
+                }
                 VrSound.play("tap", 0.5f);
+                gameClosing = true;
                 return GAME_CLOSE;
             case A_NOW_PLAYING:
                 return openApp(APP_MUSIC);
@@ -826,6 +1325,384 @@ public final class PhoneUi {
             default:
                 return 0;
         }
+    }
+
+    // ---------------------------------------------------------------- 1.0.1 (item 89f): who he is
+
+    // the same table as the VR menu's list (assets/roster/characters.txt), himself first
+    private static void loadPeople() {
+        if (!people.isEmpty()) {
+            return;
+        }
+        Context c = context();
+        for (Tables.Entry e : Tables.of(c, "characters")) {
+            if ("spider-man".equals(e.key)) {
+                people.add(0, new Tables.Entry("", e.name, e.group, "", e.about, e.what));
+            }
+        }
+        people.addAll(Tables.of(c, Options.CHARACTER.table));
+        if (people.isEmpty() || !people.get(0).key.isEmpty()) {
+            people.add(0, new Tables.Entry("", "Spider-Man", people.isEmpty() ? "Spider-People" : people.get(0).group, "", ""));
+        }
+        for (Tables.Entry e : people) {
+            if (!groups.contains(e.group)) {
+                groups.add(e.group);
+            }
+        }
+        try {
+            for (Map<String, String> b : Tables.blocks(Tables.text(c, "roster/characters.txt"))) {
+                if (b.get("suit") != null) {
+                    ownSuits.add(b.get("key"));
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            Log.w(TAG, "the phone's Characters: whose suit is not known: " + e);
+        }
+    }
+
+    private static void showGroup(int g) {
+        group = Math.max(0, Math.min(groups.size() - 1, g));
+        shownPeople.clear();
+        for (Tables.Entry e : people) {
+            if (e.group.equals(groups.get(group))) {
+                shownPeople.add(e);
+            }
+        }
+        scroll.put(APP_CHARACTERS, 0f);
+        fling = 0;
+        dirty = true;
+    }
+
+    private static int become(int at) {
+        if (at < 0 || at >= shownPeople.size()) {
+            return 0;
+        }
+        Tables.Entry e = shownPeople.get(at);
+        focus(A_WHO, at);
+        if (!e.not.isEmpty()) {
+            VrSound.play("back", 0.45f);
+            note(e.not);
+            return 0;
+        }
+        VrSound.play("open", 0.5f);
+        return choose(Options.CHARACTER, e.key, "You are " + e.name + (e.what.isEmpty() ? "" : ": " + e.what));
+    }
+
+    private static int choose(Options.Option o, String value, String said) {
+        try {
+            config.set(o, value);
+            Log.i(TAG, "phone: " + o.key + " = " + config.get(o));
+            if (!said.isEmpty()) {
+                note(said);
+            }
+            dirty = true;
+            return SETTINGS_CHANGED;
+        } catch (Throwable e) {
+            note("Could not save that: " + e.getMessage());
+            return 0;
+        }
+    }
+
+    private static String whoNow() {
+        String me = config.get(Options.CHARACTER);
+        loadPeople();
+        Tables.Entry e = Tables.find(people, me);
+        return e == null ? "Spider-Man" : e.name;
+    }
+
+    // a small picture of somebody (assets/vr/roster/icons/<key>.png); none in this build: a disc with the first letters
+    private static void face(Canvas c, Tables.Entry e, RectF box) {
+        String key = e.key.isEmpty() ? "spider-man" : e.key;
+        if (!faces.containsKey(key)) {
+            faces.put(key, Tables.picture(context(), "characters", key));  // (none: its letters instead)
+        }
+        Bitmap b = faces.get(key);
+        int h = (key.hashCode() & 0x7fffffff) % 360;
+        paint.setShader(new LinearGradient(box.left, box.top, box.left, box.bottom, Color.HSVToColor(new float[] {h, 0.42f, 0.50f}),
+            Color.HSVToColor(new float[] {h, 0.55f, 0.18f}), Shader.TileMode.CLAMP));
+        c.drawRoundRect(box, 30, 30, paint);
+        paint.setShader(null);
+        if (b != null) {
+            c.save();
+            path.reset();
+            path.addRoundRect(box, 30, 30, Path.Direction.CW);
+            c.clipPath(path);
+            paint.setColor(Color.WHITE);
+            c.drawBitmap(b, null, box, paint);
+            c.restore();
+            return;
+        }
+        StringBuilder letters = new StringBuilder();
+        for (String w : e.name.split("[ -]+")) {
+            if (!w.isEmpty() && letters.length() < 2 && Character.isLetterOrDigit(w.charAt(0))) {
+                letters.append(Character.toUpperCase(w.charAt(0)));
+            }
+        }
+        text(c, letters.toString(), box.centerX(), box.centerY() + 26, 76, Color.argb(225, 255, 255, 255), true, 1);
+    }
+
+    // The Characters app: a group at a time (its name between two arrows), three in a row, who he is now ringed in red
+    private static void drawPeople(Canvas c) {
+        loadPeople();
+        if (shownPeople.isEmpty()) {
+            showGroup(group);
+        }
+        float y = TOP + 8;
+        for (int side = -1; side <= 1; side += 2) {
+            RectF b = side < 0 ? new RectF(30, y, 130, y + 84) : new RectF(WIDTH - 130, y, WIDTH - 30, y + 84);
+            button(c, b, A_GROUP, side, false);
+            skipGlyph(c, b.centerX(), b.centerY(), 0.8f, side > 0);
+        }
+        text(c, ellipsize(groups.get(group), 42, WIDTH - 300), WIDTH / 2f, y + 42, 42, INK, true, 1);
+        text(c, (group + 1) + " of " + groups.size(), WIDTH / 2f, y + 80, 28, DIM, false, 1);
+        String me = config.get(Options.CHARACTER);
+        boolean suit = ownSuits.contains(me);
+        listColumns = 3;
+        float top = y + 112, bottom = HEIGHT - (suit ? 160 : 40), gap = 16, side = (WIDTH - 2 * 30 - 2 * gap) / 3f, rowH = side + 92;
+        RectF box = new RectF(20, top, WIDTH - 4, bottom);
+        float view = bottom - top, total = ((shownPeople.size() + 2) / 3) * rowH;
+        scrollMax = Math.max(0, total - view);
+        float s = Math.max(0, Math.min(scrollOf(APP_CHARACTERS), scrollMax));
+        if (focusAction == A_WHO && focusMoved) {
+            s = inSight(s, (focusArg / 3) * rowH, rowH, view);
+        }
+        scroll.put(APP_CHARACTERS, s);
+        scrollBox = box;
+        c.save();
+        c.clipRect(box);
+        for (int i = Math.max(0, (int) (s / rowH) * 3); i < shownPeople.size(); i++) {
+            float x = 30 + (i % 3) * (side + gap), t = top + 10 + (i / 3) * rowH - s;
+            if (t > bottom) {
+                break;
+            }
+            Tables.Entry e = shownPeople.get(i);
+            RectF cell = new RectF(x, t, x + side, t + side);
+            face(c, e, cell);
+            if (!e.not.isEmpty()) {
+                paint.setColor(Color.argb(150, 8, 10, 16));
+                c.drawRoundRect(cell, 30, 30, paint);
+            }
+            if (pressHit != null && pressHit.action == A_WHO && pressHit.arg == i) {
+                paint.setColor(Color.argb(80, 255, 255, 255));
+                c.drawRoundRect(cell, 30, 30, paint);
+            }
+            boolean he = e.key.equals(me);
+            if (he) {
+                outline(c, new RectF(cell.left + 3, cell.top + 3, cell.right - 3, cell.bottom - 3), 28, RED);
+            }
+            if (focusAction == A_WHO && focusArg == i) {
+                outline(c, new RectF(cell.left - 5, cell.top - 5, cell.right + 5, cell.bottom + 5), 34, INK);
+            }
+            nameUnder(c, e.name, cell.centerX(), cell.bottom + 32, side + 8, he ? RED_INK : INK);
+            // (review98: the part of him that is seen, a finger's breadth at least: a face half under the edge could not be touched)
+            RectF seen = new RectF(cell.left, Math.max(cell.top, top), cell.right, Math.min(cell.bottom + 70, bottom));
+            if (seen.height() >= 90) {
+                hits.add(new Hit(seen, A_WHO, i, true));
+            }
+        }
+        c.restore();
+        scrollBar(c, box, s, total);
+        if (suit) {
+            RectF b = new RectF(30, HEIGHT - 144, WIDTH - 30, HEIGHT - 48);
+            button(c, b, A_CLOTHES, 0, false);
+            String worn = config.get(Options.OUTFIT);
+            text(c, "Wears: " + (worn.isEmpty() ? "own clothes" : "suit".equals(worn) ? "own suit" : "a suit from the VR menu"), b.centerX(), b.centerY() + 13,
+                38, INK, true, 1);
+        }
+    }
+
+    // ---------------------------------------------------------------- 1.0.1 (item 102): the achievements
+
+    private static final int GOLD = Color.rgb(255, 210, 92);
+
+    private static void showTrophies(int tab) {
+        trophyTab = Math.max(0, Math.min(TrophyList.KINDS, tab));
+        scroll.put(APP_TROPHIES, 0f);
+        fling = 0;
+        dirty = true;
+    }
+
+    private static String trophyHead(int tab) {
+        return tab == 0 ? "Next up" : trophyList.heads[tab - 1];
+    }
+
+    private static List<String> fold(String s, float size, boolean bold, float width) {
+        return TrophyList.fold(s, width, new TrophyList.Ruler() {
+            @Override
+            public float width(String t) {
+                return measure(t, size, bold);
+            }
+        });
+    }
+
+    private static void bar(Canvas c, RectF b, float share, int color) {
+        float r = b.height() / 2;
+        paint.setColor(Color.argb(255, 48, 57, 80));
+        c.drawRoundRect(b, r, r, paint);
+        if (share > 0) {
+            paint.setColor(color);
+            c.drawRoundRect(new RectF(b.left, b.top, b.left + Math.max(b.height(), b.width() * Math.min(1, share)), b.bottom), r, r, paint);
+        }
+    }
+
+    // The total and its bar, the seven tabs (the nearest ones, the game's six kinds), and the tab's list
+    private static void drawTrophies(Canvas c) {
+        TrophyList l = trophyList;
+        if (l.rows.isEmpty()) {
+            wrapCentred(c, "Your achievements come from your saved game: they show here once you are in the city.", WIDTH / 2f, 620, WIDTH - 140, 38, DIM, 4);
+            return;
+        }
+        int[] all = l.count(-1);
+        RectF card = new RectF(24, TOP - 10, WIDTH - 24, TOP + 124);
+        paint.setColor(PANEL);
+        c.drawRoundRect(card, 32, 32, paint);
+        TrophyArt.cup(c, card.left + 68, card.centerY(), 42, GOLD, Color.rgb(60, 44, 20));
+        text(c, all[0] + " of " + all[1], card.left + 136, card.top + 62, 46, INK, true, 0);
+        text(c, (all[1] > 0 ? 100 * all[0] / all[1] : 0) + " %", card.right - 28, card.top + 62, 40, DIM, true, 2);
+        bar(c, new RectF(card.left + 136, card.top + 86, card.right - 28, card.top + 104), all[1] > 0 ? all[0] / (float) all[1] : 0, GOLD);
+        float y = card.bottom + 18, w = (WIDTH - 48) / (float) (TrophyList.KINDS + 1);
+        for (int i = 0; i <= TrophyList.KINDS; i++) {
+            RectF b = new RectF(24 + i * w + 5, y, 24 + (i + 1) * w - 5, y + 86);
+            boolean on = i == trophyTab, down = pressHit != null && pressHit.action == A_TROPHY_TAB && pressHit.arg == i;
+            paint.setColor(down ? BLUE : on ? RED : CHIP);
+            c.drawRoundRect(b, 26, 26, paint);
+            TrophyArt.tab(c, i, b.centerX(), b.centerY(), 27, on ? Color.WHITE : DIM, on ? RED : CHIP);
+            hits.add(new Hit(b, A_TROPHY_TAB, i, false));
+        }
+        y += 86 + 50;
+        List<TrophyList.Row> rows = trophyTab == 0 ? l.nearest : l.of(trophyTab - 1);
+        String side = "";
+        if (trophyTab > 0) {
+            int[] n = l.count(trophyTab - 1);
+            side = n[1] > 0 ? n[0] + " of " + n[1] : "";
+        }
+        text(c, ellipsize(trophyHead(trophyTab).replace("|", ""), 40, WIDTH - 220), 30, y, 40, INK, true, 0);
+        text(c, side, WIDTH - 30, y, 34, DIM, false, 2);
+        RectF box = new RectF(16, y + 18, WIDTH - 4, HEIGHT - 40);
+        scrollBox = box;
+        // (each as high as its words)
+        float gap = 14, total = 0;
+        List<List<String>> names = new ArrayList<>(), whats = new ArrayList<>();
+        float[] high = new float[rows.size()];
+        for (int i = 0; i < rows.size(); i++) {
+            TrophyList.Row r = rows.get(i);
+            List<String> n = fold(r.name, 34, true, TROPHY_W), d = fold(r.what, 28, false, TROPHY_W), s = linesAt(r.note(), 27, false, TROPHY_W);
+            names.add(n);
+            whats.add(d);
+            boolean going = !r.done() && r.reach == TrophyList.CAN && !r.progress().isEmpty();
+            high[i] = Math.max(150, 26 + 42 * n.size() + 36 * d.size() + (going ? 26 : 0) + (r.note().isEmpty() && !going ? 0 : 38 * (going ? 1 : s.size())) + 18);
+            total += high[i] + gap;
+        }
+        List<String> foot = trophyTab > 0 ? new ArrayList<String>() : linesAt(trophyFoot(l, rows.isEmpty()), 29, false, WIDTH - 80);
+        total += foot.size() * 40 + 40;
+        scrollMax = Math.max(0, total - box.height());
+        float s = Math.max(0, Math.min(scrollOf(APP_TROPHIES), scrollMax));
+        scroll.put(APP_TROPHIES, s);
+        c.save();
+        c.clipRect(box);
+        float top = box.top - s;
+        for (int i = 0; i < rows.size(); i++) {
+            if (top + high[i] >= box.top && top <= box.bottom) {
+                trophyRow(c, rows.get(i), names.get(i), whats.get(i), new RectF(24, top, WIDTH - 24, top + high[i]));
+            }
+            top += high[i] + gap;
+        }
+        for (int i = 0; i < foot.size(); i++) {
+            text(c, foot.get(i), 40, top + 40 + 40 * i, 29, DIM, false, 0);
+        }
+        c.restore();
+        scrollBar(c, box, s, total);
+    }
+
+    private static final float TROPHY_X = 166, TROPHY_W = WIDTH - 24 - 26 - TROPHY_X;
+
+    private static String trophyFoot(TrophyList l, boolean none) {
+        int[] all = l.count(-1);
+        String s = !none ? "" : all[0] == all[1] ? "Every one of them is done. " : "Nothing is under way yet: swing, fight and help people, and the nearest ones show here. ";
+        int off = l.outOfReach();
+        if (off > 0) {
+            s += off + " more cannot be reached any more (the ones about friends, the Arena, and what needs those): they are marked, and left out of the total. ";
+        }
+        return s + l.notCounted();
+    }
+
+    private static void trophyRow(Canvas c, TrophyList.Row r, List<String> name, List<String> what, RectF b) {
+        boolean off = !r.done() && r.reach != TrophyList.CAN;
+        paint.setColor(r.done() ? Color.argb(225, 58, 42, 14) : off ? Color.argb(170, 18, 22, 32) : PANEL);
+        c.drawRoundRect(b, 28, 28, paint);
+        String who = TrophyArt.face(r.id);
+        if (who != null && !faces.containsKey(who)) {
+            faces.put(who, Tables.picture(context(), "characters", who));
+        }
+        TrophyArt.medal(c, r.id, b.left + 72, b.centerY(), 56, r.steps(), off, who == null ? null : faces.get(who));
+        float y = b.top + 26 + 24;
+        for (String n : name) {
+            text(c, n, TROPHY_X, y, 34, r.done() ? GOLD : off ? DIM : INK, true, 0);
+            y += 42;
+        }
+        for (String w : what) {
+            text(c, w, TROPHY_X, y - 4, 28, off ? Color.rgb(130, 138, 156) : DIM, false, 0);
+            y += 36;
+        }
+        String how = r.progress(), note = r.note();
+        if (!r.done() && !off && !how.isEmpty()) {
+            bar(c, new RectF(TROPHY_X, y - 18, b.right - 26, y - 4), r.share / 1000f, BLUE);
+            y += 26;
+            text(c, how, TROPHY_X, y, 27, INK, true, 0);
+            text(c, note, b.right - 26, y, 27, DIM, false, 2);
+            return;
+        }
+        for (String n : linesAt(note, 27, false, TROPHY_W)) {
+            text(c, n, TROPHY_X, y, 27, r.done() ? GOLD : off ? AMBER : DIM, r.done(), 0);
+            y += 38;
+        }
+    }
+
+    // the last one reached, on the lock screen and on Home
+    private static void trophyBanner(Canvas c, RectF card, float round, String tap) {
+        paint.setColor(pressHit != null && pressHit.action == A_TROPHY_OPEN ? Color.argb(235, 70, 52, 20) : PANEL);
+        c.drawRoundRect(card, round, round, paint);
+        if (trophyNewId >= 0) {
+            String who = TrophyArt.face(trophyNewId);
+            TrophyArt.medal(c, trophyNewId, card.left + 70, card.centerY(), 50, trophyNewTier + 1, false, who == null ? null : Tables.picture(context(), "characters", who));
+        } else {
+            TrophyArt.cup(c, card.left + 70, card.centerY(), 42, GOLD, Color.rgb(60, 44, 20));
+        }
+        float x = card.left + 136, w = card.right - 24 - x;
+        List<String> ls = fold(trophyNews, 31, true, w);
+        int n = Math.min(3, ls.size());
+        if (n > 2) {  // (a long name needs the room)
+            tap = "";
+        }
+        float y = card.centerY() - (n * 38 + (tap.isEmpty() ? 0 : 34)) / 2f + 29;
+        for (int i = 0; i < n; i++) {
+            text(c, i == n - 1 && ls.size() > n ? ellipsize(ls.get(i) + " " + ls.get(i + 1), 31, w) : ls.get(i), x, y, 31, INK, true, 0);
+            y += 38;
+        }
+        if (!tap.isEmpty()) {
+            text(c, tap, x, y - 2, 27, DIM, false, 0);
+        }
+    }
+
+    // a name under its picture, on two lines when it is long
+    private static void nameUnder(Canvas c, String name, float x, float y, float width, int color) {
+        float size = 29;
+        if (measure(name, size, false) <= width) {
+            text(c, name, x, y, size, color, false, 1);
+            return;
+        }
+        int cut = -1;
+        for (int i = name.indexOf(' '); i > 0; i = name.indexOf(' ', i + 1)) {
+            if (measure(name.substring(0, i), size, false) <= width) {
+                cut = i;
+            }
+        }
+        if (cut < 0) {
+            text(c, ellipsize(name, size, width), x, y, size, color, false, 1);
+            return;
+        }
+        text(c, name.substring(0, cut), x, y, size, color, false, 1);
+        text(c, ellipsize(name.substring(cut + 1), size, width), x, y + 32, size, color, false, 1);
     }
 
     // ---------------------------------------------------------------- settings
@@ -896,6 +1773,9 @@ public final class PhoneUi {
 
     private static List<Integer> tiles() {
         List<Integer> t = new ArrayList<>();
+        t.add(APP_MAP);  // 1.0.1 (item 23)
+        t.add(APP_CHARACTERS);  // 1.0.1 (item 89f)
+        t.add(APP_TROPHIES);  // 1.0.1 (item 102)
         t.add(APP_PHOTOS);
         t.add(APP_STATUS);
         t.add(APP_CONTROLS);
@@ -940,6 +1820,21 @@ public final class PhoneUi {
             case APP_PHOTOS:
                 wallpaper(c, true);
                 drawPhotos(c);
+                break;
+            case APP_MAP:  // 1.0.1 (item 23)
+                wallpaper(c, true);
+                header(c, "Map");
+                drawMap(c);
+                break;
+            case APP_CHARACTERS:  // 1.0.1 (item 89f)
+                wallpaper(c, true);
+                header(c, "Characters");
+                drawPeople(c);
+                break;
+            case APP_TROPHIES:  // 1.0.1 (item 102)
+                wallpaper(c, true);
+                header(c, "Achievements");
+                drawTrophies(c);
                 break;
             case APP_CONTROLS:
                 wallpaper(c, true);
@@ -1064,6 +1959,13 @@ public final class PhoneUi {
         if (PhoneMusic.playing) {
             noteGlyph(c, right - 190, 38, 0.62f, INK);
         }
+        String stick = status.get("stick");  // 1.0.1 (item 89f): the holding hand's stick is his legs' now
+        if (stick != null && !stick.isEmpty() && !locked) {
+            RectF pill = new RectF(212, 14, 458, 62);
+            paint.setColor(AMBER);
+            c.drawRoundRect(pill, 24, 24, paint);
+            text(c, stick, pill.centerX(), 49, 31, Color.rgb(30, 24, 8), true, 1);
+        }
     }
 
     // the status bar, the back button (A_HOME; `back` says where it goes) and the title
@@ -1120,6 +2022,19 @@ public final class PhoneUi {
             text(c, ellipsize(t.get(cur).title, 40, card.width() - 220), card.left + 184, card.top + 76, 40, INK, true, 0);
             text(c, PhoneMusic.playing ? "Playing" : "Paused", card.left + 184, card.top + 132, 34, DIM, false, 0);
         }
+        // 1.0.1 (item 23): a crime alert since the Map was last open (its place: the Map, once unlocked)
+        PhoneMap.Alert alert = map.unseen > 0 ? map.fresh(now) : null;
+        if (alert != null) {
+            RectF card = new RectF(40, 860, WIDTH - 40, 990);
+            paint.setColor(PANEL);
+            c.drawRoundRect(card, 36, 36, paint);
+            crimeGlyph(c, card.left + 70, card.centerY(), 1f);
+            text(c, "Crime alert", card.left + 128, card.top + 58, 40, INK, true, 0);
+            text(c, alertLine(alert, now), card.left + 128, card.top + 104, 32, DIM, false, 0);
+        }
+        if (trophyNew > 0) {  // 1.0.1 (item 102)
+            trophyBanner(c, new RectF(40, alert != null ? 1010 : 860, WIDTH - 40, alert != null ? 1140 : 990), 36, "");
+        }
         // a padlock and how it opens
         float lx = WIDTH / 2f, ly = 1250;
         paint.setColor(INK);
@@ -1138,6 +2053,29 @@ public final class PhoneUi {
         for (int i = 0; i < t.size(); i++) {
             float x = x0 + (i % 3) * pitchX, y = y0 + (i / 3) * pitchY;
             homeTile(c, t.get(i), new RectF(x, y, x + tile, y + tile), true);
+        }
+        // 1.0.1 (item 23): a crime alert since the Map was last open: tapped, the Map on its place
+        long now = System.currentTimeMillis();
+        PhoneMap.Alert alert = map.unseen > 0 ? map.fresh(now) : null;
+        if (alert != null) {
+            RectF card = new RectF(32, 900, WIDTH - 32, 1030);
+            paint.setColor(pressHit != null && pressHit.action == A_ALERT_OPEN ? Color.argb(235, 60, 30, 40) : PANEL);
+            c.drawRoundRect(card, 50, 50, paint);
+            if (focusAction == A_ALERT_OPEN) {
+                outline(c, card, 50, INK);
+            }
+            crimeGlyph(c, card.left + 70, card.centerY(), 1f);
+            text(c, "Crime alert", card.left + 128, card.top + 56, 40, INK, true, 0);
+            text(c, alertLine(alert, now) + (alert.placed ? " · tap for the Map" : ""), card.left + 128, card.top + 102,
+                30, DIM, false, 0);
+            hits.add(new Hit(card, A_ALERT_OPEN, 0, false));
+        } else if (trophyNew > 0) {  // 1.0.1 (item 102): reached since the app was last open: tapped, the app
+            RectF card = new RectF(32, 900, WIDTH - 32, 1030);
+            trophyBanner(c, card, 50, "tap for your achievements");
+            if (focusAction == A_TROPHY_OPEN) {
+                outline(c, card, 50, INK);
+            }
+            hits.add(new Hit(card, A_TROPHY_OPEN, 0, false));
         }
         // what plays
         List<PhoneMusic.Track> tr = PhoneMusic.tracks;
@@ -1184,11 +2122,25 @@ public final class PhoneUi {
         boolean pressed = pressHit != null && pressHit.action == A_APP && pressHit.arg == a;
         boolean chosen = focusAction == A_APP && focusArg == a;
         appIcon(c, a, box, pressed);
-        if (chosen) {
+        if (chosen) {  // (under the red badges: their number stays readable)
             outline(c, new RectF(box.left - 9, box.top - 9, box.right + 9, box.bottom + 9), 50, INK);
         }
+        if (a == APP_MAP && map.unseen > 0) {  // 1.0.1 (item 23): alerts not yet seen
+            paint.setColor(RED);
+            c.drawCircle(box.right - 6, box.top + 6, 30, paint);
+            text(c, map.unseen > 9 ? "9+" : String.valueOf(map.unseen), box.right - 6, box.top + 18, 34, INK, true, 1);
+        }
+        if (a == APP_TROPHIES && trophyNew > 0) {  // 1.0.1 (item 102): reached and not yet looked at
+            paint.setColor(RED);
+            c.drawCircle(box.right - 6, box.top + 6, 30, paint);
+            text(c, trophyNew > 9 ? "9+" : String.valueOf(trophyNew), box.right - 6, box.top + 18, 34, INK, true, 1);
+        }
         if (label) {
-            text(c, ellipsize(APP_LABELS[a], 36, 220), box.centerX(), box.bottom + 50, 36, INK, chosen, 1);
+            float size = 36;  // (1.0.1, item 102: a long name a little smaller, never cut)
+            while (size > 26 && measure(APP_LABELS[a], size, chosen) > 212) {
+                size -= 1;
+            }
+            text(c, APP_LABELS[a], box.centerX(), box.bottom + 50, size, INK, chosen, 1);
         }
         hits.add(new Hit(new RectF(box.left - 18, box.top - 12, box.right + 18, box.bottom + (label ? 66 : 12)), A_APP, a,
             false));
@@ -1228,6 +2180,18 @@ public final class PhoneUi {
             case APP_SETTINGS:
                 top = Color.rgb(98, 110, 130);
                 bottom = Color.rgb(44, 50, 64);
+                break;
+            case APP_CHARACTERS:
+                top = Color.rgb(196, 58, 66);
+                bottom = Color.rgb(40, 30, 92);
+                break;
+            case APP_TROPHIES:
+                top = Color.rgb(236, 178, 58);
+                bottom = Color.rgb(150, 74, 12);
+                break;
+            case APP_MAP:
+                top = Color.rgb(62, 164, 98);
+                bottom = Color.rgb(22, 82, 50);
                 break;
             default:
                 top = Color.rgb(166, 48, 112);
@@ -1316,6 +2280,53 @@ public final class PhoneUi {
                 c.drawCircle(cx, cy, 13 * s, paint);
                 paint.setColor(Color.WHITE);
                 break;
+            case APP_CHARACTERS:  // a mask, and another head behind it
+                paint.setColor(Color.argb(150, 255, 255, 255));
+                c.drawOval(new RectF(cx + 2 * s, cy - 44 * s, cx + 52 * s, cy + 24 * s), paint);
+                paint.setColor(Color.WHITE);
+                c.drawOval(new RectF(cx - 48 * s, cy - 40 * s, cx + 14 * s, cy + 46 * s), paint);
+                paint.setColor(Color.rgb(120, 34, 60));
+                for (int i = -1; i <= 1; i += 2) {
+                    float ex = cx - 17 * s, ey = cy - 2 * s;
+                    path.reset();
+                    path.moveTo(ex + i * 4 * s, ey + 9 * s);
+                    path.lineTo(ex + i * 25 * s, ey - 13 * s);
+                    path.lineTo(ex + i * 22 * s, ey + 9 * s);
+                    path.lineTo(ex + i * 12 * s, ey + 15 * s);
+                    path.close();
+                    c.drawPath(path, paint);
+                }
+                paint.setColor(Color.WHITE);
+                break;
+            case APP_TROPHIES:
+                TrophyArt.cup(c, cx, cy, 52 * s, Color.WHITE, Color.rgb(170, 96, 24));
+                break;
+            case APP_MAP:  // a folded map with a red pin
+                path.reset();
+                path.moveTo(cx - 50 * s, cy - 30 * s);
+                path.lineTo(cx - 17 * s, cy - 42 * s);
+                path.lineTo(cx + 17 * s, cy - 30 * s);
+                path.lineTo(cx + 50 * s, cy - 42 * s);
+                path.lineTo(cx + 50 * s, cy + 34 * s);
+                path.lineTo(cx + 17 * s, cy + 46 * s);
+                path.lineTo(cx - 17 * s, cy + 34 * s);
+                path.lineTo(cx - 50 * s, cy + 46 * s);
+                path.close();
+                c.drawPath(path, paint);
+                paint.setColor(Color.rgb(178, 214, 188));
+                c.drawRect(cx - 19 * s, cy - 40 * s, cx - 15 * s, cy + 35 * s, paint);
+                c.drawRect(cx + 15 * s, cy - 30 * s, cx + 19 * s, cy + 45 * s, paint);
+                paint.setColor(RED);
+                path.reset();
+                path.moveTo(cx - 13 * s, cy - 4 * s);
+                path.lineTo(cx, cy + 22 * s);
+                path.lineTo(cx + 13 * s, cy - 4 * s);
+                path.close();
+                c.drawPath(path, paint);
+                c.drawCircle(cx, cy - 10 * s, 15 * s, paint);
+                paint.setColor(Color.WHITE);
+                c.drawCircle(cx, cy - 10 * s, 6 * s, paint);
+                break;
             default:  // the VR menu: a headset
                 c.drawRoundRect(new RectF(cx - 50 * s, cy - 26 * s, cx + 50 * s, cy + 28 * s), 20 * s, 20 * s, paint);
                 paint.setColor(Color.rgb(78, 20, 56));
@@ -1403,10 +2414,24 @@ public final class PhoneUi {
         paint.setColor(Color.argb(90, 255, 255, 255));
         c.drawRoundRect(new RectF(bx0, by, bx1, by + 10), 5, 5, paint);
         int pos = PhoneMusic.positionMs, dur = PhoneMusic.durationMs;
+        // 1.0.1 (item 52): the bar is a seek bar: slid along by the finger (the knob and the time follow it), a tap jumps there
+        seekX0 = bx0;
+        seekX1 = bx1;
+        if (seeking && app == APP_MUSIC && dur > 0) {
+            pos = PhoneHitTest.seekMs(seekFrac, dur);
+        } else {
+            seeking = false;
+        }
         float f = dur > 0 ? Math.max(0, Math.min(1, pos / (float) dur)) : 0;
         paint.setColor(RED);
         c.drawRoundRect(new RectF(bx0, by, bx0 + (bx1 - bx0) * f, by + 10), 5, 5, paint);
-        c.drawCircle(bx0 + (bx1 - bx0) * f, by + 5, 14, paint);
+        c.drawCircle(bx0 + (bx1 - bx0) * f, by + 5, seeking ? 22 : 14, paint);
+        if (seeking) {
+            outlineOval(c, new RectF(bx0 + (bx1 - bx0) * f - 22, by + 5 - 22, bx0 + (bx1 - bx0) * f + 22, by + 5 + 22), INK);
+        }
+        if (dur > 0) {  // a generous strip round the bar (the fingertip's scatter), clear of the words above and the times below
+            hits.add(new Hit(new RectF(bx0 - 24, by - 40, bx1 + 24, by + 44), A_SEEK, 0, false));
+        }
         text(c, time(pos), bx0, by + 56, 32, DIM, false, 0);
         text(c, dur > 0 ? time(dur) : "--:--", bx1, by + 56, 32, DIM, false, 2);
         // shuffle, previous, play/pause, next, repeat
@@ -1610,8 +2635,10 @@ public final class PhoneUi {
             {"Played", played()},
             {"Headset battery", battery >= 0 ? battery + " %" + (charging ? " (charging)" : "") : "—"},
             {"Photos", PhonePhotos.photos.size() + " taken"},
+            {"You are", whoNow()},  // 1.0.1 (item 89f)
+            {"Best glide", bestGlide()},
         };
-        float gap = 22, w = (WIDTH - 2 * 30 - gap) / 2f, h = 210;
+        float gap = 20, w = (WIDTH - 2 * 30 - gap) / 2f, h = 184;
         for (int i = 0; i < cells.length; i++) {
             float x = 30 + (i % 2) * (w + gap), y = TOP + 10 + (i / 2) * (h + gap);
             RectF box = new RectF(x, y, x + w, y + h);
@@ -1619,10 +2646,10 @@ public final class PhoneUi {
             c.drawRoundRect(box, 30, 30, paint);
             paint.setColor(i % 2 == 0 ? RED : BLUE);
             c.drawRoundRect(new RectF(x, y + 26, x + 8, y + h - 26), 4, 4, paint);
-            text(c, cells[i][0], x + 32, y + 64, 32, DIM, false, 0);
+            text(c, cells[i][0], x + 32, y + 58, 32, DIM, false, 0);
             String v = cells[i][1];
             float size = measure(v, 50, true) <= w - 50 ? 50 : 40;
-            text(c, ellipsize(v, size, w - 50), x + 32, y + 150, size, INK, true, 0);
+            text(c, ellipsize(v, size, w - 50), x + 32, y + 134, size, INK, true, 0);
         }
     }
 
@@ -1635,6 +2662,15 @@ public final class PhoneUi {
         try {
             float ms = Float.parseFloat(status.get("speed"));
             return String.format(Locale.ROOT, "%.0f km/h", ms * 3.6f);
+        } catch (Throwable e) {
+            return "—";
+        }
+    }
+
+    private static String bestGlide() {  // (vr/phone_moves.h GlideRecord)
+        try {
+            float m = Float.parseFloat(status.get("glide"));
+            return m < 25 ? "—" : String.format(Locale.ROOT, "%.0f m, %s", m, m >= 150 ? "gold" : m >= 75 ? "silver" : "bronze");
         } catch (Throwable e) {
             return "—";
         }
@@ -1691,6 +2727,28 @@ public final class PhoneUi {
         paint.setColor(Color.argb(150, 0, 0, 0));
         c.drawRoundRect(lens, 36, 36, paint);
         text(c, selfieLens ? "Selfie" : "Photo", lens.centerX(), lens.centerY() + 13, 36, AMBER, true, 1);
+        // 1.0.1 (item 89f): the timer, over the picture's top right; running: the seconds left, large
+        RectF timer = new RectF(WIDTH - 172, CAM_TOP + 34, WIDTH - 28, CAM_TOP + 118);
+        paint.setColor(pressHit != null && pressHit.action == A_TIMER ? BLUE : Color.argb(timerSet > 0 ? 200 : 140, 0, 0, 0));
+        c.drawRoundRect(timer, 42, 42, paint);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(5);
+        paint.setColor(timerSet > 0 ? AMBER : INK);
+        c.drawCircle(timer.left + 42, timer.centerY() + 3, 19, paint);
+        c.drawLine(timer.left + 42, timer.centerY() + 3, timer.left + 42, timer.centerY() - 9, paint);
+        c.drawLine(timer.left + 36, timer.centerY() - 24, timer.left + 48, timer.centerY() - 24, paint);
+        paint.setStyle(Paint.Style.FILL);
+        text(c, timerSet == 0 ? "off" : timerSet + " s", timer.left + 100, timer.centerY() + 12, 33, timerSet > 0 ? AMBER : INK, true, 1);
+        if (focusAction == A_TIMER) {
+            outline(c, timer, 42, BLUE);
+        }
+        hits.add(new Hit(new RectF(timer.left - 10, timer.top - 14, timer.right + 14, timer.bottom + 14), A_TIMER, 0, false));
+        if (timerDue > 0) {
+            float cx = WIDTH / 2f, cyy = CAM_TOP + 520;
+            paint.setColor(Color.argb(120, 0, 0, 0));
+            c.drawCircle(cx, cyy, 150, paint);
+            text(c, String.valueOf(Math.max(1, timerTicked)), cx, cyy + 78, 220, INK, true, 1);
+        }
         // the zoom: 1x and 2x over the picture's bottom (the back lenses only)
         if (!selfieLens) {
             for (int z = 1; z <= 2; z++) {
@@ -1879,9 +2937,160 @@ public final class PhoneUi {
             skipGlyph(c, next.centerX(), next.centerY(), 1.3f, true);
         }
         text(c, "Swipe for the next", WIDTH / 2f, cy + 12, 30, DIM, false, 1);
+        // 1.0.1 (item 32): the trash can (top right), and its question over everything (only Cancel and Delete answer it)
+        RectF bin = new RectF(WIDTH - 134, 84, WIDTH - 24, 194);
+        paint.setColor(pressHit != null && pressHit.action == A_TRASH ? BLUE : CHIP);
+        c.drawOval(bin, paint);
+        if (focusAction == A_TRASH) {
+            outlineOval(c, bin, BLUE);
+        }
+        trashGlyph(c, bin.centerX(), bin.centerY(), INK);
+        hits.add(new Hit(bin, A_TRASH, 0, false));
+        if (trash.asking(p.uri)) {
+            hits.clear();
+            paint.setColor(Color.argb(170, 0, 0, 0));
+            c.drawRect(0, 0, WIDTH, HEIGHT, paint);
+            RectF card = new RectF(40, HEIGHT / 2f - 250, WIDTH - 40, HEIGHT / 2f + 250);
+            paint.setColor(Color.argb(250, 30, 34, 48));
+            c.drawRoundRect(card, 40, 40, paint);
+            trashGlyph(c, WIDTH / 2f, card.top + 90, RED);
+            text(c, "Delete this picture?", WIDTH / 2f, card.top + 200, 46, INK, true, 1);
+            wrapCentred(c, "It goes from the headset's gallery too.", WIDTH / 2f, card.top + 260, card.width() - 60, 32, DIM,
+                2);
+            RectF no = new RectF(card.left + 30, card.bottom - 170, WIDTH / 2f - 20, card.bottom - 40);
+            RectF yes = new RectF(WIDTH / 2f + 20, card.bottom - 170, card.right - 30, card.bottom - 40);
+            paint.setColor(pressHit != null && pressHit.action == A_DELETE_NO ? BLUE : CHIP);
+            c.drawRoundRect(no, 65, 65, paint);
+            paint.setColor(pressHit != null && pressHit.action == A_DELETE_YES ? Color.rgb(240, 80, 86) : RED);
+            c.drawRoundRect(yes, 65, 65, paint);
+            if (focusAction == A_DELETE_NO) {
+                outline(c, no, 65, INK);
+            } else if (focusAction == A_DELETE_YES) {
+                outline(c, yes, 65, INK);
+            }
+            text(c, "Cancel", no.centerX(), no.centerY() + 16, 44, INK, true, 1);
+            text(c, "Delete", yes.centerX(), yes.centerY() + 16, 44, INK, true, 1);
+            hits.add(new Hit(no, A_DELETE_NO, 0, false));
+            hits.add(new Hit(yes, A_DELETE_YES, 0, false));
+        }
+    }
+
+    // 1.0.1 (item 32): a trash can: its lid with a handle, a body narrowing down with three ribs
+    private static void trashGlyph(Canvas c, float cx, float cy, int color) {
+        paint.setColor(color);
+        paint.setStyle(Paint.Style.FILL);
+        c.drawRoundRect(new RectF(cx - 26, cy - 24, cx + 26, cy - 16), 4, 4, paint);
+        c.drawRoundRect(new RectF(cx - 9, cy - 31, cx + 9, cy - 22), 4, 4, paint);
+        path.reset();
+        path.moveTo(cx - 21, cy - 12);
+        path.lineTo(cx + 21, cy - 12);
+        path.lineTo(cx + 16, cy + 28);
+        path.lineTo(cx - 16, cy + 28);
+        path.close();
+        c.drawPath(path, paint);
+        paint.setColor(CHIP);
+        for (int k = -1; k <= 1; k++) {
+            c.drawRoundRect(new RectF(cx + k * 10 - 2, cy - 6, cx + k * 10 + 2, cy + 22), 2, 2, paint);
+        }
+    }
+
+    // 1.0.1 (item 23): the Map app. The city map itself is drawn by the native shader under this picture, every frame,
+    // where this picture is clear (the box); here only what is round it: the slider's ends, Me and the crime, a line.
+    private static void drawMap(Canvas c) {
+        long now = System.currentTimeMillis();
+        RectF box = new RectF(PhoneMap.BOX_L, PhoneMap.BOX_T, PhoneMap.BOX_R, PhoneMap.BOX_B);
+        boolean ready = mapShown(now);
+        mapReadyDrawn = ready || !mapProblem.isEmpty();
+        if (ready) {
+            paint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.CLEAR));
+            c.drawRoundRect(box, PhoneMap.BOX_ROUND, PhoneMap.BOX_ROUND, paint);
+            paint.setXfermode(null);
+            hits.add(new Hit(box, A_MAP_PAN, 0, false));
+            float[] s = PhoneMap.slideBox();
+            hits.add(new Hit(new RectF(s[0], s[1], s[2], s[3]), A_MAP_SLIDE, 0, false));
+            // the slider's ends (its track and knob are the shader's): + in at the top, - out at the bottom
+            for (int k = 0; k < 2; k++) {
+                float y = k == 0 ? PhoneMap.SLIDE_T - 42 : PhoneMap.SLIDE_B + 42;
+                paint.setColor(Color.argb(200, 16, 20, 30));
+                c.drawCircle(PhoneMap.SLIDE_X, y, 25, paint);
+                paint.setColor(INK);
+                c.drawRect(PhoneMap.SLIDE_X - 13, y - 3, PhoneMap.SLIDE_X + 13, y + 3, paint);
+                if (k == 0) {
+                    c.drawRect(PhoneMap.SLIDE_X - 3, y - 13, PhoneMap.SLIDE_X + 3, y + 13, paint);
+                }
+            }
+        } else {
+            paint.setColor(PANEL);
+            c.drawRoundRect(box, PhoneMap.BOX_ROUND, PhoneMap.BOX_ROUND, paint);
+            wrapCentred(c, mapProblem.isEmpty() ? "Opening the city map…" : mapProblem, WIDTH / 2f, box.centerY(),
+                box.width() - 80, 40, mapProblem.isEmpty() ? DIM : RED_INK, 3);
+        }
+        // under it: Me (centred on him, following him) and the newest crime with a place
+        float top = PhoneMap.BOX_B + 22, bottom = top + 104;
+        mapButton(c, new RectF(40, top, WIDTH / 2f - 14, bottom), A_MAP_ME, "Me", map.follow);
+        PhoneMap.Alert placed = lastPlaced();
+        if (placed != null) {
+            mapButton(c, new RectF(WIDTH / 2f + 14, top, WIDTH - 40, bottom), A_MAP_ALERT, "Crime", map.shown == placed);
+        }
+        PhoneMap.Alert alert = map.alerts().isEmpty() ? null : map.alerts().get(0);
+        String line = alert != null && now - alert.at < PhoneMap.ALERT_NEW_MS ? "Crime alert: " + alertLine(alert, now)
+            : !ready ? "" : !map.meKnown ? "Your place shows in play" : "Drag the map; the slider on its right zooms";
+        text(c, line, WIDTH / 2f, bottom + 52, 30, alert != null && line.startsWith("Crime") ? RED_INK : DIM, false, 1);
+    }
+
+    private static void mapButton(Canvas c, RectF b, int action, String label, boolean on) {
+        boolean down = pressHit != null && pressHit.action == action;
+        paint.setColor(down ? BLUE : on ? Color.rgb(36, 74, 140) : CHIP);
+        c.drawRoundRect(b, 52, 52, paint);
+        if (focusAction == action) {
+            outline(c, b, 52, INK);
+        }
+        float gx = b.left + 62, gy = b.centerY();
+        if (action == A_MAP_ME) {  // his dot
+            paint.setColor(INK);
+            c.drawCircle(gx, gy, 19, paint);
+            paint.setColor(BLUE);
+            c.drawCircle(gx, gy, 12, paint);
+        } else {
+            crimeGlyph(c, gx, gy, 0.8f);
+        }
+        text(c, label, gx + 42, gy + 14, 40, INK, true, 0);
+        hits.add(new Hit(b, action, 0, false));
+    }
+
+    // 1.0.1 (item 23): a crime's mark: a red ring round a red dot (as the map draws it)
+    private static void crimeGlyph(Canvas c, float cx, float cy, float s) {
+        paint.setColor(RED);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(7 * s);
+        c.drawCircle(cx, cy, 26 * s, paint);
+        paint.setStyle(Paint.Style.FILL);
+        c.drawCircle(cx, cy, 11 * s, paint);
+    }
+
+    private static String alertLine(PhoneMap.Alert a, long now) {
+        String away = PhoneMap.away(a.metres);
+        return (away.isEmpty() ? "near you" : away) + ", " + PhoneMap.ago(now - a.at);
+    }
+
+    /** 1.0.1 (item 23): the map read and the native side drawing it (its mapFrame this second): the box may be clear. */
+    private static boolean mapShown(long now) {
+        return mapPixels != null && now - mapFrameAt < 1000;
+    }
+
+    /** 1.0.1 (item 23): the newest alert with a place, or null. */
+
+    private static PhoneMap.Alert lastPlaced() {
+        for (PhoneMap.Alert a : map.alerts()) {
+            if (a.placed) {
+                return a;
+            }
+        }
+        return null;
     }
 
     // The game's own menu stands over the phone, a large picture: the glass says so, with its Close.
+
     private static void drawGame(Canvas c) {
         float y = 300;
         paint.setColor(RED);
@@ -1889,7 +3098,12 @@ public final class PhoneUi {
             float x = WIDTH / 2f + (i % 2 == 0 ? -64 : 8), yy = y + (i < 2 ? -64 : 8);
             c.drawRoundRect(new RectF(x, yy, x + 56, yy + 56), 14, 14, paint);
         }
-        text(c, gameUp ? "The game's menu" : "Opening the game's menu…", WIDTH / 2f, 460, 50, INK, true, 1);
+        text(c, gameClosing ? "Closing the game's menu…" : gameUp ? "The game's menu" : "Opening the game's menu…",
+            WIDTH / 2f, 460, 50, INK, true, 1);
+        if (gameClosing) {
+            wrapCentred(c, "Your phone's Home in a moment.", WIDTH / 2f, 540, WIDTH - 90, 36, DIM, 3);
+            return;
+        }
         if (gameUp) {
             wrapCentred(c, "It is over your phone: tap it with your finger, or point at it and pull the trigger. Its B "
                 + "goes back.", WIDTH / 2f, 540, WIDTH - 90, 36, DIM, 5);

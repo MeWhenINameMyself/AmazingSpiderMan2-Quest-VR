@@ -536,6 +536,180 @@ int main() {
         g_now += 10 * kDt;
         check(!frame(far), "0.6.10: a palette 5 m off after a gap is still not his");
     }
+    // ---- 1.0.1 (items 15, 16; log (12)): his palette known by his own mesh where neither the targets' head nor his speed
+    // places it: a long fast fall (his body not found in 27-74 frames of a window, his collar not posed, the game's arms) and
+    // his first draw of a frame in the sun's map with the targets a step behind (his shadow in the game's pose)
+    {
+        MeshKey his, other;
+        his.pos_buffer = 7, his.elem_buffer = 8, his.count = 6000;
+        other = his;
+        other.pos_buffer = 9;
+        const auto draw = [&](const Targets& tt, const MeshKey& k, bool eyes) {
+            g_now += kDt;
+            g_clock_override = g_now;
+            begin_frame(++g_fr);
+            set_targets(tt);
+            set_draw_for_eyes(eyes);
+            const bool r = pose(k, g_tbones, kSlots_n, nullptr, nullptr, nullptr, g_tout);
+            set_draw_for_eyes(true);
+            return r;
+        };
+        // a long fall: still, then 5 frames with no draw of his (no speed to go by), then 30 frames of 54 m/s (150 cm a
+        // frame), the targets a step behind each frame (made from the pose before)
+        const auto fall = [&](bool always, const MeshKey& k, int& known, int& frames) {
+            fresh();
+            Pose p = p0;
+            build(p);
+            Targets t = base_targets(face0);
+            t.arms_always = always;
+            for (int i = 0; i < 10; i++) draw(t, his, true);
+            g_fr += 5;
+            g_now += 5 * kDt;
+            known = frames = 0;
+            for (int i = 0; i < 30; i++) {
+                Targets stale = base_targets(face0);
+                stale.arms_always = always;
+                p.at = p.at + V{0, 40.0f, -145.0f};
+                build(p);
+                frames++;
+                if (draw(stale, k, true)) known++;
+            }
+        };
+        int k_his, n_his, k_other, n_other, k_off, n_off;
+        fall(true, his, k_his, n_his);
+        const long by_mesh = status().mesh_known;
+        float head_off_now[3];
+        const bool head_closed = head_drawn(head_off_now);  // (the collar: gl_layer's lid waits for his head drawn closed)
+        fall(true, other, k_other, n_other);
+        fall(false, his, k_off, n_off);
+        std::printf("      1.0.1 a long fall (150 cm a frame after a gap): his palette known in %d of %d frames by his mesh "
+                    "(%ld by it alone); another mesh %d, arms_always off %d\n", k_his, n_his, by_mesh, k_other, k_off);
+        check(k_his == n_his && by_mesh > 0, "1.0.1: in a long fast fall after a gap his palette is known every frame (his own "
+                                             "mesh): his arms the player's (1.0.0 lost it: the game's arms)");
+        check(head_closed, "1.0.1: ... and his head drawn closed at its end (item 16: his collar posed, not \"not posed yet\")");
+        check(k_other == 0, "1.0.1: another mesh with his bones there is not known by a mesh of his");
+        check(k_off < n_off, "1.0.1: arms_always off keeps 0.6.9's way");
+        // the sun's map's draw first (a draw the eyes do not see), the targets a step behind, his head 120 cm off them and
+        // off his speed: posed (his shadow his posed body, his head put back for it), and the eyes' draw after it the same
+        fresh();
+        Pose p = p0;
+        build(p);
+        Targets t = base_targets(face0);
+        t.arms_always = true;
+        for (int i = 0; i < 10; i++) {
+            draw(t, his, false);
+            set_draw_for_eyes(true);
+            pose(his, g_tbones, kSlots_n, nullptr, nullptr, nullptr, g_tout);
+        }
+        Targets stale = base_targets(face0);
+        stale.arms_always = true;
+        p.at = p.at + V{120.0f, 0, 0};
+        build(p);
+        const bool shadow = draw(stale, his, false);
+        const bool shadow_finite = all_finite(g_tout, kSlots_n * 16);
+        const bool eyes = pose(his, g_tbones, kSlots_n, nullptr, nullptr, nullptr, g_tout);
+        check(shadow && shadow_finite && eyes, "1.0.1: his first draw of a frame in the sun's map, the targets a step behind "
+                                               "and his head 120 cm off them: posed (his shadow whole, his pose), the eyes' too");
+        // never a palette of other bones' lengths, nor one far off, by his mesh
+        float saved[16];
+        std::memcpy(saved, g_tbones + 21 * 16, 64);
+        g_tbones[21 * 16 + 12] += 8.0f;
+        check(!draw(stale, his, false), "1.0.1: a palette with other bones' lengths in his mesh is still not his");
+        std::memcpy(g_tbones + 21 * 16, saved, 64);
+        Targets far = stale;
+        far.head[0] += 500;
+        check(!draw(far, his, false), "1.0.1: his mesh 5 m off the targets' head is still not his");
+    }
+    // ---- 1.0.1 (item 37, the owner: his arms and body "vanish" swinging fast or diving off a tall building with the hands
+    // down): a dive at the logs' fastest, 70 m/s (log (31) l.9276: him not found in 74 frames of 283), on the game's uneven
+    // steps (22 to 31 ms: 1.5 to 2.2 m a step), the targets a step behind: his palette known every frame (1.0.0: lost on an
+    // uneven step, and past 3 frames for good); and a frame without him told by why (the 10 s line)
+    {
+        MeshKey his;
+        his.pos_buffer = 7, his.elem_buffer = 8, his.count = 6000;
+        const auto draw = [&](const Targets& tt, bool drawn) {
+            g_now += kDt;
+            g_clock_override = g_now;
+            begin_frame(++g_fr);
+            set_targets(tt);
+            return drawn && pose(his, g_tbones, kSlots_n, nullptr, nullptr, nullptr, g_tout);
+        };
+        const auto dive = [&](bool always, int& known, int& frames, int& longest, float& most) {
+            fresh();
+            Pose p = p0;
+            build(p);
+            Targets t = base_targets(face0);
+            t.arms_always = always;
+            for (int i = 0; i < 10; i++) draw(t, true);
+            known = frames = longest = 0;
+            most = 0;
+            int gap = 0;
+            float speed = 0;  // units a second
+            unsigned seed = 12345u;
+            const V way = unit(V{0.3f, 0.2f, -1.0f});
+            for (int i = 0; i < 120; i++) {
+                speed = std::min(7000.0f, speed + 250.0f);
+                seed = seed * 1103515245u + 12345u;
+                const float step = 0.022f + 0.009f * static_cast<float>((seed >> 16) & 1023u) / 1023.0f;
+                Targets stale = base_targets(face0);  // made from the pose before this step's
+                stale.arms_always = always;
+                p.at = p.at + way * (speed * step);
+                most = std::max(most, speed * step);
+                build(p);
+                frames++;
+                if (draw(stale, true)) {
+                    known++;
+                    gap = 0;
+                } else {
+                    longest = std::max(longest, ++gap);
+                }
+            }
+        };
+        int k1, n1, l1, k0, n0, l0;
+        float most1, most0;
+        dive(true, k1, n1, l1, most1);
+        const bool finite_out = all_finite(g_tout, kSlots_n * 16);
+        dive(false, k0, n0, l0, most0);
+        std::printf("      1.0.1 a dive to 70 m/s on uneven steps (up to %.0f cm a step), the targets a step behind: his palette "
+                    "known in %d of %d frames (the longest run without him %d); arms_always off %d of %d (longest %d)\n",
+                    most1, k1, n1, l1, k0, n0, l0);
+        check(k1 == n1 && finite_out, "1.0.1: diving at 70 m/s on the game's uneven steps, the targets a step behind: his "
+                                      "palette known in every frame (he never vanishes)");
+        check(k0 < n0, "  (arms_always off keeps 0.6.9's way: lost there)");
+#ifndef FEEL79_BASE
+        // why: a frame with no draw of his, one with a palette of his rig 6 m off the targets, one with other bones' lengths at his
+        // head; a frame of his counts nothing
+        fresh();
+        Pose p = p0;
+        build(p);
+        Targets t = base_targets(face0);
+        t.arms_always = true;
+        for (int i = 0; i < 10; i++) draw(t, true);
+        const Status s0 = status();
+        draw(t, false);
+        Pose q = p;
+        q.at = q.at + V{600.0f, 0, 0};  // his palette 6 m off the targets and his head's last place
+        build(q);
+        draw(t, true);
+        build(p);
+        float saved[16];
+        std::memcpy(saved, g_tbones + 21 * 16, 64);
+        g_tbones[21 * 16 + 12] += 8.0f;
+        draw(t, true);
+        std::memcpy(g_tbones + 21 * 16, saved, 64);
+        const bool back = draw(t, true);
+        draw(t, true);
+        const Status s1 = status();
+        std::printf("      1.0.1 why he was not found: no draw of his %ld, his head slot off %ld (%.0f units), his bones' "
+                    "lengths %ld, his scale %ld\n", s1.miss_none - s0.miss_none, s1.miss_head - s0.miss_head,
+                    static_cast<double>(s1.miss_off), s1.miss_bones - s0.miss_bones, s1.miss_scale - s0.miss_scale);
+        check(back && s1.miss_none - s0.miss_none == 1 && s1.miss_head - s0.miss_head == 1 &&
+                  s1.miss_bones - s0.miss_bones == 1 && s1.miss_scale == s0.miss_scale &&
+                  std::fabs(s1.miss_off - 600.0f) < 1.0f,
+              "1.0.1: each frame of first person without him counted once by why (none drawn, head slot off and how far, "
+              "bones' lengths), a frame of his not at all");
+#endif
+    }
 
     // ---- the whole body's turn
     {
@@ -597,9 +771,22 @@ int main() {
                 check(wide < 3.0f && high < 2.0f, "0.6.11 running 80 degrees off: each foot at his own side as wide as the game's, on the ground");
             } else if (state == 3) {
                 // upright on a wall (climbing it): his own long axis is the world's up, so the twist about it is the
-                // running one's, 50 degrees at most; the pelvis and legs the game's
-                check(std::fabs(ap) < 1 && std::fabs(ac - 50) < 3,
-                      "on a wall: the pelvis the game's, the chest twisted 50 degrees at most about his own long axis");
+                // running one's; the pelvis and legs the game's. 1.0.1 (item 55 b, ON PURPOSE: was 50 here): with
+                // wall_natural (option wall_body_natural, the default) 20 degrees at most; off, 0.6.1's 50 as before
+                check(std::fabs(ap) < 1 && std::fabs(ac - 20) < 3,
+                      "1.0.1 on a wall: the pelvis the game's, the chest twisted 20 degrees at most about his own long axis");
+                fresh();
+                build(p0);
+                Targets o = t;
+                o.wall_natural = false;
+                from_the_game(o);
+                for (int i = 0; i < 61; i++) frame(o);
+                const V fp2 = facing(g_f[g_rig.pelvis], g_rig.face_pelvis, up);
+                const V fc2 = facing(g_f[g_rig.spine2], g_rig.face_spine2, up);
+                const float ap2 = angle_about(face0, fp2, up) / kDeg, ac2 = angle_about(face0, fc2, up) / kDeg;
+                std::printf("      state 3 with wall_body_natural off: pelvis turned %.1f deg, chest %.1f deg\n", ap2, ac2);
+                check(std::fabs(ap2) < 1 && std::fabs(ac2 - 50) < 3,
+                      "on a wall, wall_body_natural off: the pelvis the game's, the chest twisted 50 degrees at most (0.6.1's)");
             } else {
                 // in the air or a swing: 0.6 of the turn (70 degrees at most) as the whole body, the spine the rest
                 check(std::fabs(ap - 48) < 2 && std::fabs(ac - 80) < 2,
@@ -1716,8 +1903,9 @@ int main() {
     }
 
     // ---- 0.6.1: on a wall lying along it (his long axis level): the pelvis the game's, the chest twisted about his
-    // own long axis toward the player's chest, 50 degrees at most; the axis itself kept
-    {
+    // own long axis toward the player's chest, 50 degrees at most; the axis itself kept. 1.0.1 (item 55 b, ON PURPOSE: was
+    // 50 only): 20 degrees with wall_natural (the default), 50 with it off
+    for (const bool natural : {true, false}) {
         fresh();
         Pose p = p0;
         const Fr& b = g_rig.bind[g_rig.root];
@@ -1727,18 +1915,154 @@ int main() {
         const V left = cross(V{0, 0, 1}, face0);
         Targets t = base_targets(left);  // the player's chest: his left, level (square to his long axis)
         t.body_state = 3;
+        t.wall_natural = natural;
         for (int i = 0; i < 60; i++) frame(t);
         const V axis1 = unit(g_f[g_rig.neck].p - g_f[g_rig.pelvis].p);
         const V f0 = unit(perp(mul(g_w[g_rig.spine2].r, g_rig.face_spine2), axis0));
         const V f1 = unit(perp(mul(g_f[g_rig.spine2].r, g_rig.face_spine2), axis0));
         const float tw = angle_about(f0, f1, axis0) / kDeg, want = angle_about(f0, left, axis0) / kDeg;
         const float pelvis = rot_err(g_f[g_rig.pelvis].r, g_w[g_rig.pelvis].r) / kDeg;
-        std::printf("      lying on a wall: the axis level %.2f; the chest twisted %.1f deg about it (the view %.1f), the "
-                    "pelvis %.2f deg off, the axis %.2f deg off\n", std::fabs(dot(axis0, V{0, 0, 1})), tw, want, pelvis,
-                    std::acos(std::clamp(dot(axis0, axis1), -1.0f, 1.0f)) / kDeg);
-        check(std::fabs(dot(axis0, V{0, 0, 1})) < 0.2f && std::fabs(std::fabs(tw) - 50) < 3 && tw * want > 0 &&
+        std::printf("      lying on a wall (wall_body_natural %d): the axis level %.2f; the chest twisted %.1f deg about it (the "
+                    "view %.1f), the pelvis %.2f deg off, the axis %.2f deg off\n", natural, std::fabs(dot(axis0, V{0, 0, 1})),
+                    tw, want, pelvis, std::acos(std::clamp(dot(axis0, axis1), -1.0f, 1.0f)) / kDeg);
+        check(std::fabs(dot(axis0, V{0, 0, 1})) < 0.2f && std::fabs(std::fabs(tw) - (natural ? 20 : 50)) < 3 && tw * want > 0 &&
                   pelvis < 0.5f && dot(axis0, axis1) > std::cos(3.0f * kDeg),
-              "lying on a wall: the chest twisted about his own long axis toward the view (50 deg), the pelvis the game's");
+              natural ? "1.0.1 lying on a wall: the chest twisted about his own long axis toward the view (20 deg), the pelvis the game's"
+                      : "lying on a wall, wall_body_natural off: the chest twisted toward the view (50 deg, 0.6.1's), the pelvis the game's");
+    }
+
+    // ---- 1.0.1 (item 55 b; the owner: "when on a wall and climbing, and looking behind you or something, the body can look
+    // weird ... make it so that looks better, more natural"; option wall_body_natural): climbing a wall in front of him (its
+    // normal out of it toward him, as the game's player+0x428), the player's view swept all round in 15 degree steps, his
+    // lean none, into the wall, away from it and to the side: his chest twisted 20 degrees at most about his own long axis,
+    // no joint of his trunk (spine, neck, head, clavicles) more than 1 cm deeper into the wall than the game's own pose has
+    // it, his pelvis and legs the game's (turned not at all, his legs as the game has them from his pelvis); with it off,
+    // 0.6.1's (the chest 50 degrees round, the trunk bent into the wall by a lean into it)
+    {
+        const V up{0, 0, 1};
+        const V n = face0 * -1.0f;  // (he faces the wall)
+        const int trunk[7] = {g_rig.spine, g_rig.spine1, g_rig.spine2, g_rig.neck, g_rig.head, g_rig.side[0].clav,
+                              g_rig.side[1].clav};
+        const auto deepest = [&](const Fr* B) {
+            float d = 1e30f;
+            for (int j : trunk) d = std::min(d, dot(B[j].p, n));
+            return d;
+        };
+        const V leans[4] = {V{}, face0 * 20.0f, n * 20.0f, cross(face0, up) * 15.0f};  // none, into it, away, to his right
+        const char* lean_name[4] = {"none", "20 cm into the wall", "20 cm away", "15 cm to the side"};
+        float most[2][4] = {}, deep[2][4] = {}, pelvis_most[2] = {}, legs_most[2] = {};
+        for (int natural = 1; natural >= 0; natural--) {
+            for (int k = 0; k < 4; k++) {
+                for (int a = 0; a < 360; a += 15) {
+                    fresh();
+                    build(p0);
+                    const float game_deep = deepest(g_w);
+                    const V view = mul(axis_angle(up, static_cast<float>(a) * kDeg), face0);
+                    Targets t = base_targets(view);
+                    t.body_state = 3;
+                    t.wall_natural = natural != 0;
+                    t.wall_valid = true;
+                    put(n, t.wall_n);
+                    put(leans[k], t.lean);
+                    from_the_game(t);
+                    for (int i = 0; i < 40; i++) frame(t);
+                    // (about his long axis as posed: a lean bends it, and the chest's tilt with it is no twist)
+                    const V axis1 = unit(g_f[g_rig.neck].p - g_f[g_rig.pelvis].p);
+                    const V f0 = unit(perp(mul(g_w[g_rig.spine2].r, g_rig.face_spine2), axis1));
+                    const V f1 = unit(perp(mul(g_f[g_rig.spine2].r, g_rig.face_spine2), axis1));
+                    most[natural][k] = std::max(most[natural][k], std::fabs(angle_about(f0, f1, axis1)) / kDeg);
+                    deep[natural][k] = std::max(deep[natural][k], game_deep - deepest(g_f));
+                    pelvis_most[natural] = std::max(pelvis_most[natural], rot_err(g_f[g_rig.pelvis].r, g_w[g_rig.pelvis].r) / kDeg);
+                    for (const Side& S : g_rig.side) {
+                        const int legs[3] = {S.thigh, S.calf, S.foot};
+                        for (int j : legs) {
+                            const V own = mul(tr(g_f[g_rig.pelvis].r), g_f[j].p - g_f[g_rig.pelvis].p);
+                            const V game = mul(tr(g_w[g_rig.pelvis].r), g_w[j].p - g_w[g_rig.pelvis].p);
+                            legs_most[natural] = std::max(legs_most[natural], len(own - game));
+                        }
+                    }
+                }
+                std::printf("      1.0.1 on a wall, the view all round, lean %s (wall_body_natural %d): the chest twisted %.1f deg "
+                            "at most, his trunk %.2f cm deeper than the game's at most\n", lean_name[k], natural, most[natural][k],
+                            deep[natural][k]);
+            }
+            std::printf("      ... (wall_body_natural %d) his pelvis turned %.2f deg off the game's at most, his legs from it "
+                        "%.2f units off\n", natural, pelvis_most[natural], legs_most[natural]);
+        }
+        bool twist_ok = true, deep_ok = true;
+        for (int k = 0; k < 4; k++) twist_ok = twist_ok && most[1][k] < 20.5f, deep_ok = deep_ok && deep[1][k] < 1.0f;
+        check(twist_ok, "1.0.1 on a wall (wall_body_natural): the view anywhere round him, any lean: his chest twisted 20 degrees "
+              "at most about his own long axis");
+        check(deep_ok, "1.0.1 on a wall (wall_body_natural): no joint of his trunk more than 1 cm deeper into the wall than the "
+              "game's own pose, whatever the view and the lean");
+        check(pelvis_most[1] < 0.5f && legs_most[1] < 0.3f, "1.0.1 on a wall (wall_body_natural): his pelvis and legs the game's");
+        check(most[0][0] > 45.0f && deep[0][1] > 2.0f, "on a wall, wall_body_natural off: 0.6.1's own (the chest 50 degrees round, "
+              "a lean into the wall bends his trunk into it): the test above tells them apart");
+    }
+    {  // 1.0.1 (item 55 b): his body as it was in every other state (0 standing, 1 running, 2 in the air, 4 swinging): the
+       // option and a wall's normal change nothing there, to the last bit
+        const V up{0, 0, 1};
+        const V view = mul(axis_angle(up, 2.6f), face0);
+        float diff = 0;
+        for (const int state : {0, 1, 2, 4}) {
+            Fr a[kJoints_n];
+            for (int pass = 0; pass < 2; pass++) {
+                fresh();
+                build(p0);
+                Targets t = base_targets(view);
+                t.body_state = state;
+                put(V{8, -5, -6}, t.lean);
+                t.wall_natural = pass == 0;
+                t.wall_valid = pass == 0;
+                put(face0 * -1.0f, t.wall_n);
+                from_the_game(t);
+                for (int i = 0; i < 40; i++) frame(t);
+                for (int j = 0; j < kJoints_n; j++) {
+                    if (pass == 0) a[j] = g_f[j];
+                    else diff = std::max(diff, len(a[j].p - g_f[j].p) + rot_err(a[j].r, g_f[j].r));
+                }
+            }
+        }
+        std::printf("      1.0.1 states 0, 1, 2, 4 with wall_body_natural and a wall's normal against without: %.6f at most\n", diff);
+        check(diff == 0.0f, "1.0.1 standing, running, in the air and swinging: wall_body_natural changes nothing");
+    }
+    {  // 1.0.1 (item 55 b): onto the wall and off it again, looking behind him and leaning into it: no joint jumps (the
+       // turn's own ease, 14 units a frame at most, and no spike: what the lean into the wall no longer bends comes back
+       // on the eases, never in a frame)
+        const V up{0, 0, 1};
+        const V view = mul(axis_angle(up, 3.0f), face0);
+        float most[2] = {0, 0}, worst = 0;
+        char where[96] = "";
+        int spikes = 0;
+        static float steps[101][kJoints_n];
+        for (int natural = 0; natural < 2; natural++) {
+            fresh();
+            build(p0);
+            Targets t = base_targets(view);
+            t.body_state = 2;
+            t.wall_natural = natural != 0;
+            put(face0 * 20.0f, t.lean);
+            put(face0 * -1.0f, t.wall_n);
+            from_the_game(t);
+            for (int i = 0; i < 30; i++) frame(t);
+            Fr prev[kJoints_n];
+            for (int j = 0; j < kJoints_n; j++) prev[j] = g_f[j];
+            for (int i = 0; i < 100; i++) {
+                t.body_state = i < 50 ? 3 : 2;
+                t.wall_valid = i < 50;
+                frame(t);
+                for (int j = 0; j < kJoints_n; j++) {
+                    steps[i + 1][j] = len(g_f[j].p - prev[j].p);
+                    if (g_rig.slot[j] >= 0 && j != g_rig.head) most[natural] = std::max(most[natural], steps[i + 1][j]);
+                    prev[j] = g_f[j];
+                }
+            }
+            if (natural) spikes = count_spikes(steps + 1, 100, 0, worst, where);
+        }
+        std::printf("      1.0.1 onto the wall and off it, looking behind, leaning in: a joint's most in a frame %.2f units "
+                    "(wall_body_natural off %.2f), %d spikes (the most against its neighbours %.2f%s)\n", most[1], most[0],
+                    spikes, worst, where);
+        check(most[1] < 14.0f && spikes == 0, "1.0.1 onto the wall and off it (wall_body_natural): eased, no joint jumps");
     }
 
     {  // 0.6.8 head_drawn: only while his head is collapsed lately
@@ -2006,6 +2330,88 @@ int main() {
         check(most < 7.0f && step < 25.0f, "1.0.0 landings and leaps: his head at the eyes all the way");
     }
 
+    // ---- 1.0.1 (item 96, vr/steady_view.h) the still view in a fight: the eyes stay over his place at his standing height while the game
+    // has his head up to 45 cm lower, 60 cm aside and 20 cm higher, and turns him over (a flip): his head at the eyes all the way, his
+    // trunk under it, nothing jumps, and it comes and goes without a jolt
+    {
+        float most = 0, step = 0, tilt = 0;
+        for (int run = 0; run < 6; run++) {
+            fresh();
+            build(Pose{});
+            Targets t = base_targets(V{0, -1, 0});
+            t.body_state = 0;
+            for (int i = 0; i < 40; i++) frame(t);
+            Fr prev[kJoints_n];
+            for (int j = 0; j < kJoints_n; j++) prev[j] = g_f[j];
+            for (int i = 0; i < 300; i++) {
+                const float in = std::clamp(std::min(i, 299 - i) / 25.0f, 0.0f, 1.0f), p = in * in * (3 - 2 * in), s = i * kDt;
+                t.steady = p;
+                t.bob[0] = p * 60.0f * std::sin(s * (2.0f + run * 0.4f));
+                t.bob[1] = p * 40.0f * std::sin(s * 2.7f + run);
+                t.bob[2] = p * (12.0f + 33.0f * std::sin(s * 4.0f + run));
+                frame(t);
+                most = std::max(most, len(g_f[g_rig.head].p - (g_w[g_rig.head].p + vec(t.lean) + vec(t.bob))));
+                const V axis = unit(g_f[g_rig.neck].p - g_f[g_rig.pelvis].p);
+                tilt = std::max(tilt, std::acos(std::clamp(axis.z, -1.0f, 1.0f)) / kDeg);
+                for (int j = 0; j < kJoints_n; j++) {
+                    if (g_rig.slot[j] >= 0 && j != g_rig.head) step = std::max(step, len(g_f[j].p - prev[j].p));
+                    prev[j] = g_f[j];
+                }
+            }
+        }
+        std::printf("      the still view: his head %.1f units off the eyes at most, his trunk %.0f deg off upright, a joint's most in a frame %.1f\n", most, tilt, step);
+        check(most < 7.0f && step < 14.0f && tilt < 60.0f, "1.0.1 the still view in a fight: his head at the eyes, his body under them");
+    }
+    // (review98) ... and with the game really turning him over: a flip forward and back (0.6 s), knocked down flat (0.4 s, down a second, up
+    // again), a leap kick 80 cm up lying back 70 degrees. The eyes stand over his place at his calm head's height.
+    {
+        const char* kWhat[6] = {"a flip forward", "a flip back", "knocked down flat", "a leap kick", "a flip forward in the air", "a flip back in the air"};
+        const auto bob_to = [](Targets& t, V eyes, float part) {
+            const V d = (eyes - g_w[g_rig.head].p) * part;
+            t.bob[0] = d.x, t.bob[1] = d.y, t.bob[2] = d.z;
+        };
+        for (int run6 = 0; run6 < 6; run6++) {
+            const int run = run6 % 4;
+            fresh();
+            Pose p;
+            build(p);
+            Targets t = base_targets(V{0, -1, 0});
+            t.body_state = 0;
+            const V calm = g_w[g_rig.head].p - p.at, eyes = p.at + V{0, 0, calm.z};
+            for (int i = 0; i < 60; i++) t.steady = std::min(1.0f, i / 25.0f), bob_to(t, eyes, t.steady), frame(t);
+            Fr prev[kJoints_n], was[kJoints_n];
+            for (int j = 0; j < kJoints_n; j++) prev[j] = g_f[j], was[j] = g_w[j];
+            float most = 0, step = 0, his = 0, tilt = 0, high = 9999;
+            const M3 rest = g_rig.bind[g_rig.root].r;
+            for (int i = 0; i < 200; i++) {
+                const float s = i * kDt;
+                float turn = 0, lift = 0;  // degrees back; units
+                const auto part = [&](float a, float b) { const float x = std::clamp((s - a) / (b - a), 0.0f, 1.0f); return x * x * (3 - 2 * x); };
+                if (run < 2) turn = (run ? 360.0f : -360.0f) * part(0.1f, 0.7f), lift = 70.0f * std::sin(3.14159f * std::clamp((s - 0.1f) / 0.6f, 0.0f, 1.0f));
+                if (run == 2) turn = 88.0f * (part(0.1f, 0.5f) - part(1.5f, 2.1f)), lift = -78.0f * (part(0.1f, 0.5f) - part(1.5f, 2.1f));
+                if (run == 3) turn = 70.0f * (part(0.1f, 0.4f) - part(0.6f, 1.0f)), lift = 80.0f * (part(0.1f, 0.4f) - part(0.6f, 1.0f));
+                p.extra[g_rig.root] = mul(tr(rest), mul(axis_angle(V{1, 0, 0}, -turn * kDeg), rest));
+                p.at.z = 50 + lift;
+                build(p);
+                t.body_state = run6 > 3 && lift > 3 ? 2 : 0;
+                bob_to(t, eyes, 1);
+                frame(t);
+                most = std::max(most, len(g_f[g_rig.head].p - eyes));
+                const V axis = unit(g_f[g_rig.neck].p - g_f[g_rig.pelvis].p);
+                tilt = std::max(tilt, std::acos(std::clamp(axis.z, -1.0f, 1.0f)) / kDeg);
+                for (int j = 0; j < kJoints_n; j++) {
+                    if (g_rig.slot[j] < 0) continue;
+                    if (j != g_rig.head) high = std::min(high, eyes.z - g_f[g_rig.spine2].p.z);
+                    step = std::max(step, len(g_f[j].p - prev[j].p)), his = std::max(his, len(g_w[j].p - was[j].p));
+                    prev[j] = g_f[j], was[j] = g_w[j];
+                }
+            }
+            std::printf("      the still view, %s: his head %.1f units off the eyes at most, his chest at least %.0f under them, his trunk %.0f deg off upright, a joint's most in a frame %.1f (the game's own %.1f)\n",
+                        kWhat[run6], most, high, tilt, step, his);
+            check(most < 7.0f && tilt < 60.0f && high > 12.0f && step < std::max(14.0f, 1.3f * his), "1.0.1 the still view, him turned over by the game: his head at the eyes, his chest never up in them");
+        }
+    }
+
     // ---- 1.0.0 (session 74) his first frame after frames without him stands as he will stand: never swung in before the eyes
     {
         float off[5] = {0, 0, 0, 0, 0};
@@ -2029,6 +2435,112 @@ int main() {
                     "%.2f swinging (units)\n", off[0], off[1], off[2], off[3], off[4]);
         check(std::max({off[0], off[1], off[2], off[3], off[4]}) < 3.0f, "1.0.0 his first frame after a cut stands where he will stand (nothing swings in)");
     }
+
+    // ---- 1.0.1 (session 76; GitHub "looking up in a swing, his boots can rise into view") in a swing his legs come up as
+    // the game has them, exactly as 1.0.0 (the owner: "I love ... the legs coming up"); only a knee, ankle or toe that would
+    // rise up to the eyes' height is held under it (lower_legs: from 17 cm under his head joint, softly, never past 9 cm)
+    {
+        const Fr& b = g_rig.bind[g_rig.root];
+        // the game's swing: lying back `back` degrees, his hips bent `hip` (his knees toward his chest), his knees `knee`
+        const auto swing_pose = [&](float back, float hip, float knee) {
+            Pose p = p0;
+            p.extra[g_rig.root] = mul(mul(tr(b.r), axis_angle(V{1, 0, 0}, -back * kDeg)), b.r);
+            for (int k = 0; k < 2; k++) {
+                const Side& s = g_rig.side[k];
+                const M3 bt = g_rig.bind[s.thigh].r, bc = g_rig.bind[s.calf].r;
+                p.extra[s.thigh] = mul(mul(tr(bt), axis_angle(V{1, 0, 0}, -hip * kDeg)), bt);
+                p.extra[s.calf] = mul(mul(tr(bc), axis_angle(V{1, 0, 0}, knee * kDeg)), bc);
+            }
+            return p;
+        };
+        // the most a leg's joint turned against its parent from the game's (degrees): 0 = his legs the game's pose
+        const auto legs_off = [&]() {
+            float most = 0;
+            for (int k = 0; k < 2; k++) {
+                const Side& s = g_rig.side[k];
+                const int js[3] = {s.calf, s.foot, s.toe};
+                for (int j : js) {
+                    const int pa = g_rig.parent[j];
+                    most = std::max(most, rot_err(mul(tr(g_w[pa].r), g_w[j].r), mul(tr(g_f[pa].r), g_f[j].r)) / kDeg);
+                }
+                // the thigh against his pelvis
+                most = std::max(most, rot_err(mul(tr(g_w[g_rig.pelvis].r), g_w[s.thigh].r),
+                                              mul(tr(g_f[g_rig.pelvis].r), g_f[s.thigh].r)) / kDeg);
+            }
+            return most;
+        };
+        // the highest knee, ankle or toe against his head joint (the eyes' height), units (cm); and the highest knee against his hips
+        const auto highest = [&](float& knee_over_hips) {
+            float most = -1e9f;
+            knee_over_hips = -1e9f;
+            for (int k = 0; k < 2; k++) {
+                const Side& s = g_rig.side[k];
+                const int js[3] = {s.calf, s.foot, s.toe};
+                for (int j : js) most = std::max(most, g_f[j].p.z - g_f[g_rig.head].p.z);
+                knee_over_hips = std::max(knee_over_hips, g_f[s.calf].p.z - g_f[s.thigh].p.z);
+            }
+            return most;
+        };
+        const auto swing = [&](const Pose& p, int state, bool follow, bool look_up) {
+            fresh();
+            build(p);
+            Targets t = base_targets(face0);
+            t.body_state = state;
+            t.body_follow = follow;
+            if (look_up) {  // the player looking 50 degrees up
+                t.look_valid = true;
+                put(unit(face0 * std::cos(50.0f * kDeg) + V{0, 0, std::sin(50.0f * kDeg)}), t.look);
+                put(unit(face0 * -std::sin(50.0f * kDeg) + V{0, 0, std::cos(50.0f * kDeg)}), t.look_up);
+            }
+            for (int i = 0; i < 90; i++) frame(t);
+        };
+        // (a) his legs up in a swing (lying back 70, hips bent 100, knees 40): exactly the game's, nothing turned
+        float kh = 0;
+        const long low0 = status().legs_lowered;
+        swing(swing_pose(70, 100, 40), 4, true, false);
+        const float off_a = legs_off(), top_a = highest(kh), kh_a = kh;
+        const long low_a = status().legs_lowered - low0;
+        // (b) legs up and tucked in a flip in the air (lying back 60, hips bent 125, knees 110)
+        swing(swing_pose(60, 125, 110), 2, true, false);
+        const float off_b = legs_off(), top_b = highest(kh), kh_b = kh;
+        const long low_b = status().legs_lowered - low0 - low_a;
+        std::printf("      legs up in a swing: his knees %.0f cm over his hips, the highest of them %.0f cm under the eyes; a leg joint "
+                    "%.3f deg off the game's, turned down %ld frames; tucked in a flip: knees %.0f over the hips, %.0f under "
+                    "the eyes, %.3f deg off, %ld frames\n", kh_a, -top_a, off_a, low_a, kh_b, -top_b, off_b, low_b);
+        check(kh_a > 15 && kh_b > 25 && off_a < 0.05f && off_b < 0.05f && low_a == 0 && low_b == 0,
+              "1.0.1 his legs coming up in a swing (knees well over his hips, under his shoulders): exactly the game's pose (as 1.0.0)");
+        // (c) the flaw: lying back 90, hips bent 120, knees straight (a pike), the player looking up: 1.0.0 had his boots
+        // over his head, before the eyes; now every knee, ankle and toe stays under the eyes' height by 9 cm or more
+        swing(swing_pose(90, 120, 0), 4, true, true);
+        const float top_c = highest(kh), lowered_c = status().legs_lowered_deg;
+        const float off_c_knee = [&]() {  // the knee's bend kept: the calf against the thigh the game's
+            float most = 0;
+            for (int k = 0; k < 2; k++) {
+                const Side& s = g_rig.side[k];
+                most = std::max(most, rot_err(mul(tr(g_w[s.thigh].r), g_w[s.calf].r), mul(tr(g_f[s.thigh].r), g_f[s.calf].r)) / kDeg);
+            }
+            return most;
+        }();
+        swing(swing_pose(90, 120, 0), 2, true, true);
+        const float top_c2 = highest(kh);
+        std::printf("      a pike in a swing looking up: his highest knee/ankle/toe %.1f cm %s the eyes (in the air %.1f), the legs "
+                    "turned down %.0f deg, the knee's bend %.3f deg off the game's\n", std::fabs(top_c),
+                    top_c > 0 ? "over" : "under", top_c2, lowered_c, off_c_knee);
+        check(top_c < -8.0f && top_c2 < -8.0f && off_c_knee < 0.05f,
+              "1.0.1 looking up in a swing his boots never rise to the eyes (9 cm under them at most; the knee's bend the game's)");
+        // (d) the neck camera (body_follow off) and standing: the game's legs whatever they do
+        swing(swing_pose(90, 120, 0), 4, false, true);
+        const float top_d = highest(kh), off_d = legs_off();
+        swing(swing_pose(0, 0, 0), 4, true, false);  // hanging legs in a swing
+        const float off_e = legs_off();
+        std::printf("      the neck camera: the pike's boots %.0f cm over the eyes as the game has them (%.3f deg off); hanging legs "
+                    "%.3f deg off\n", top_d, off_d, off_e);
+        check(top_d > 0 && off_d < 0.05f && off_e < 0.05f,
+              "1.0.1 the neck camera's legs and hanging legs in a swing: the game's, untouched");
+    }
+
+#include "ride_ik_case.inl"
+#include "fly_ik_case.inl"
 
     std::printf("%s: %d failed\n", g_fail == 0 ? "ALL PASS" : "FAILED", g_fail);
     return g_fail == 0 ? 0 : 1;

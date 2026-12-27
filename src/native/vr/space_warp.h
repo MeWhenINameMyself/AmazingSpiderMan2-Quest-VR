@@ -47,7 +47,7 @@ struct WarpLimb {
     float a[3] = {}, b[3] = {};
     float radius = 0;
 };
-constexpr int kWarpLimbs = 16;
+constexpr int kWarpLimbs = 22;  // (16 of his body; 1.0.1 item 104: 6 of a cape, gl_layer.h cape_limbs)
 struct WarpBody {
     bool valid = false;
     int count = 0;             // the same parts in the same order each frame
@@ -102,8 +102,12 @@ WarpSample warp_sample(const WarpMotion& m, int eye, float x, float y, float d, 
 // by `depth(ctx, u, v)` (texture places 0..1). A pixel not on his body whose corners touch it takes the nearest such
 // corner's motion and depth (his limbs' edges are his: the depth copy and the motion image are coarser than the picture).
 using WarpDepth = float (*)(void* ctx, float u, float v);
+// 1.0.1 (item 107, option warp_edges): `edges` kWarpEdgeNearer: a dot of the still world one of whose corners is that much
+// nearer (its nearness, 1 - depth, which goes as one through the distance) takes the nearest corner's motion and depth: thin
+// things and edges move as themselves, not with what is behind them; 0: 1.0.0's way (its own look alone).
+constexpr float kWarpEdgeNearer = 1.1f;
 WarpSample warp_pixel(const WarpMotion& m, int eye, float frag_x, float frag_y, float w, float h, bool flipped,
-                      WarpDepth depth, void* ctx);
+                      WarpDepth depth, void* ctx, float edges = 0);
 
 // 0.6.5 (session 25's eyes' areas): the scene drawn once for both eyes and each eye handed only its columns x0..x1 (dots,
 // one past the last) of a `width` dots wide picture; its depth copy is of the same columns. base_to_clip for the
@@ -135,6 +139,10 @@ struct WarpDepthRows {
 struct WarpWebs {
     bool valid = false;        // the eyes below are the ones the pictures were drawn from
     bool drawn = false;        // the overlay draws strands (its program; false: none in the motion either)
+    void (*mask)(int w, int h, int eye) = nullptr;  // 1.0.1 (item 57): his worn mask, still against the head; null: none
+    void (*props)(int w, int h, int eye) = nullptr;  // 1.0.1 (item 78): the port's own solid things (vr/props_play.inl); null: none
+#define TVR_WARP_MARKS 1
+    void (*marks)(int w, int h, int eye) = nullptr;  // 1.0.1 (item 59 B): the fight's prompts (Overlay::draw_marks_motion)
     WebStrand web[2];          // the room (tracking), metres: the strands the overlay drew this frame (OverlayFrame::web)
     quest::Pose eye[2];        // each eye's picture's view, and its field of view (left, right, up, down; radians)
     float fov[2][4] = {};
@@ -231,6 +239,18 @@ struct WarpObjStats {
     bool failed = false;       // its pass failed: off for the run (0.6.8's way)
 };
 
+// 1.0.1 (item 107): the room's own step through the game's world in a picture, at the head (vr/warp_jump.h).
+struct WarpStep {
+    bool known = false;
+    quest::Vec3 step{0, 0, 0};  // metres, the headset's space
+    float deg = 0;
+};
+struct WarpJump {
+    WarpStep last;
+    // This picture's motion as warp_motion gave it: kCutStep, kCutTurn, or -1 (none; also where it is a cut already).
+    int look(const WarpMotion& m, const WarpView& now);
+};
+
 class SpaceWarp {
 public:
     // Should the headset make every other frame now? `mode` 0 off, 1 on, 2 by itself: on while the game's frames take
@@ -243,6 +263,8 @@ public:
     // object_frame); null: the option off (none drawn again, nothing kept: 0.6.8's way).
     void frame(quest::Headset& headset, const WarpView& now, const WarpBody& body, const unsigned depth[2], bool fresh,
                const WarpWebs* webs = nullptr, const ObjFrame* objects = nullptr);
+    // 1.0.1 (item 107): the option warp_edges, from the next frame's motion on.
+    void set_edges(bool on) { m_edges = on; }
     // No motion this frame (menus, the big screen, the option off).
     void none();
     void reset();              // the GL context was remade
@@ -250,6 +272,12 @@ public:
     long frames() { const long n = m_frames; m_frames = 0; return n; }  // since the last call (the log)
     long cuts() { const long n = m_cuts; m_cuts = 0; return n; }
     long lens_changes() { const long n = m_lens; m_lens = 0; return n; }  // frames marked for another frustum (the log)
+    // 1.0.1 (item 107, vr/warp_jump.h): why pictures were marked since the last call (WarpCutWhy), and those the game drew
+    // nothing in (the last motion again, marked too) (the log)
+    struct CutsWhy {
+        long by[7] = {}, again = 0;
+    };
+    CutsWhy cuts_why() { const CutsWhy c = m_cuts_why; m_cuts_why = CutsWhy{}; return c; }
     // 0.6.1: frames given with the room's movement (appSpaceDeltaPose), and its largest step (metres, degrees), since
     // the last call (the log)
     long moved_frames(float& most_m, float& most_deg) {
@@ -328,17 +356,23 @@ private:
     int m_web_ring = 0;
     bool m_web_failed = false;
     int m_u_web_rows = -1, m_u_web_view = -1, m_u_web_turn = -1;
+    void (*m_mask)(int w, int h, int eye) = nullptr;  // 1.0.1 (item 57): this frame's
+    void (*m_props)(int w, int h, int eye) = nullptr;  // 1.0.1 (item 78)
+    void (*m_marks)(int w, int h, int eye) = nullptr;  // 1.0.1 (item 59 B)
     long m_web_frames = 0, m_web_moved = 0, m_web_still = 0;
     bool m_given = false;
     bool m_failed = false;
     unsigned m_prog = 0, m_vao = 0, m_fbo = 0, m_sampler = 0;
     int m_u_back = -1, m_u_base = -1, m_u_flip = -1, m_u_count = -1, m_u_a = -1, m_u_b = -1, m_u_da = -1, m_u_db = -1,
-        m_u_clip = -1, m_u_size = -1, m_u_bound = -1;
+        m_u_clip = -1, m_u_size = -1, m_u_bound = -1, m_u_edges = -1;
+    bool m_edges = false;     // 1.0.1 (item 107)
     Mat4 m_clip[2];
     WarpAuto m_auto;
     long m_body_frames = 0, m_body_eyes = 0;
     int m_body_parts = 0;
     long m_frames = 0, m_cuts = 0, m_lens = 0;
+    CutsWhy m_cuts_why;       // 1.0.1 (item 107)
+    WarpJump m_jump;          // 1.0.1 (item 107): the room's step one picture before (vr/warp_jump.h)
     long m_moved = 0;
     float m_moved_most_m = 0, m_moved_most_deg = 0;
 };

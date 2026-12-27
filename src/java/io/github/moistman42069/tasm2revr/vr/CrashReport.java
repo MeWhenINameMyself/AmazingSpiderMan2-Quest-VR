@@ -33,6 +33,7 @@ import java.util.Locale;
  */
 final class CrashReport {
     static final String FILE = "vr_crash_report.txt";
+    static final String LEFT = "vr_game_left.txt";  // 1.0.1 (item 59 E): the game left by itself, and why (tasm2vr.cpp leave)
     private static final String PREFS = "vr_crash";
     private static final String GAME_PROCESS = ":game";
 
@@ -87,18 +88,22 @@ final class CrashReport {
             return false;
         }
         final long seen = p.getLong("seen", 0);
-        ApplicationExitInfo exit = Build.VERSION.SDK_INT >= 30 ? newestExit(context, seen) : null;
+        File log = newestLog(context);
+        ApplicationExitInfo exit = Build.VERSION.SDK_INT >= 30 ? newestExit(context, seen, log) : null;
         File javaCrash = new File(GameHooks.folder(context), GameHooks.JAVA_CRASH);
         boolean javaNew = javaCrash.isFile() && javaCrash.lastModified() > seen;
         File nativeRecord = nativeRecord(context);
         boolean nativeNew = nativeRecord != null && nativeRecord.lastModified() > seen;
-        if (exit == null && !javaNew && !nativeNew) {
+        File left = newest(context, LEFT);
+        boolean leftNew = left != null && left.lastModified() > seen;
+        if (exit == null && !javaNew && !nativeNew && !leftNew) {
             return false;
         }
         long when = exit != null ? exit.getTimestamp()
-            : javaNew ? javaCrash.lastModified() : nativeRecord.lastModified();
+            : javaNew ? javaCrash.lastModified() : nativeNew ? nativeRecord.lastModified() : left.lastModified();
         StringBuilder r = new StringBuilder(64 << 10);
-        String reason = exit != null ? reasonText(exit) : javaNew ? "a Java crash" : "a native crash";
+        String reason = exit != null ? reasonText(exit) : javaNew ? "a Java crash" : nativeNew ? "a native crash"
+            : firstLine(left);
         r.append("TASM2 Quest VR: crash report\n");
         r.append("The game stopped: ").append(stamp(when)).append('\n');
         r.append("Why: ").append(reason).append('\n');
@@ -114,6 +119,10 @@ final class CrashReport {
         }
         r.append("App: TASM2 Quest VR ").append(Updater.version(context)).append(" (").append(context.getPackageName())
             .append(")\n");
+        String ran = ranVersion(log);
+        if (!ran.isEmpty() && !ran.equals(Updater.version(context))) {  // 1.0.1: updated since
+            r.append("The run that stopped was of version ").append(ran).append(", before the update\n");
+        }
         r.append("Device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append(" (")
             .append(Build.DEVICE).append("), Android ").append(Build.VERSION.RELEASE).append(" (API ")
             .append(Build.VERSION.SDK_INT).append("), ").append(Build.DISPLAY).append('\n');
@@ -144,7 +153,9 @@ final class CrashReport {
                 where = javaWhere(javaCrash);
             }
         }
-        File log = newestLog(context);
+        if (leftNew && (exit != null || javaNew || nativeNew)) {
+            r.append("\n==== The game was leaving by itself ====\n").append(firstLine(left)).append('\n');
+        }
         r.append("\n==== The VR log (end of ").append(log == null ? "vr_log.txt" : log.getName()).append(") ====\n");
         r.append(log == null ? "(no VR log: the game stopped before the VR side started)\n"
             : LauncherActivity.tail(log, 24 << 10)).append('\n');
@@ -162,10 +173,11 @@ final class CrashReport {
         }
 
         write(reportFile(context), r.toString());
-        boolean copied = "1".equals(new Config(context).get(Options.LOGS_TO_DOWNLOADS))
-            && LogExport.saveCrash(context, when) != null;
+        LogCopies.Saved copy = "1".equals(new Config(context).get(Options.LOGS_TO_DOWNLOADS))
+            ? LogExport.saveCrash(context, when) : null;  // 1.0.1: by id, and where it really went (item 47)
+        boolean copied = copy != null && copy.where != null;
         String summary = "The game stopped " + shortStamp(when) + ": " + reason + (where.isEmpty() ? "" : " (" + where
-            + ")") + ". The report is in Logs" + (copied ? " and in " + LogExport.where() : "") + ".";
+            + ")") + ". The report is in Logs" + (copied ? " and in " + copy.place() : "") + ".";
         p.edit().putLong("seen", Math.max(System.currentTimeMillis(), when)).putBoolean("pending", true)
             .putString("summary", summary).apply();
         return true;
@@ -173,7 +185,7 @@ final class CrashReport {
 
     // ---- Android's exit records (API 30+)
 
-    private static ApplicationExitInfo newestExit(Context context, long seen) {
+    private static ApplicationExitInfo newestExit(Context context, long seen, File log) {
         ActivityManager am = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
         if (am == null) {
             return null;
@@ -182,7 +194,7 @@ final class CrashReport {
         ApplicationExitInfo best = null;
         for (ApplicationExitInfo info : list) {
             String name = info.getProcessName();
-            if (name == null || !name.endsWith(GAME_PROCESS) || info.getTimestamp() <= seen || !counts(info)) {
+            if (name == null || !name.endsWith(GAME_PROCESS) || info.getTimestamp() <= seen || !counts(info, log)) {
                 continue;
             }
             if (best == null || info.getTimestamp() > best.getTimestamp()) {
@@ -192,7 +204,22 @@ final class CrashReport {
         return best;
     }
 
-    private static boolean counts(ApplicationExitInfo info) {
+    /**
+     * 1.0.1 (item 59 E): a kill (signal 9) in the middle of play: the headset's, most often for memory. Android names that
+     * reason itself only where the headset reports it (else the player got no word at all). The game's own quit and the
+     * launcher's kill are the same signal: by then the VR log's last word on the game's activity is paused, stopped or
+     * destroyed; in play it is "resumed", or minutes back, and the log was written until the end.
+     */
+    static boolean killedInPlay(File log, long when) {
+        if (log == null || Math.abs(when - log.lastModified()) > 60000) {
+            return false;
+        }
+        String end = LauncherActivity.tail(log, 64 << 10);
+        int at = end.lastIndexOf("game: the activity ");
+        return at < 0 || end.startsWith("resumed", at + "game: the activity ".length());
+    }
+
+    private static boolean counts(ApplicationExitInfo info, File log) {
         boolean foreground = info.getImportance() <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND;
         switch (info.getReason()) {
             case ApplicationExitInfo.REASON_CRASH:
@@ -204,7 +231,7 @@ final class CrashReport {
             case ApplicationExitInfo.REASON_LOW_MEMORY:
                 return foreground;
             case ApplicationExitInfo.REASON_SIGNALED:
-                return foreground && info.getStatus() != 9;  // 9: a plain kill (the system or the launcher)
+                return foreground && (info.getStatus() != 9 || killedInPlay(log, info.getTimestamp()));
             case ApplicationExitInfo.REASON_EXIT_SELF:
                 return foreground && info.getStatus() != 0;
             default:
@@ -227,7 +254,8 @@ final class CrashReport {
             case ApplicationExitInfo.REASON_LOW_MEMORY:
                 return "the headset ran out of memory";
             case ApplicationExitInfo.REASON_SIGNALED:
-                return "it was stopped by signal " + info.getStatus();
+                return info.getStatus() == 9 ? "the headset ended it in the middle of play, most often because it ran out of memory"
+                    : "it was stopped by signal " + info.getStatus();
             case ApplicationExitInfo.REASON_EXIT_SELF:
                 return "it quit with code " + info.getStatus();
             default:
@@ -561,15 +589,35 @@ final class CrashReport {
         return "";
     }
 
+    private static String firstLine(File file) {
+        String text = LauncherActivity.tail(file, 2 << 10).trim();
+        int end = text.indexOf('\n');
+        return end < 0 ? text : text.substring(0, end).trim();
+    }
+
+    /** The version whose run the VR log is of ("... TASM2 Quest VR 1.0.0 starting"); "" if it does not say. */
+    private static String ranVersion(File log) {
+        if (log == null) {
+            return "";
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("TASM2 Quest VR (\\S+) starting")
+            .matcher(LauncherActivity.head(log, 64 << 10));
+        return m.find() ? m.group(1) : "";
+    }
+
     /** The native crash record (core/crash.cpp), beside the VR log; null if there is none. */
     static File nativeRecord(Context context) {
+        return newest(context, "vr_native_crash.txt");
+    }
+
+    private static File newest(Context context, String name) {
         File best = null;
         File external = context.getExternalFilesDir(null);
         for (File folder : new File[] {external, context.getFilesDir()}) {
             if (folder == null) {
                 continue;
             }
-            File f = new File(folder, "vr_native_crash.txt");
+            File f = new File(folder, name);
             if (f.isFile() && (best == null || f.lastModified() > best.lastModified())) {
                 best = f;
             }

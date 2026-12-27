@@ -6,7 +6,10 @@
 
 namespace tvr {
 
-struct Cpu {};
+struct Cpu {
+    std::uint32_t r[16] = {};
+};
+inline std::uint32_t* guest_regs(Cpu& cpu) { return cpu.r; }
 struct Host {
     std::uint32_t (*cpu_call)(std::uint32_t, const std::uint32_t*, unsigned long) = nullptr;
 };

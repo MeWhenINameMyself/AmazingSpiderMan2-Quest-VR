@@ -87,7 +87,7 @@ def wiring():
     cpp = (ROOT / "src/native/vr/tasm2vr.cpp").read_text(encoding="utf8")
     m = re.search(r"SpideyHow sense;(.*?)\n        MotionInput in;", cpp, re.S)
     block = m.group(1) if m else ""
-    for want in ("taps_up", "hud_qte().swipe != 0", "g_phone_held", "g_phone_linger", "engine_camera_play_held()",
+    for want in ("taps_up", "swipe_up = qte_now.swipe != 0 && qte_now.alone", "g_phone_held", "g_phone_linger", "engine_camera_play_held()",
                  "climb_held(h)", "g_take[h].on", "g_phys[h].by_grip && g_phys[h].rope.live()",
                  "sense_buttons(fg->controls, g_settings.left_handed, blocked)", "sense.with == kSenseRestStick && play_3d",
                  "sense.scene = g_cine_3d || cine.screen || cine_wait", "sense.world = play_3d"):

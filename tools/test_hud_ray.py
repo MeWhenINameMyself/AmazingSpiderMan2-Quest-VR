@@ -42,6 +42,19 @@ def wiring():
         bad.append("tasm2vr.cpp: no log line of the gate")
     if "HudRayGate::allow_held(player_fighting(), g_cine_3d, game_card_up(asks_now))" not in cpp[:i]:
         bad.append("held HUD takes web trigger in a fight")
+    # 1.0.1 (item 38): in a talk the ray and dot are hidden right after the gate (the touch kept: pointer() ran), once logged
+    talk = ("if (HudRayGate::talk_hidden(asks_now.dialog, game_card_up(asks_now), g_cine_3d, g_settings.talk_pointer) &&")
+    k = cpp.find(talk)
+    if k < 0 or not (0 <= j < k < j + 1200) or "layers.beam = layers.dot = false;" not in cpp[k:k + 300]:
+        bad.append("tasm2vr.cpp: the ray and dot not hidden in a talk (item 38) right after the gate")
+    if "vr: 1.0.1 the pointer's ray and dot hidden while someone talks" not in cpp:
+        bad.append("tasm2vr.cpp: no 1.0.1 log line for the talk's hidden pointer")
+    st = (ROOT / "src/native/vr/settings.cpp").read_text(encoding="utf8")
+    sh = (ROOT / "src/native/vr/settings.h").read_text(encoding="utf8")
+    oj = (ROOT / "src/java/io/github/moistman42069/tasm2revr/vr/Options.java").read_text(encoding="utf8")
+    if 'b("talk_pointer", s.talk_pointer);' not in st or "bool talk_pointer = false;" not in sh or \
+            '"talk_pointer", "Pointer while people talk"' not in oj or "SUBTITLES, TALK_POINTER," not in oj:
+        bad.append("option talk_pointer (Off) not in both menus")
     for b in bad:
         print("FAIL " + b)
     return not bad

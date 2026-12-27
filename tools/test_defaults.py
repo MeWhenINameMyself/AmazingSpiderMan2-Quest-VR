@@ -90,7 +90,13 @@ def main():
     fields = {}
     for fm in re.finditer(r"^\s*(bool|int|float)\s+(\w+)\s*=\s*([^;]+);", head, re.M):
         fields[fm.group(2)] = (fm.group(1), fm.group(3).strip())
-    reads = {rm.group(2): (rm.group(1), rm.group(3)) for rm in re.finditer(r'\b([ifb])\("(\w+)", s\.(\w+)', cpp)}
+    for fm in re.finditer(r"^\s*int\s+(\w+)\[(\d+)\]\s*=\s*\{([^}]*)\};", head, re.M):  # a list of them: name[0], name[1] ...
+        vals = [v.strip() for v in fm.group(3).split(",")]
+        if len(vals) != int(fm.group(2)):
+            bad.append("settings.h: %s has %d defaults for %s places" % (fm.group(1), len(vals), fm.group(2)))
+        for n, v in enumerate(vals):
+            fields["%s[%d]" % (fm.group(1), n)] = ("int", v)
+    reads = {rm.group(2): (rm.group(1), rm.group(3)) for rm in re.finditer(r'\b([ifb])\("(\w+)", s\.(\w+(?:\[\d+\])?)', cpp)}
     rows = []
     for name, o in opts.items():
         k = o["key"]
@@ -103,6 +109,19 @@ def main():
             typ, val = fields[field]
             native = val
             want = o["default"]
+            if want == "auto":
+                # 1.0.1 (items 49, 50): Auto (by headset): settings.cpp reads "auto" into s.<field>_auto (default true in
+                # settings.h) and puts the headset model's value in the field (vr/clarity.h clarity_auto)
+                native = "auto (" + val + ")"
+                if not re.search(r'\ba\("%s", s\.%s_auto\);' % (k, field), cpp):
+                    bad.append("default of %s is Auto (by headset): settings.cpp does not read it (a(\"%s\", s.%s_auto))"
+                               % (k, k, field))
+                if fields.get(field + "_auto") != ("bool", "true"):
+                    bad.append("default of %s is Auto (by headset): settings.h has no bool %s_auto = true" % (k, field))
+                if "if (s.%s_auto) s.%s = " % (field, field) not in cpp:
+                    bad.append("default of %s is Auto (by headset): settings.cpp does not put the model's value in" % k)
+                rows.append((k, o["store"], o["default"], native))
+                continue
             if typ == "bool":
                 same = (val == "true") == (want == "1") and want in ("0", "1")
             else:

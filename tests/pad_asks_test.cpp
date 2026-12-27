@@ -125,8 +125,9 @@ struct Session {
         in.asks.skill = g.skill;
         in.asks.chase = g.chase;
         in.asks.boss_target = g.boss;
+        in.asks.boss_fight = g.boss ? 1 : 0;  // (1.0.1: Electro's; Aleksei's, through a whole fight, is tests/boss_test.cpp's)
         in.asks.items = g.items;
-        in.asks.point = g.point == 2 ? kPointCar : kPointNone;
+        in.asks.point = g.point == 2 ? kPointCar : g.point == 11 ? kPointStill : kPointNone;  // (1.0.1: 11 a helicopter's "Sight")
         in.asks.point_left = g.point == 2 && g.side == 1;
         in.mail = g.mail;
 #endif
@@ -210,7 +211,12 @@ Chase chase(const Way& way, int how, const int (&sides)[5]) {
             s.c.right_trigger = 1.0f;
             s.run(0.2);
             s.g.point = 2, s.g.side = side;
-            s.run(0.2);
+            // (1.0.1: out of reach as he flies, as the game has it: 0.1 s in a player's log)
+            for (int k = 0; k < 29 && !flew; k++) {
+                if (k == 14) s.c.right_trigger = 0.0f;
+                s.frame();
+            }
+            if (flew) s.g.point = 0, s.g.side = 0;
             s.c.right_trigger = 0.0f;
             s.run(0.2);
         } else {
@@ -227,6 +233,64 @@ Chase chase(const Way& way, int how, const int (&sides)[5]) {
         r.landed++;
         s.run(0.8);
     }
+    return r;
+}
+
+// 1.0.1 the chase as two players met it (their logs): a car is in reach for 2 s, the game takes no press in its first `deaf`
+// seconds, then the next car comes 1 s after he flew. One pull a car. `how`: 0 an open hand's, 1 a fist's real pull (a frame
+// between 0.3 and 0.55), 2 a pull a second before the car is in reach (as he flies), 3 A, 4 one long held pull.
+struct Hard {
+    int landed = 0, wrong = 0, takes = 0;
+};
+Hard hard_chase(const Way& way, int how, double deaf, bool idle = false) {
+    Session s(way);
+    Hard r;
+    s.g.chase = true;
+    bool flew = false;
+    double since = 0;
+    s.g.down = [&](int code) {
+        if (code != 11 && code != 12) return;
+        if (s.g.point != 2) r.wrong++;
+        else if (code == (s.g.side == 1 ? 11 : 12) && s.now - since >= deaf) flew = true;
+    };
+    s.run(0.6);
+    for (int car = 0; car < 5; car++) {
+        if (how == 1) s.c.right_grip = 1.0f;
+        const auto pull = [&] {
+            if (idle) return;
+            if (how == 1) s.ramp(1, {0.4f, 0.7f});
+            else if (how == 3) s.press(&quest::Controls::a);
+            else if (how == 4) s.trigger(1, 1.5);
+            else s.trigger(car & 1);
+        };
+        if (how == 2) pull();
+        s.run(how == 2 ? 0.7 : 1.0);
+        flew = false;
+        s.g.point = 2, s.g.side = 1 + (car * 7 + 1) % 3 % 2, since = s.now;
+        s.took = 0;
+        if (how != 2) {
+            s.run(0.1);
+            const double from = s.now;
+            s.c.left_trigger = s.c.right_trigger = 0.0f;
+            // (he flies the moment the game takes it: the car is out of reach then)
+            const auto was = s.g.down;
+            s.g.down = [&](int code) {
+                was(code);
+                if (flew) s.g.point = 0, s.g.side = 0;
+            };
+            pull();
+            while (!flew && s.now - from < 1.9) s.run(1.0 / 72);
+            s.g.down = was;
+        } else {
+            const double from = s.now;
+            while (!flew && s.now - from < 2.0) s.run(1.0 / 72);
+        }
+        s.g.point = 0, s.g.side = 0;
+        r.takes += s.took;
+        if (!flew) return r;
+        r.landed++;
+    }
+    s.run(3.0);  // (nothing is pressed on after the last)
     return r;
 }
 
@@ -263,6 +327,15 @@ std::uint32_t widget(Mem& m, int i, bool shown) {
     const std::uint32_t at = 0x50000000u + static_cast<std::uint32_t>(i) * 0x1000u;
     m.w(kList + static_cast<std::uint32_t>(i) * 4u, at);
     m.b[at + 0x2c] = shown;
+    return at;
+}
+// a HUD button of the game's (its state manager's list): shown and enabled, or neither
+std::uint32_t hud_button(Mem& m, int i, bool up) {
+    const std::uint32_t mgr = 0x46000000, state = 0x46001000, hud = 0x46002000, list = 0x46003000;
+    m.w(0x134edb8 + kBias, mgr), m.w(mgr + 0x64, 2), m.w(mgr + (2 + 0xc) * 4, state), m.w(state + 0x24, hud), m.w(hud + 0xc, list);
+    const std::uint32_t at = 0x46010000u + static_cast<std::uint32_t>(i) * 0x100u;
+    m.w(list + static_cast<std::uint32_t>(i) * 4u, at);
+    m.b[at + 0x10] = up, m.b[at + 0x11] = up;
     return at;
 }
 Mem game(bool) {
@@ -316,6 +389,15 @@ void reader() {
         bool ok = !m.read().chase;  // (the byte alone: a chase that was left)
         m.w(kQuests + 0x78, 1), m.w(kQuests + 0x15c, 1064);
         ok = ok && m.read().chase;
+        // 1.0.1: the byte a failed chase left, in a fight whose quest takes the jump away (248, 156: not the blows): no chase
+        // (up to 1.0.0 it was, and no trigger was a web in that fight)
+        bool fights = true;
+        for (const std::uint32_t taken : {248u, 249u, 156u, 152u, 8u, 1024u, 96u, 536u}) {
+            m.w(kQuests + 0x15c, taken);
+            fights = fights && !m.read().chase;
+        }
+        say(fights, "1.0.1 the reader: the byte of a chase that was lost is no chase in a fight (its quest's 248), nor elsewhere");
+        m.w(kQuests + 0x15c, 1064);
         m.w(kPad + 0x248, 2u | 1u << 16);
         ok = ok && m.read().point == kPointCar && m.read().point_left;
         m.w(kPad + 0x248, 2u | 2u << 16);
@@ -324,7 +406,32 @@ void reader() {
         ok = ok && m.read().boss_target;
         Mem n = game(true);
         n.w(kQuests + 0x78, 1), n.w(kQuests + 0x158, 0x40);
-        ok = ok && n.read().falling && !n.read().chase;
+        // 1.0.1 (item 60): the gift alone is no fall (every log has it set the whole run): the game's sign for one is HUD button 3
+        // up (the state manager's list) for the point it has found (his +0x3e4); another A button (2, Survey) is none
+        bool fall = none(n.read());
+        hud_button(n, 2, true);
+        fall = fall && none(n.read());
+        n.w(kPlayer + 0x3e4, 77);
+        fall = fall && none(n.read());
+        const std::uint32_t b3 = hud_button(n, 3, true);
+        fall = fall && n.read().falling;  // (whose button it is cannot be read: as it says)
+        // ... the point 77 in the game's map, its entity the button's object (world_told.h fall_point)
+        const std::uint32_t at77 = 0x7a000000, faller = at77 + 0x900;
+        n.w(0x134f9f4 + kBias, at77), n.w(at77, at77 + 0x100), n.w(at77 + 0x100 + minimap::kMapRoot, at77 + 0x200);
+        n.w(at77 + 0x200 + minimap::kNodeLeft, 0), n.w(at77 + 0x200 + minimap::kNodeRight, 0);
+        n.w(at77 + 0x200 + minimap::kNodeKey, 77), n.w(at77 + 0x200 + minimap::kNodeValue, at77 + 0x300), n.w(at77 + 0x300 + 0x44, faller);
+        n.w(kPlayer + 0x30c, 8), n.w(kPlayer + 0x4cc, faller);
+        fall = fall && n.read().falling && !n.read().chase;
+        n.w(kPlayer + 0x4cc, faller + 0x40);  // (a car to lift beside that point: its trigger is a web)
+        fall = fall && none(n.read());
+        n.w(kPlayer + 0x4cc, faller);
+        n.w(kPlayer + 0x3e4, 0xffffffffu);
+        fall = fall && none(n.read());
+        n.w(kPlayer + 0x3e4, 77), n.b[b3 + 0x11] = 0;
+        fall = fall && none(n.read());
+        n.b[b3 + 0x11] = 1;
+        fall = fall && n.read().falling;
+        say(fall, "1.0.1 the reader: someone falls while the game's own sign for it is up (HUD button 3, a point found), not by the gift alone");
         n.w(kQuests + 0x158, 24);
         ok = ok && none(n.read());
         say(ok, "the reader: the chase (the player's byte and the quest's jump taken away), a car's side, a boss's target");
@@ -346,6 +453,10 @@ void reader() {
         }
         const PadAsks a = m.read();
         bool ok = a.at_known && a.at[0] == place[0] && a.at[1] == place[1] && a.at[2] == place[2];
+        m.w(kPad + 0x248, 11);  // (1.0.1 item 48: a helicopter's "Sight", a still point, has its place read the same way)
+        const PadAsks still = m.read();
+        ok = ok && still.point == kPointStill && !still.point_left && still.at_known && still.at[0] == place[0] && still.at[2] == place[2];
+        m.w(kPad + 0x248, 2u | 2u << 16);
         m.w(kPlayer + 0x3e4, 78);
         ok = ok && !m.read().at_known;
         m.w(kPlayer + 0x3e4, 0xffffffffu);
@@ -560,6 +671,25 @@ bool player_cases() {
             say(done == runs && wrong == 0 && swings == 0, what);
         }
     }
+    // ---- 1.0.1 the chase made easy: one pull a car, a fist's too, a second early, pressed again until the game takes it
+    {
+        const char* names[5] = {"one pull", "one pull of a fist", "one pull a second early", "one press of A", "one long pull"};
+        for (int how = 0; how < 5; how++) {
+            int runs = 0, done = 0, wrong = 0, takes = 0;
+            for (const double deaf : {0.0, 0.3, 0.9, 1.5})
+                for (const bool first : {true, false})
+                    for (const int style : {0, 1})
+                        for (const int every : {1, 2, 4}) {
+                            const Hard r = hard_chase(Way{first, style, every, true}, how, deaf);
+                            runs++, done += r.landed == 5, wrong += r.wrong, takes += r.takes;
+                        }
+            std::snprintf(what, sizeof what, "1.0.1 the chase by %s a car (the game deaf for up to 1.5 s): %d of %d runs landed on all five, "
+                          "%d presses on nothing, felt %d times", names[how], done, runs, wrong, takes);
+            say(done == runs && wrong == 0 && (how == 2 || takes == 5 * runs), what);
+        }
+        const Hard none = hard_chase(Way{true, 0, 2, true}, 0, 0, true);
+        say(none.landed == 0 && none.wrong == 0 && none.takes == 0, "... and with no pull nothing is pressed for him");
+    }
     for (const bool first : {true, false}) {
         const char* v = first ? "first person" : "third person";
         // ---- someone falls: their button (3, A's) up in slow motion; a web shot at them is A, and no web of his own
@@ -596,12 +726,74 @@ bool player_cases() {
                           side == 1 ? "left" : "right", hit, click, s.g.l1 + s.g.r1);
             say(hit == (first ? 1 : 0) && off == 0 && click == 1 && wrong == 0 && s.g.l1 + s.g.r1 == 0, what);
         }
+        // ---- 1.0.1 (item 48) a helicopter's "Sight" in free roam (+0x248 == 11, HUD widget 17; CanGoToDock 0x281ce0 takes it
+        // by R1): a web aimed at it or the right stick's click is R1, once; a web past it is his own web; A stays the jump;
+        // nothing of it in a fight
+        {
+            Session s(Way{first, 0, 2, true});
+            s.g.point = 11;
+            if (first) s.g.way = Vec3{0.6f, 1.0f, -9.0f};  // (up ahead in the sky)
+            s.run(0.3), s.clear();
+            s.trigger(1);
+            const int hit = s.g.r1, hit_l1 = s.g.l1, hit_shots = s.shots, hit_r2 = s.g.r2;
+            s.run(0.3), s.clear();
+            s.trigger(0);
+            const int left = s.g.r1;
+            s.run(0.3), s.clear();
+            s.press(&quest::Controls::right_click, 0.35);
+            const int click = s.g.r1, click_l1 = s.g.l1;
+            s.run(0.3), s.clear();
+            if (first) s.g.way = Vec3{9.0f, 1.0f, -2.0f};  // (he shoots past it)
+            s.trigger(1);
+            const int past = s.g.r1 + s.g.l1;
+            s.run(0.3), s.clear();
+            s.press(&quest::Controls::a);
+            const int a_r1 = s.g.r1, a_jump = s.g.r2;
+            s.run(0.3), s.clear();
+            if (first) s.g.way = Vec3{0.6f, 1.0f, -9.0f};
+            s.fight = true;
+            s.run(0.3), s.clear();
+            s.trigger(1);
+            const int in_fight = s.g.r1 + s.g.l1;
+            std::snprintf(what, sizeof what, "a helicopter's sign, %s: a web at it R1 %d (L1 %d, webs %d, R2 %d), the left hand's %d, the stick's "
+                          "click %d (L1 %d), past it %d, A: R1 %d jump %d, in a fight %d", v, hit, hit_l1, hit_shots, hit_r2, left, click, click_l1,
+                          past, a_r1, a_jump, in_fight);
+            say(hit == (first ? 1 : 0) && hit_l1 == 0 && (!first || (hit_shots == 0 && hit_r2 == 0)) && left == (first ? 1 : 0) &&
+                    click == 1 && click_l1 == 0 && past == 0 && a_r1 == 0 && a_jump == 1 && in_fight == 0,
+                what);
+        }
+        // ... a sign the game leaves up and takes none of (AskTrust): four pulls at it are R1, the fifth his own web, until it
+        // has been down; the stick's click stays R1
+        if (first) {
+            Session s(Way{true, 0, 2, true});
+            s.g.point = 11;
+            s.g.way = Vec3{0.6f, 1.0f, -9.0f};
+            s.run(0.3), s.clear();
+            for (int k = 0; k < 4; k++) s.trigger(1), s.run(0.2);
+            const int four = s.g.r1;
+            s.clear();
+            s.trigger(1);
+            const int fifth_r1 = s.g.r1, fifth_web = s.shots;
+            s.run(0.3), s.clear();
+            s.press(&quest::Controls::right_click, 0.35);
+            const int click = s.g.r1;
+            s.g.point = 0;
+            s.run(0.3);
+            s.g.point = 11;
+            s.run(0.3), s.clear();
+            s.trigger(1);
+            const int again = s.g.r1;
+            std::snprintf(what, sizeof what, "... a sign that takes none: four pulls R1 %d, the fifth R1 %d (webs %d), the stick's click %d, "
+                          "down and up again R1 %d", four, fifth_r1, fifth_web, click, again);
+            say(four == 4 && fifth_r1 == 0 && fifth_web >= 1 && click == 1 && again == 1, what);
+        }
         // ---- a boss's target: the web shot at it is R1 and no B, once each
         {
             Session s(Way{first, 0, 2, true});
             s.fight = true, s.g.boss = true;
             s.run(0.3), s.clear();
-            s.trigger(1), s.trigger(0);
+            s.g.down = [&](int code) { if (code == 12) s.g.boss = false; };  // (1.0.1: the game takes the sign down as it is pressed)
+            s.trigger(1), s.g.boss = true, s.run(0.3), s.trigger(0);
             std::snprintf(what, sizeof what, "a boss's target, %s: two pulls, R1 %d, L1 %d, B %d, R2 %d", v, s.g.r1, s.g.l1, s.g.b, s.g.r2);
             say(s.g.r1 == 2 && s.g.l1 == 0 && s.g.b == 0 && s.g.r2 == 0, what);
             s.g.boss = false;
@@ -719,12 +911,12 @@ bool player_cases() {
         // ---- a fist's trigger, the pointer's trigger: nothing of this
         {
             Session s(Way{first, 0, 2, true});
-            s.g.chase = true, s.g.point = 2, s.g.side = 1;
+            s.g.point = 2, s.g.side = 1;  // (1.0.1: outside the chase; in it a fist's pull is one, above)
             s.c.left_grip = 1.0f;
             s.run(0.3), s.clear();
             s.trigger(0);
             const bool fist = s.g.l1 == 0 && s.g.r1 == 0;
-            s.c.left_grip = 0.0f, s.pointer = true;
+            s.g.chase = true, s.c.left_grip = 0.0f, s.pointer = true;
             s.run(0.3), s.clear();
             s.trigger(0);
             say(fist && s.g.l1 == 0 && s.g.r1 == 0, "a fist's trigger and the pointer's take no car");

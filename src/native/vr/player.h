@@ -77,6 +77,9 @@ bool player_position(float out[3]);
 // His model's own up (its root node's third axis, world, unit): the world's up on the ground, out of the wall on one.
 // For the log: the first wall of the next test proves or disproves it. False where it cannot be read.
 bool player_model_up(float out[3]);
+// 1.0.1 (item 55 b): the wall's normal the game keeps for him (player+0x428, as 0x28e090 puts it when he goes onto a wall:
+// out of the wall, world, unit) as it is now; false where it cannot be read or is no unit vector. Meant on a wall.
+bool player_wall_normal(float out[3]);
 
 // Copies `n` bytes of the game's memory at guest `address` into `out`; false where it is not mapped.
 bool guest_read(std::uint32_t address, void* out, std::size_t n);

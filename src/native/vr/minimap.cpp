@@ -10,6 +10,8 @@
 
 #include "core/host.h"
 #include "core/log.h"
+#include "vr/crime_places.h"
+#include "vr/crime_waypoint.h"
 #include "vr/player.h"
 
 namespace tvr::minimap {
@@ -31,7 +33,7 @@ bool rd_vec3(std::uint32_t address, float out[3]) {
 
 // ---- GL
 GLuint g_fade_prog = 0, g_wrist_prog = 0, g_vao = 0, g_fbo = 0;
-GLint g_fade_alpha = -1, g_fade_size = -1, g_fade_hud = -1, g_wrist_alpha = -1, g_wrist_hud = -1;
+GLint g_fade_alpha = -1, g_fade_size = -1, g_fade_hud = -1, g_wrist_alpha = -1, g_wrist_hud = -1, g_wrist_way = -1;
 bool g_failed = false;
 
 const char* kVs = R"(#version 300 es
@@ -70,13 +72,23 @@ const char* kWristFs = R"(#version 300 es%s
 precision highp float;
 uniform sampler2D u_hud;
 uniform float u_alpha;
+uniform vec3 u_way;  // 1.0.1 (item 23d): the way to the crime he chose (x right, y up, a unit), 1 or 0
 in vec2 v_uv;
 out vec4 o_color;
 void main() {
     vec2 st = kCentre + vec2(v_uv.x * 2.0 - 1.0, 1.0 - v_uv.y * 2.0) * kOuter;
     float inside = 1.0 - smoothstep(kInner, kOuter, distance(st, kCentre));
     vec4 c = texture(u_hud, vec2(st.x / kStage.x, 1.0 - st.y / kStage.y));
-    o_color = c * (inside * u_alpha);
+    c *= inside;
+    if (u_way.z > 0.5) {  // a red wedge on the rim, dark round it
+        vec2 q = v_uv * 2.0 - 1.0;
+        float out_ = dot(q, u_way.xy), side = abs(q.x * u_way.y - q.y * u_way.x);
+        float d = max((side - (0.98 - out_) * 0.6) * 0.86, 0.80 - out_);  // under 0: inside it
+        float aa = 0.012;
+        c = mix(c, vec4(0.04, 0.04, 0.05, 1.0), 0.85 * (1.0 - smoothstep(0.03 - aa, 0.03 + aa, d)));
+        c = mix(c, vec4(0.92, 0.18, 0.22, 1.0), 1.0 - smoothstep(-aa, aa, d));
+    }
+    o_color = c * u_alpha;
 }
 )";
 
@@ -144,6 +156,7 @@ bool ensure() {
     g_fade_hud = glGetUniformLocation(g_fade_prog, "u_hud");
     g_wrist_alpha = glGetUniformLocation(g_wrist_prog, "u_alpha");
     g_wrist_hud = glGetUniformLocation(g_wrist_prog, "u_hud");
+    g_wrist_way = glGetUniformLocation(g_wrist_prog, "u_way");
     glGenVertexArrays(1, &g_vao);
     glGenFramebuffers(1, &g_fbo);
     LOGI("minimap: the disc's GL passes made (the HUD's fade, the wrist's picture)");
@@ -172,7 +185,18 @@ void end_pass() {
 }
 
 }  // namespace
+}  // namespace tvr::minimap
 
+namespace tvr {
+Crimes read_crimes() {  // 1.0.1 (item 59 D, crime_places.h)
+    return read_crimes([](std::uint32_t at, std::uint32_t& v) { return minimap::rd(at, v); }, kGameLoadBias);
+}
+GameTarget read_target() {  // 1.0.1 (item 23d, crime_waypoint.h)
+    return read_target([](std::uint32_t at, std::uint32_t& v) { return minimap::rd(at, v); }, kGameLoadBias);
+}
+}  // namespace tvr
+
+namespace tvr::minimap {
 Objective read_objective() {
     Objective o;
     std::uint32_t arrow = 0;
@@ -285,7 +309,7 @@ void fade_panel_disc(unsigned panel_tex, int pw, int ph, unsigned hud_tex, float
     end_pass();
 }
 
-void draw_wrist_disc(unsigned dst_tex, int w, int h, unsigned hud_tex, float alpha) {
+void draw_wrist_disc(unsigned dst_tex, int w, int h, unsigned hud_tex, float alpha, const float* way) {
     if (dst_tex == 0 || hud_tex == 0 || w <= 0 || h <= 0) return;
     if (!ensure()) return;
     alpha = std::clamp(std::isfinite(alpha) ? alpha : 0.0f, 0.0f, 1.0f);
@@ -295,6 +319,7 @@ void draw_wrist_disc(unsigned dst_tex, int w, int h, unsigned hud_tex, float alp
     glUseProgram(g_wrist_prog);
     glUniform1i(g_wrist_hud, 0);
     glUniform1f(g_wrist_alpha, alpha);
+    glUniform3f(g_wrist_way, way != nullptr ? way[0] : 0.0f, way != nullptr ? way[1] : 0.0f, way != nullptr ? 1.0f : 0.0f);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     end_pass();
 }

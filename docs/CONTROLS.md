@@ -17,14 +17,16 @@ Hands: **the grip alone is always a fist**; an open hand is the grip let go. Ges
 
 | Action | How |
 | --- | --- |
-| **Move** | Left stick |
+| **Move** | Left stick: a part push walks, more jogs. All the way for half a second, in any direction: he sprints, until you ease off or let go |
 | **Button pictures** | Quest Touch letters follow your handedness. A trigger with L or R means that hand. A stick with a down arrow means click. |
 | **Turn** | Right stick (smooth; snap in Options) |
 | **Look around, lean, crouch** | Your head (first person: you are Spider-Man) |
+| **The map on your wrist** | Turn your palm up and look at the underside of your forearm, either arm: the game's minimap shows there. Options, View: Minimap puts it on the HUD instead (near objectives, or always). A red mark on its rim: the way to the crime you chose on the phone. In a fight it stays away while both arms are up to block |
 | **Talk, help, look at something** | Where the game shows its button: reach an open hand out in front of you, at chest height, and hold it there a moment, or A (first person; Options, Controls: Reach for prompts) |
-| **When they talk** | A for the next line, or point at the screen and pull the trigger. A tap of Menu skips the whole talk |
-| **Lift, pull, carry, disarm** | Where the game shows its button: reach both open hands out together and hold them there a moment, or A |
-| **Jump from car to car** | In a car chase: look at the next car and pull a trigger with that hand open, your web takes you there. Your hands tick when one is in reach. A does it too, or the right stick's click. Anywhere else, point your hand at the car as you pull (third person: the right stick's click) |
+| **When they talk** | A for the next line, or point at the screen and pull the trigger. A tap of Menu skips the whole talk. The pointer's ray is hidden while people talk (VR options, View: Pointer while people talk shows it) |
+| **Lift, pull, carry, disarm** | Where the game shows its button: reach both open hands out together and hold them there a moment, or A (in a fight: A) |
+| **Jump from car to car** | In a car chase: look at the next car and pull a trigger, your web takes you there. Both hands buzz while one is in reach; a pull a little early is kept for it. A fist's trigger, a punch, A or the right stick's click do it too. Stay off the street. Anywhere else, point your hand at the car as you pull (third person: the right stick's click) |
+| **Zip onto a helicopter** | When its sign shows (the trigger glyph): point an open hand at the helicopter and pull that trigger, your web zips you onto it. The right stick's click does it too (in third person the click). Never in a fight; A stays the jump |
 | **Someone falling** | When the world slows down and someone (or a bag) falls: look at them and pull a trigger with that hand open, or A |
 | **Tutorial cards** | While a card stops the game: a Jump or Web-swing card takes either trigger (open hand or fist, aimed anywhere) or A; a fight card takes punches, an open hand's trigger (B), a lean or a palm push (Y), or the buttons it shows; the stunned enemy's seal an open hand's trigger (or B); the map's card a trigger or Menu; a boss coming, a skill or the Web Catapult's aim a trigger or A (the aim card the right stick too). A trigger already held as a card comes is not its answer: let go and pull again. The pointer leaves the triggers to them |
 | **Your hands and body** | First person: Spider-Man's own arms and body follow yours, and your hands stop on walls and what they press against (Options, Hands and haptics: Hands touch the world). His arms are always your arms (Options, View: His arms always yours), he is always there (View: His body always drawn), and what comes up to your eyes fades out softly (View: His body fades near your eyes) |
@@ -36,16 +38,24 @@ Hands: **the grip alone is always a fist**; an open hand is the grip let go. Ges
 | **Jump** | A |
 | **Shoot a web** | Pull a trigger with that hand open: it flies where the hand points and sticks to the building it hits, up to 100 m away, right where you see it meet the wall (aim near one and it finds it); your hand closes on it once it holds. Each web flies its own way: tight and nearly straight when you shoot ahead at speed, a wide twirl when you are slow or shoot up, a whip when you shoot across your way; it snaps taut as it catches and splats where it sticks. A web that hits nothing falls away. It never makes you jump. Its sound plays the moment it leaves your wrist, hits and misses alike |
 | **Swing** | Keep the trigger held: in the air the web carries you at once. On your feet, pull that hand toward you to take off |
-| **Web zip** | In the air, yank the web hand hard and fast straight back toward you (about a hand's length, in a blink): a burst of speed along your swing, and you swing on, the web still held. The harder you yank, the stronger the zip: a firm tug a short one, a hard fast yank up to about a third more than before (it grows as your pull goes on). It comes the moment you yank, most of it at once, even right after the web catches (a jerk at the very moment it catches does not count), and the next web zips again at once. Moving your arm with the web or a gentle pull never zips; one zip a web (shoot the next for another); none while both hands hold one web (Options, Swinging: Yank to web zip, Web zip strength) |
-| **Web zip where you look** | In the air, hold the trigger (your web), then squeeze the grip of that hand too, and yank it hard and fast toward you: you zip where you look, faster than you were going, and your webs let go of you. Both hands on trigger and grip, yanked as one, do it as well. A grip already closed before the trigger does not count (open it and squeeze again). One of these a web: shoot the next (pull the trigger anew) and swing or zip on. With the trigger only, the yank is the web zip above (Options, Swinging: Grip + yank: zip where you look; Web zip strength) |
+| **Web zip** | In the air, yank the web hand hard and fast straight back toward you (about a hand's length, in a blink): a burst of speed along your swing, and you swing on, the web still held. The harder you yank, the stronger the zip: a firm tug a short one, a hard fast yank up to about a third more than before (it grows as your pull goes on). It comes the moment you yank, most of it at once, even right after the web catches (a jerk at the very moment it catches does not count), and the next web zips again at once. Moving your arm with the web or a gentle pull never zips; one zip a web (shoot the next for another); none while both hands hold one web (Options, Swinging: Yank to web zip, Yank strength) |
+| **Web zip where you look** | In the air, hold the trigger (your web), then squeeze the grip of that hand too, and yank it hard and fast toward you: you zip where you look, faster than you were going, and your webs let go of you. Both hands on trigger and grip, yanked as one, do it as well. A grip already closed before the trigger does not count (open it and squeeze again). One of these a web: shoot the next (pull the trigger anew) and swing or zip on. With the trigger only, the yank is the web zip above (Options, Swinging: Grip + yank: zip where you look; Yank strength) |
+| **Two-hand web zip** | In the air with a web in each hand, yank both hands hard and fast back toward you together (within a blink of each other): a clearly bigger burst of speed along your swing than one hand gives, further past your top speed too, felt in both hands; the second hand may pull a little softer. One hand alone zips just as before. With trigger and grip held in both hands, yanked as one, the zip where you look is bigger too. Never a reel: you swing on, the webs still held |
 | **Launch off a building** | From your feet or a wall: pull a web on a wall or roof fast (or yank it): it throws you up and over it, and lets go as you pass it. In the air a yank is the web zip |
 | **Web Lift (the game's skill)** | Each level of Web Fluid Upgrade (Skill Tree) makes a web zip in the air carry you up faster: its upward part x1.09, x1.14, x1.2, as the game's own pull up. From your feet, and without the skill, as before |
 | **Web Catapult** | At a launch point (the game shows its button): hold both fists out in front of you, close together, pull them back to your chest fast and open them, or A (first person; Options, Swinging: Slingshot launch) |
-| **Climb a web** | Close your other hand round the web (grip) and pull, hand over hand. Either hand keeps hold when the other lets go |
+| **Climb a web** | Put your other hand on the web that holds you, take hold of it with that hand's grip or its trigger, and pull, hand over hand: the web stays with the hand that still has it. The trigger takes it when the open hand is right on the web (you feel a tick) and points along it or lies round it like a rope; held off the web, or aimed elsewhere, it shoots a new web as ever |
+| **Glide (an option, Off at first)** | In the air: both hands down at your sides for a moment, then both arms out wide, and your arms carry you. One hand lower turns you to that side; both hands forward is a dive, faster and faster; both back or raised slows you and stretches the glide; you drift to where you look, and the left stick steers too. Arms in, a grip, a web or a wall ends it, and your speed is yours. Options, Swinging: Glide with your arms |
+| **Glide records** | 25 m is bronze, 75 m silver, 150 m gold: said as the glide ends, never in a fight. The phone's Status keeps your best (Options, Swinging: Glide records) |
+| **Web wings** | A net of web between each arm and your side while you glide, in your web's colour, rippling in the wind. Options, Swinging: Web wings (Off, While gliding, Always) |
+| **Short pulls (an option, Off at first)** | A pull of about 9 cm on a web that holds starts the swing, a sharp one of 16 cm is a web zip. Options, Swinging: Short pulls |
+| **Wrist swing (an option, Off at first)** | Hold an open hand out level and flick it up at a building from the wrist: your web flies and holds, with no trigger. Pull to swing. Snap the wrist down, or tap that trigger, to let go. In a fight, a flick from hanging down up to level webs an enemy. Options, Swinging: Wrist swing |
+| **Two-hand flips (an option, Off at first)** | In the air with no web: sweep both open hands down together before you, eyes to waist, for a front flip; up from your waist for a back flip. Your view turns with it. Options, Swinging: Two-hand flips |
+| **Flip with two taps** | In the air, tap A twice quickly to flip at once (the first tap may be your jump); the left stick picks the way. Holding A still flips too |
 | **Steer a swing** | Point the web hand the way to go (or use the left stick) |
 | **Let go** | Release the trigger on the way up to fly on, then shoot the next web, with either hand |
 | **Flips** | In the air hold A and flick the stick: front, back, side flips, a twirl on the diagonals |
-| **Swing feel** | Options, Swinging: Swing weight, Swing speed, Web zip strength, and Webs attach (Buildings only, or Anywhere: the sky too) |
+| **Swing feel** | Options, Swinging: Swing weight, Swing speed, Yank strength, and Webs attach (Buildings only, or Anywhere: the sky too) |
 
 ## Climbing and wall runs (Physics swinging, first person)
 
@@ -57,13 +67,13 @@ Hands: **the grip alone is always a fist**; an open hand is the grip let go. Ges
 | **Throw yourself off** | Let go of the last hold with your arm still moving: you fly the other way, faster the harder you fling it (pull down to go up, push off the wall to fly out; Options: Wall launch strength). The wall does not catch you straight back |
 | **Push off a wall** | On a wall with no hold (or touching one in the air, not swinging), thrust one open hand or both at it and keep them open: you push off and fly away from it (Options: Wall launch strength). The wall does not catch you straight back. A hand whose grip closes as it gets there holds on instead, and a fist is a punch |
 | **Jump off** | A while a hand holds, or on a wall run |
-| **Up from the ground** | On your feet, take hold of a wall and pull that hand down: you jump, and your hands take you on up |
+| **Up from the ground** | On your feet, take hold of a wall and pull that hand down: your hands lift you straight onto it (Options, Swinging, Grab a wall from your feet: Off = the game jumps first) |
 | **Clamber over a ledge** | Climb till your holds are at your chest and the top is open before your eyes: you climb over by yourself |
 | **Web off the wall** | Shoot a web with the free hand and pull it: you let go and the web takes you |
 | **Wall run** | Swing, zip or fall into a wall fast: you run along it, keeping your speed |
 | **Steer a wall run** | The move stick: along the wall, up it (the stick toward the wall) or down it; against your way it brakes |
 | **Leave a wall run** | A jumps off and a pulled web takes you off, both with your speed. Run up a wall and you hop over its top; slow down and the run ends (you cling to the wall); take hold of the wall and you hang there |
-| **Climbing and wall run options** | Options, Swinging: Climb with your hands, Wall run, Wall launch strength |
+| **Climbing and wall run options** | Options, Swinging: Climb with your hands, Wall run, Wall launch strength, Natural body on walls, Grab a wall from your feet: straight on |
 
 ## Swinging (The game's own: VR options, Swinging, Swing style)
 
@@ -79,25 +89,170 @@ Hands: **the grip alone is always a fist**; an open hand is the grip let go. Ges
 
 | Action | How |
 | --- | --- |
+| **Start a fight** | Enemies near and the game shows its B prompt: throw a punch, any way you like, or point an open hand at them and pull its trigger (a web), and the fight begins. B does it too. A web to a roof over them is only a web, and without the prompt nothing of this |
 | **Attack** | Grip is always a fist in a fight: throw it. Jabs, hooks and uppercuts all land as you throw them (Options, Controls: How fast your hits land), on the enemy you throw them at, or X. One throw is one blow: the other fist carried along by it is none, and X is one blow a press |
-| **Combo** | Keep punching |
-| **Web shot** | In a fight, tap a trigger with that hand open, as fast as you like, both hands: each tap is a web from that hand at the enemy you point at (or the nearest one ahead). A tap while he is busy is kept a moment and comes as soon as he can. B does it too. A trigger never swings you while the fight is on: jump out of it with A first. The hand a web leaves makes the web gesture |
-| **Web combo** | Tap a trigger (that hand open) right after a punch lands: the web attacks of your combos, those you have bought in the skills (without them, a web shot) |
-| **Seal a stunned enemy** | Keep that trigger held, or hold B |
-| **Dodge / counter** | Lean or duck quickly, or push an open palm at them in a fight, or Y |
+| **Combo** | Keep punching. The number on the back of your left hand is your combo, gold from 20 on (Options, Controls: Combo on your hand) |
+| **Dodge / counter** | A sign over an attacker says what to do. A ring of short lines: strike or block. A broken circle: get out of its way, lean where its arrow points, duck when it points down, to either side when there are two arrows. Or push an open palm at them, or Y |
+| **Counter by striking** | At a ring of short lines (at the edge of your view if he is behind you), punch or throw a hand toward him, or raise both forearms before your face: the counter. A broken circle cannot be struck back. A punch anywhere else is still a punch. Up in the air, in the middle of the game's own air combo, a counter goes the same way (Options, Controls: Counter by striking back) |
+| **Web shot** | In a fight, tap a trigger with that hand open, as fast as you like, both hands: each tap is a web from that hand at the enemy you point at (or the nearest one ahead). A tap while he is busy is kept a moment and comes as soon as he can. B does it too. A quick tap is always a web shot, wherever the hand points. The hand a web leaves makes the web gesture |
+| **Arrows on enemies** | After each hit a small arrow on your target shows the next blow: a hook from the left or the right, straight in (a ring), an uppercut; at a finisher, chevrons down. Follow it for a clean combo; any blow still lands. At most one sign on an enemy and two in view, in your fight colours. Off: the danger signs, the circle over a dazed one and the guards' signs go too (Options, Controls: Arrows on enemies) |
+| **Strike circles** | Three blows the arrows' way (or a counter) light a circle on a weak spot (head, chest or stomach) for a moment: hit it with your fist, or punch straight at it if he stands a little out of reach, for more damage. Never on a boss: those fights stay the game's own (Options, Controls: Strike circles) |
+| **Finisher** | When the game offers a finisher, raise both fists and slam them down, or throw a hard punch, an uppercut or a hammer blow down. A light jab does it once the prompt has waited a second (Options, Controls: Finishers by motion; off: any punch) |
+| **Mash prompts** | When the game shows its tap-fast X (a takedown): punch fast with either fist (short punches count) or pull either trigger fast; each is a tap, with a buzz in that hand. X pressed fast works too |
+| **Web combo** | When a trigger shows on an enemy right after your punch lands, tap that hand's trigger, the hand open, or B: the web attacks of your combos, those you have bought in the skills (without them, a web shot) |
+| **Wrap a dazed enemy** | Hit hard and he falls and lies dazed: a circle runs out over him. Within 4 metres, hold the trigger of an open hand (or B) before it is gone: he is webbed up and out of the fight. Beaten beside a wall, an enemy is often webbed to it: that comes by itself, there is nothing to press |
+| **Strike a fallen enemy** | Three chevrons point down at one who lies near you: look at him and bring a fist down, or both together for a harder blow (Options, Controls: Blows at a fallen enemy) |
+| **Heavy punch** | Hold a fist back at your shoulder for a moment: it buzzes, and a fist in a ring fills on your target. Then punch: worth two, and he is knocked off his feet (Options, Controls: Heavy punch) |
+| **Shields and thick bats** | A fist in a ring on his guard: until it is gone your blows do not hurt him. Each blow wears it down and fills the ring; a counter breaks it at once, and so does a punch followed by two web combos in a row |
+| **Electric batons** | Small short lines before him: while his baton has its current no blow hurts him. Counter him and it is off for 10 seconds, or keep away: it runs out by itself after 12 |
+| **Gunmen** | Get out of the way at the broken circle; punches and webs hurt them as ever. Their guns cannot be taken away |
+| **Air attack** | While you fall or swing, look at an enemy up to 9 metres away: a ring with a dot stands on him. Throw a fist at him, or X, and you fly at him, strike and land before him (Swing style on Physics; Options, Controls: Air attack) |
+| **Open-hand swipe** | In a fight, sweep an open hand sideways through an enemy, fast: a blow like a punch. Options, Controls: Open-hand swipes (Off, when it meets an enemy, any swipe in a fight) |
+| **Swing out of a fight** | Point an open hand at a roof or a wall well past all the enemies and hold its trigger: the long web of a swing, which takes you out of the fight. On your feet, pull that hand toward you to take off. A jumps you out too. Where the game keeps you in a fight (some bosses and missions) the trigger stays the web shot. On or off: Options, Controls: Swing out of a fight |
+| **Target ring** | Shut a fist or hold a trigger half down: a thin ring lies at the feet of the enemy your punch or web goes to (Options, Controls: Target ring) |
+| **Buttons beside the signs** | The button that does the same as the gesture stands beside a sign the first few times, and again after you miss twice, until you have done the move (Options, Controls: Buttons beside the signs: Off, As needed, Always). Options, Comfort: Show hints again starts them anew |
+| **Ready lights on your arms** | On the back of each forearm, from the wrist up: white the web tie, blue the web splat, yellow the shock, green the camouflage, and an orange bar for that hand's own power, red when it is too hot. Whole and lit is ready. They show in a fight, or as you look at your arm (Options, Controls: Ready lights on your arms) |
+| **Fists hit bodies** | Your fist meets the enemy's real body: the blow lands where your fist touches him, and a short jab at someone in reach counts the moment it lands (Options, Controls: Fists hit their bodies) |
+| **Only punches that touch (an option, Off at first)** | With an enemy near, a punch is an attack only when your fist really meets him; a swing past him does nothing. A counter, a finisher and the punch that begins a fight need no touch, X and B stay as they are (Options, Controls: Only punches that touch) |
 | **Spider-Sense** | Click the left stick, short (let go within about half a second; it works while you run or steer a swing too): everything slows down for 5 seconds (left-handed: the right stick). Held longer, or with X, A, B or Y pressed while it is down, that click is the game's, as before: the serums (X, A or B) and, in a mission, the camera (Y) |
 | **Spider-Sense off at once** | Use it again while it runs (the same click, also with the stick pushed as you swing): it ends at once and keeps the seconds you did not use; the next use begins with what is left, and it refills over Spider-Sense rest |
 | **Spider-Sense, your way** | Options, Controls: Slow motion lasts (3 to 30 seconds, or Until you end it: use it again to end it), Spider-Sense rest (how long a whole one takes to come back; ended early, it comes back sooner) and Spider-Sense with (the click; an open hand held still at your temple; or your left thumb on its thumb rest and the right stick pushed up; left-handed, the other way round) |
 | **Feel where it comes from** | The Spider-Sense warning and the blows you take buzz the hand on their side; from behind you, two quick pulses in both |
 | **Hit-stop** | Punch hard: the world freezes for a split second as the blow lands |
+| **Hit reactions** | Hit an enemy: he staggers the way your fist went (a hook to the side, a straight back) |
+| **Hit sparks** | The game's own sparks burst where your fist met him; a hard blow adds its impact flash |
+| **Impact by weight** | A firm blow stops the world for a moment, a hard one longer, a strike circle or counter longest |
+| **Fists stop on bodies** | Your fist stops on the body it meets and eases back to your hand |
 | **Swipe arrows** | When the game puts up a big arrow (lightning, a thing thrown, a blow from one side): sweep a hand the way it points, or lean that way (duck for down), or push the right stick there. Where it asks for ten in a row, go right and left as the arrow turns. The hand that swept ticks, both thump as the game counts it |
 | **Tap circles** | When the game puts up circles to tap (a boss, a car chase): punch toward each with the hand on its side, or pull that hand's trigger. A tap a little early is kept until the circle is ready, and your hand buzzes then; it thumps as the game takes your tap. Two circles at once: both hands |
 | **Pull bars** | When it asks you to pull (two bars): yank each hand back toward you again and again, or pull its trigger again and again. Both bars full: both hands thump as the game takes it |
 | **Shoot bar** | When a marker runs along a bar: pull a trigger, or A, as it is in the blue. Both hands buzz as it comes in, and thump as the game takes the shot |
-| **Boss target** | When the game puts a target sign on a boss: pull a trigger with that hand open, or the right stick's click |
-| **Mash prompts** | Punch fast, or press X fast |
+| **Boss target** | When the game puts a target sign on Electro: pull a trigger, punch, or click the right stick; you stand still a moment for it. On Aleksei: point an open hand at him and pull its trigger, as often as you can (seen from behind: the right stick's click); your other pulls are webs at his men |
+| **Venom's web** | When his web holds you: shake your arms, or push the left stick to and fro, to tear free |
+| **Electro's walk card** | The card that comes with Electro waits for the left stick: a trigger or A goes on too |
+| **Lost to a boss** | The retry screen shows a short card of what works in that fight (Hints on), twice at most |
 | **Use a serum** | Hold the left stick click and press X, A or B (the vials shown on the HUD): the serum comes as you press the button |
 | **Special action** | Right stick click (while the game's circles are up: the right circle) |
+
+## The Flash: his speed and his time
+
+| Action | How |
+| --- | --- |
+| **Super speed on and off** | Click the left stick, short (let go within about half a second; left-handed: the right stick). He has it where the others have the Spider-Sense |
+| **Slow the world** | Click the right stick, short (left-handed: the left stick): everybody and everything slows down, and you do not: you walk, run, jump and strike as fast as ever. Click it again to end it. Not while the game's own sign, circles or arrow asks for that stick |
+| **Your seconds of it** | It lasts 10 seconds; both hands tick two seconds before it is over. End it early and the rest is kept; a click with less than a second back only ticks. A menu holds it (Options, Powers: Flash: how slow the world is, Flash: the slowed world lasts, Flash: rest after it) |
+| **His special action** | Hold the right stick's click a little longer, a third of a second |
+| **The look of his speed** | Nothing to do: lightning round your arms, a crackle under your feet, light going by, the wind; seen from outside, lightning behind you and yourself as you were a moment ago, twice or four times, fading. Your blows carry lightning too, stronger at super speed. The middle of your view stays clear as you run (Options, Powers: Flash: speed effects: Off, Light, Full) |
+
+## The Green Goblin: his glider and his bombs
+
+| Action | How |
+| --- | --- |
+| **Call the glider** | Click the left stick, short (let go within about half a second; left-handed: the right stick): it sweeps in under your feet, on the street, in a jump, in a fall or off a wall. He has it where the others have the Spider-Sense |
+| **Send it off** | Click the left stick again. A click that comes as you push the stick hard over does not count, so you never lose it by accident. A jumps off it |
+| **Fly** | Push the left stick forward and it goes where you look, up and down too. Back is slowly backwards, to the sides it slides. Let go of the stick and it hovers: look round and fight, it does not turn |
+| **Boost** | Push the right stick up and hold it. Left and right still turn you |
+| **Lean** | Lean your body to a side and it curves that way; crouch and it is a little faster (Options, Swinging: Lean to steer the glider) |
+| **Steer by hand (an option, Off at first)** | It flies where your left hand points instead of where you look (Options, Swinging: The glider flies) |
+| **What people make of it** | Most run or cower from the glider over their heads, a few stand their ground; the same with Venom, and with whoever grabs or eats somebody (Options, Controls: People react) |
+| **Bomb from the hand** | He has no webs: pull the trigger of an open hand and a pumpkin bomb flies where that hand points, at the enemy nearest its line, on foot, in a fall and on the glider. One in 1.2 seconds, a little weaker than one you throw with your arm (Options, Powers: Goblin: bombs from the hand) |
+| **Its guns** | On the glider: make a fist (hold the grip) and hold the trigger. They shoot where that hand points |
+| **Ram** | Fly fast at an enemy: its nose takes them along |
+| **Pumpkin bomb** | The bag hangs at your left hip, a little in front of it (the right one with Left-handed on), on foot too. Reach down, close the grip slowly, swing your arm and let go. It goes off on an enemy, or beeps for a second where it lands |
+| **No ability** | Options, Controls: Own ability instead of Spider-Sense, Off: the left stick's click stays the Spider-Sense, and he has no glider |
+
+## Batman: his grapple gun and his cape
+
+| Action | How |
+| --- | --- |
+| **The gun** | Outside a fight, pull the trigger of an open hand: the grapple gun is in that hand. Either hand, or both. Not in a fist, nor in a hand that holds the phone, the mask or somebody |
+| **The hook** | Pull the trigger through: the hook flies where the hand points and bites a wall or a roof. In the air the cable bears you at once; on your feet pull that hand toward you |
+| **Swing and climb** | As with a web (Swinging): the same swing, and hand over hand up the cable |
+| **The pull** | Both triggers together, both hands open (Physics swinging, first person): once a hook holds, the motors haul you straight up the cables for as long as you hold both. At an edge you go up and over it; let go of one earlier and you fly on (Options, Swinging: Yank strength) |
+| **Let go** | Let go of the trigger: you fly on, the hook runs home and the gun is gone |
+| **Take your cape and glide** | First person, in a fall or a jump: both arms out wide at shoulder height and both fists shut (both grips held). Your own cape comes into both hands and bears you. Fists first or arms first is the same (Options, Swinging: Cape glide) |
+| **Fly on it** | One fist lower turns you to that side. Both fists forward: a dive, fast. Both back or raised: slower, up out of a dive, and a soft landing. You drift to where you look; the move stick steers too |
+| **Let go of the cape** | Open a fist, or bring your arms in. A wall, the ground and a fight end it too. From the glide straight to the gun: pull the trigger in that fist and its hook flies. Off the cable again, arms wide and fists shut, you glide on |
+| **In a fight** | He has no webs: that trigger is a blow, as for everybody without webs |
+
+## Characters without webs: hand to hand
+
+| Action | How |
+| --- | --- |
+| **Who they are** | Whoever is no spider: the Green Goblin, Gwen Stacy, Eddie Brock, the police, the guards, the fighters and the people of the city. They run, climb by hand and fight with their body. Spider-People, Venom and Peter Parker keep their webs |
+| **Strike** | Punch. Or tap the trigger of an open hand: a blow at the one that hand points at; far off, you go there. B is a blow as well |
+| **Take hold of somebody** | Close the grip on them within your reach, or keep the trigger down after your strike: that hand takes hold. Swing them and let go to throw them |
+| **Somebody who shoots from afar** | Strike or block toward him as his warning shows: you go to him yourself and hit |
+| **Somebody dazed** | No web wraps him up: strike him down where he lies, or take hold of him and throw him |
+| **Shields and batons** | Counter them, or strike on until the guard is gone |
+| **A web for one step** | Electro's fight, a thing pulled by a line, the car chase, somebody who falls and the game's lesson of swinging cannot be done without a web: you are given one for that step, and told so |
+| **Web catapults** | They take webs: at a launch point A is your jump, as everywhere |
+| **Webs for everybody** | Options, Powers: Webs for those without, On: they swing and web like Spider-Man, at once |
+
+## Practice fights and cheats
+
+| Action | How |
+| --- | --- |
+| **Bring enemies** | VR menu, Spawn: choose who and how many, press Bring them and close the menu. They come six metres before you. Send them away takes them all back |
+| **Fill up your health** | VR menu, Cheats: Fill up my health |
+| **Everything at its strongest** | VR menu, Cheats: Infinite Spidey (powers without a wait, camouflage until you cross your wrists again or strike). An orange dot on the Cheats page's name says a cheat is on |
+
+## People: web them, throw them, eat them
+
+| Action | How |
+| --- | --- |
+| **Web somebody** | Point an open hand at anybody within 22 m (12 m from the air or a wall) and pull its trigger: your web is on them and stays while you hold it. In a fight hold the trigger on and pull that hand back, or close its grip: a quick tap is still a web shot, and held still on a stunned enemy it still webs him up (Options, Controls: Web and throw people) |
+| **Yank them** | Pull that hand back toward you, sharply: they come flying at you, as hard as you pull (Options, Swinging: Yank strength). With the grip closed too, a softer pull is enough |
+| **Swing and throw them** | Move the hand and they swing round on the line. Let go of trigger and grip and they are thrown the way your hand goes: at a wall, at the ground, at each other. An enemy is hurt by what he hits, and so is the enemy he hits |
+| **Pick somebody up (Venom)** | Put a hand on them and close its grip slowly: you have them by that spot. Open it and they are thrown the way your hand goes. A fast fist is still a punch (Options, Controls: Pick people up) |
+| **Bite (Venom)** | Bring who you hold to your mouth, away again, and again. The first bite kills, each one takes a piece and gives you some health back, and after three to five nothing is left. The comic splash is Options, Controls: Blood |
+| **Draw your pistol (officers)** | As a police officer or the Oscorp guard it hangs on your right thigh, a little in front of the hip (the left one with Left-handed on). Reach down to it with either hand and close the grip slowly. Behind the hip is still the phone (Options, Controls: Officers carry a pistol) |
+| **Fire it** | The trigger, one shot a pull, where your hand points. Hold it with both hands and it kicks half as much. The other hand still shoots webs (Options, Controls: Pistol aim help) |
+| **Load it** | Fifteen shots, then it clicks: flick your wrist and it is loaded, or wait a moment |
+| **Put it away** | Open the grip at your thigh, or anywhere: it goes home by itself |
+| **Who you cannot take** | Bosses, hostages, people of the story and those a mission keeps for itself: a small tick in the hand and they stay where they are |
+
+## Powers and special moves
+
+| Action | How |
+| --- | --- |
+| **Tie somebody up** | In a fight: pull one hand's trigger at an enemy and keep it held, then the other hand's at the same one within a second. Both webs wind round him and he is out of the fight. Ready again after 8 seconds; a boss tears free at once (Options, Powers: Powers and special moves) |
+| **Web a whole group** | In a fight: hold both open hands together and out before you, and pull both triggers at once. The web bursts on the enemy you point at and everybody within 3 m of him is webbed over for a moment. Ready again after 4 seconds, a small tick in both hands. Apart, or one after the other, they are web shots as ever |
+| **Zip strike** | Zip at an enemy with your web, and throw a punch as you fly in: with all that speed behind it, it hits like four. Outside a fight, once for each zip, up to 1.4 seconds after it (Options, Powers: Powers and special moves) |
+| **Super jump** | On your feet, outside a fight: bend your knees, both open hands low by your thighs for a moment, then throw both arms up: you go up about as high as a house. Seated: hands in your lap, and throw them up a little faster (Options, Powers: Powers and special moves) |
+| **Shock (Miles)** | In a fight: hold a fist back by your shoulder, still, for most of a second. It crackles and buzzes harder, and a last jolt says it is full. Your next punch within a second carries the shock: it jumps from the one you hit to three more near him, never through a wall. Ready again after 5 seconds (Options, Powers: Powers and special moves) |
+| **Camouflage (Miles)** | Cross your wrists on your chest, hands open, and hold them still a moment: for 6 seconds you are half see-through and your enemies do not know where you are. Hitting somebody, shooting a web at him or crossing your wrists again ends it; three ticks tell its last second. Bosses still see you. 15 seconds from one to the next (Options, Powers: Powers and special moves) |
+| **Tendrils (Venom)** | Nothing to do: every web you swing or pull on is a living tendril, black, wound round itself, that grips your wrist (Options, Powers: Powers and special moves) |
+| **Punch a car (Venom)** | Make a fist and hit a car, standing or driving by, as hard as you would hit a thug: its metal gives way with a crash, and the enemies beside it are thrown over (once in 4 seconds). The car drives on, dented for a while (Options, Powers: Powers and special moves) |
+| **Air dash (Spider-Gwen)** | In the air, no web out: throw one fist and you shoot off that way, twice before you touch ground, a wall or a web again. Fly into an enemy and you kick him over and spring off him. In first person with Swing style on Physics, outside a fight and not while you glide (Options, Powers: Powers and special moves) |
+| **Talons (Spider-Man 2099)** | In a fight: rake an open hand across or down an enemy in reach, no trigger, no grip: your talons slash him. Each hand again after 0.7 seconds (Options, Powers: Powers and special moves) |
+| **Heavy blows (Symbiote)** | Nothing to learn: a hard punch that lands knocks him off his feet, about once a second. Never a boss (Options, Powers: Powers and special moves) |
+| **More webs at once (Six Arms)** | In a fight each web shot takes two more webs along, out of your sides, to the next enemies before you. After that a shot is a single one for a second and a half (Options, Powers: Powers and special moves) |
+| **Give yourself any power** | Options, Powers: every character can have every power. Character's own is what that character has; On gives it to whoever you play, Off takes it away. Power of the right hand and of the left hand choose what each hand sends out |
+| **A hand's own power** | Close that hand and pull its trigger: it goes where the hand points. An open hand still shoots webs. The repulsor, the rockets and the magic rings go on while you hold the trigger; the beam, the lightning, the fire and the ice stream until the hand is too hot (a tick tells it), and it cools by itself (Options, Powers: Power of the right hand, Power of the left hand) |
+| **Energy ball** | Close the hand and hold its trigger: a ball grows in your palm for a second. Let go and it flies, the bigger the harder (Options, Powers: Energy ball) |
+| **Throwing disc** | Close the hand and hold its trigger: the shield is in your hand. Swing your arm and let go: it flies from one enemy to the next, three at most, and comes back to that hand (Options, Powers: Throwing disc) |
+| **Flight** | In the air, hold both closed fists out ahead of you or up for a moment: you fly where they point, the farther out the faster. Hands free: push the left stick and you go where you look. A, or both open hands low for half a second, and you drop (Options, Powers: Flight) |
+| **Super speed** | Sprint as ever, the left stick pushed all the way: you run far faster, and are up to speed at once (Options, Powers: Super speed) |
+| **Stretching arms** | In a fight: throw a punch at an enemy up to 5 metres away and your arm stretches out to him. Nearer than that your own fist lands (Options, Powers: Stretching arms) |
+| **Shield** | Hold one forearm across before your chest, fist closed: a shield is on it, and blows and shots from the front do nothing. It holds six, one after the other, and mends by itself (Options, Powers: Shield) |
+| **Thunderclap** | Both open hands well apart, then clap them together hard before you: everybody there is thrown back. Walkers are only frightened (Options, Powers: Thunderclap) |
+| **Reel them in (Venom)** | Keep the trigger held with your web on somebody: after a moment it draws them in by itself, to just before you. In a fight it takes half a second longer (Options, Powers: Reel them in) |
+| **Comic effects** | Nothing to do: flat tones and deep ink on your own body, a burst where a blow lands, streaks behind a fast fist. For Miles as it comes; Options, Powers: Comic effects gives them to everyone, or to nobody |
+
+## Your mask (Immersive mask)
+
+| Action | How |
+| --- | --- |
+| **Wear the mask** | Options, View: Immersive mask (Off until you choose it): you look out through the eyes of the mask you wear, each suit's and each masked character's own, its fabric and lens shape around your view, lit by the world. First person |
+| **Who has a mask** | Every suit of Spider-Man; Miles Masked, Miles Hoodie, Spider-Gwen, No Way Home, Black and Gold, Symbiote and Spider-Man 2099. Nothing to take off: Venom, the Green Goblin, Multiverse Six Arms and everybody with a bare face. The option stays On for the next one who has a mask, and the VR menu says so under it |
+| **Realistic lenses** | Options, View: Realistic lenses, under Immersive mask (it needs Immersive mask On): the lenses are a fine see-through mesh, as a real suit's, in your mask's own lens shape and colour. Off: clear, glossy lenses. The Bag-Man suit has open eye holes and no lens |
+| **See the world without the mask's view** | Options, View: See through the mask, under Immersive mask (it needs Immersive mask On). Off: nothing of the mask is before your eyes while you wear it; taking it off, holding it, dropping it and putting it on stay the same |
+| **Take the mask off** | Hold the grip at the bottom of your chin (or on your face) and pull up: it comes off into that hand and hangs there like cloth. Take it with the other hand too, turn it, look inside. With a character's mask off, the selfie, the view from behind and cutscenes show the face under it: Miles, Gwen or Peter. Not during a fight |
+| **Put the mask on** | Bring it up to your face, in one hand or both, and pull down till you feel it sit |
+| **Drop the mask** | Let go of the grip: it falls, lands and fades away. It falls out of your hand when a fight begins |
+| **Mask on again** | With no mask in your hand, hold the grip at the top of your head and pull down |
+| **Another suit or character** | Choose one and its own mask is on your face. The mask you held, dropped or took off goes with the old suit |
 
 ## Menus and the phone
 
@@ -115,24 +270,50 @@ Hands: **the grip alone is always a fist**; an open hand is the grip let go. Ges
 | **A skill you do not have** | Where the game shows a skill's button (a car or a light too heavy for you yet): A opens your skills |
 | **Next and previous mail** | Push the right stick to the right or to the left (or point at the arrows) |
 | **The phone** | Reach behind your hip and hold the grip: it comes out upright in that hand. Let go of the grip, or hold it behind your hip a moment, to put it away |
-| **Phone apps** | Game (the game's own menu, over the phone), Music, Status, Camera, Photos, Controls, Hints, Settings, VR menu |
+| **Phone apps** | Game (the game's own menu, over the phone), Music, Status, Camera, Photos, Map, Characters, Controls, Hints, Settings, VR menu |
 | **Use the phone** | Tap its glass with your other hand's pointing finger: your fingertip stops on the glass and taps where it touches, a light buzz as it does (a curled finger or a fist does not tap; slide the finger to drag); or point from further off and pull the trigger; the holding hand's stick moves and scrolls, A opens, B goes back |
 | **The phone while swinging** | Take it with your free hand: the web you hold stays, and its trigger is still the web's |
+| **Phone to the other hand** | Lay your free hand's palm on the phone and close the grip: that hand has it now, on the same page (Options, View: Phone from hand to hand) |
+| **Walk with the phone out** | Click the stick of the hand that holds the phone, that stick alone: it walks (or turns) again, and the phone says so at its top. Click it once more for the phone's pages. Both sticks clicked still recentre |
+| **Phone by two squeezes** | Off until you turn it on (Options, View): squeeze the grip twice quickly and hold the second one, standing or walking: the phone is in that hand |
+| **Phone at your belt** | Off until you turn it on (Options, View): a slow grip at your belt, before you, takes it out |
+| **Characters (phone)** | Tap somebody and you are them at once. The arrows at the top change the group; the stick chooses, A takes. Somebody with a suit of their own has a button for it at the bottom |
+| **Camera timer (phone)** | Tap the clock at the picture's top right: off, 3 or 10 seconds. The shutter starts it, the shutter again stops it. With the stick: left and right choose a button, A presses it; 4 seconds later A is the shutter again |
 | **Camera** | The round button, or A, takes a photo for the headset's gallery (Pictures/TASM2 VR); Photos shows them. The flip button beside it (two arrows) turns to the selfie lens and back: tap it, or point at it and pull the trigger (first person; you see yourself live, as smooth as the back lens: with Live selfie camera off, stand still to see yourself). The holding hand's stick: up and down zoom (the back lens) |
+| **Map (phone)** | Drag the map with your other hand's finger (a flick runs on). The slider on its right side zooms: up for closer, down for the whole city. The holding hand's stick: up and down zoom, left and right choose Me or Crime, A that one. Me centres it on you and follows you; Crime centres it on the newest crime |
+| **Photos (phone)** | Tap a picture to see it large; swipe (or the stick left and right) for the next. The trash can top right deletes it: tap it, then Delete or Cancel (the stick left and right chooses, A that one, B is Cancel) |
+| **Crime alerts** | A soft double buzz in your phone hand: the game started a crime near you. Take the phone out and tap the alert's card on Home (or the Map's Crime) for the map on its place. The tap also marks the way: a red mark on your wrist map's rim points to the crime (third person: the game's arrow too) till you are there or it is over |
+| **Achievements (phone)** | All the game's achievements: the three nearest first, then each kind under its own sign. Tap a sign, or the holding hand's stick left and right; drag the list, or the stick up and down. A new one shows as a card once the fight or the scene is over (Options, View: Achievement cards): take the phone out and tap the card on Home to see it |
 | **The game's menu on the phone** | It stands over the phone; Close it on the phone's glass, or B |
 | **Your music** | The launcher's Music page: Add songs picks them straight from your files (several at once), Remove takes one off. They play in the phone's Music app (shuffle, repeat, volume), and so do songs in the headset's Music/TASM2 Quest VR folder |
+| **Save slots** | The launcher's Play page, Game saves: Play starts the game in a slot (the one marked "in use" is the game's own saves), New slot starts a new story, Copy duplicates one, Delete removes one (press Delete again in the question; never the slot in use). Every slot is copied to Download/TASM2 Quest VR by itself; after a fresh install, Find my saves puts them back |
+| **Move through a song** | In the phone's Music app, touch the song's bar with your other hand's finger and slide along it (a soft tick each tenth of the song); let go to play on from there. A tap on the bar jumps straight there. |
 | **Back** | B |
 | **Confirm, next dialogue** | A |
 | **Every control and every hint, in the headset** | The VR menu (hold Menu): its All controls and Hints pages. The game's own tutorial cards show the Quest buttons and the VR way: no hint pops up over one, and the hints that would repeat a card are on the Hints page only |
 | **Before play (title, main menu)** | A big screen ahead: point and pull the trigger |
+| **VR menu: change page** | Either grip, or point at a tab and pull the trigger |
+| **VR menu: a list (characters, suits)** | A or the trigger opens it, the stick chooses, the grips jump to the next group, B goes back |
+| **Change your suit** | VR menu, Characters and suits, Suit: any suit, bought or not. It goes on when you stand free |
+| **Too tall, too small, off centre** | VR menu, Height and view: Recentre now, This is my height, Measure me, and how far the camera stands in third person |
+| **Time of day** | VR menu, City, Time of day |
+| **Picture mods on or off** | VR menu, Mods (add and remove them in the launcher: Options, Mods) |
+| **Hands that point too high or too low** | VR menu, Controls: Hand angle. Look at your hands while you change it |
+| **Colours of the arrows and circles in a fight** | They follow your character. Your own: VR menu, Controls: Fight colours by character Off, then Arrow colour and Circle colour |
 
 ## Any time
 
 | Action | How |
 | --- | --- |
+| **Greet people** | Raise an open hand to people in front of you: they greet you. When one waves, touch their raised hand: a high five |
 | **First person / third person / big screen** | The VR menu (Menu button) |
+| **Mark this moment** | Something felt or looked wrong? Hold Menu and press A: two ticks, and the log keeps the moment with what both eyes saw (works in a fight too). The VR menu's Support page has a button for it. Afterwards send the one zip "send this" from Download/TASM2 Quest VR |
 | **Recentre** | Click both sticks together (or the headset's own recentre) |
 | **Feel the game (first person)** | A pay phone ringing for you trills in the hand you take your phone with; a quick-time event won is a firm tick, lost a double buzz; the alarm or a mission failed a long buzz; a blast near you a jolt in the hand on its side (Options, Hands and haptics: Game events) |
+| **Low health heartbeat** | Felt in both hands while your health is low, faster as it falls (VR options, Hands and haptics: Low health heartbeat) |
 | **Left-handed** | Options: swaps the sticks and buttons (the phone comes out in whichever hand takes it) |
 | **See far (people and cars from a rooftop)** | Options, Game: Max render distance (changes at once in the headset) |
 | **Faster game code** | Options, Performance: the game's HUD and menus find their pieces through the port's faster search, exactly the same results, fights hitch less (on by default; changes at once in the headset) |
+| **Keep the game's shaders** | Options, Performance: shaders made once are kept, so loads are shorter and new streets and people hitch less from the second start on (on by default; changes at once in the headset) |
+| **Far people's movement** | Options, Game: Smooth (default) moves people far away at the full rate; Game's own and Thinned are 1.0.0's (changes at once in the headset) |
+| **The picture on Quest 3 and 3S** | Options, Performance: Edge margin, Texture sharpness, Headset smoothing and Foveation off when there is room are set by your headset (Auto): a sharper picture at the same frame rate; each can be changed at once in the headset |

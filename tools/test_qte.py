@@ -22,13 +22,13 @@ def wiring():
         bad.append("tasm2vr.cpp does not give the motion the tap circles (in.taps from hud_taps)")
     if "in.qte = " not in tasm2vr or "hud_qte()" not in tasm2vr:
         bad.append("tasm2vr.cpp does not give the motion the swipe arrow (in.qte from hud_qte)")
-    if len(re.findall(r"&& !taps_up\)", tasm2vr)) != 2:
+    if len(re.findall(r"&& !taps_up(?:\)| &&\n)", tasm2vr)) != 2:
         bad.append("tasm2vr.cpp: the pointer is not off on both of its paths while a tap widget is up")
     # L1 only for a circle or bar; R1 the right stick's click otherwise, as in 0.6.5
-    if not re.search(r"out\.value\[11\] = taps\.up \? \(taps\.press\[0\] \? 1\.0 : 0\.0\)", motion):
+    if not re.search(r"out\.value\[11\] = \(taps\.up && taps\.press\[0\]\) \|\|\s*\(!taps_only && \(\(point && m_point_code == 11\)", motion):
         bad.append("motion.cpp: L1 (code 11) is not the left circle's alone while one is up")
-    if not re.search(r"out\.value\[12\] = r1_taps \? \(taps\.press\[1\] \? 1\.0 : 0\.0\)\s*: \(point && m_point_code == 12\)", motion) \
-            or "const bool point = click[1] || m_point.on(now);" not in motion:
+    if not re.search(r"out\.value\[12\] = \(r1_taps && taps\.press\[1\]\) \|\|\s*\(!\(r1_taps && taps_only\) && \(\(point && m_point_code == 12\)", motion) \
+            or "const bool point = (click[1] && !(boss_all && now < m_boss_ask)) || m_point.on(now);" not in motion:
         bad.append("motion.cpp: R1 (code 12) is not the right circle's while one is up and the stick's click otherwise")
     # the reader writes nothing of the game's (no store through a guest pointer in hud_taps / hud_qte)
     block = re.search(r"QteSeen hud_qte\(\) \{.*?\nGameEvents take_game_events", events, re.S)

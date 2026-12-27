@@ -10,6 +10,7 @@
 #include <functional>
 #include <string>
 
+#include "vr/engage.h"
 #include "vr/motion.h"
 
 namespace tvr {
@@ -29,6 +30,7 @@ namespace {
 
 float kDt = 1.0f / 72.0f;                       // run()'s frame
 std::function<void(MotionInput&)> g_tweak;      // what else the game says this frame
+std::function<void(const PadOut&)> g_game;      // 1.0.1 (item 39): the game's own steps reading the pad, after each frame
 bool g_left_click = false, g_right_click = false;
 int g_failed = 0;
 bool g_b_button = false;  // the B button held in run()'s frames
@@ -49,6 +51,7 @@ struct Result {
     int thwips[2] = {0, 0};
     int counters[2] = {0, 0};
     int dodges = 0;
+    int kept[3] = {0, 0, 0};  // 1.0.1 frames of a lean that was no dodge, by why (MotionEvents.lean_kept: 1, 2)
     int x_frames = 0, y_frames = 0, b_frames = 0;
     int l2_frames = 0, r1_frames = 0, r2_frames = 0, x_presses = 0;
     bool x_was = false;
@@ -74,6 +77,7 @@ struct Result {
     int aim_frames[2][3] = {};          // frames each hand had a line of each kind
     int punch_aim_before_x[2] = {0, 0}; // frames with a punch line before the game's X was first pressed
     AimLine last_aim[2];                // the last line each hand had
+    int mash_taps = 0;                  // 1.0.1 (item 39): taps given to the game's tap-fast mash (MotionEvents.mash_tap)
 };
 
 const quest::Pose kStillHead{Vec3{0, 1.6f, 0}, quest::Quat{0, 0, 0, 1}};
@@ -114,6 +118,10 @@ Result run(Motion& m, int frames, const std::function<HandPose(double, int)>& at
         if (g_tweak) g_tweak(in);
         PadOut out;
         const MotionEvents ev = m.update(in, out);
+        if (g_game) g_game(out);
+#ifndef MASH_ON_BASE
+        r.mash_taps += (ev.mash_tap[0] ? 1 : 0) + (ev.mash_tap[1] ? 1 : 0);
+#endif
         if (out.value[15] > 0) x_seen = true;
         for (int h = 0; h < 2; h++) {
             if (ev.punched[h]) {
@@ -135,6 +143,9 @@ Result run(Motion& m, int frames, const std::function<HandPose(double, int)>& at
             }
         }
         if (ev.dodged) r.dodges++;
+#ifndef MASH_ON_BASE
+        if (ev.lean_kept > 0 && ev.lean_kept < 3) r.kept[ev.lean_kept]++;
+#endif
         if (ev.flip > 0 && ev.flip < 8) {
             r.flips[ev.flip]++;
             if (r.first_flip_at < 0) r.first_flip_at = f * kDt;
@@ -960,6 +971,23 @@ int main(int argc, char** argv) {
         run(m, 36, still, true, clock);
         Result lean = run(m, 72, still, true, clock, leaning);
         expect(lean.dodges == 1 && lean.y_frames >= 5, "a quick lean to the side: a dodge (Y)", lean);
+        // 1.0.1 (rev_move, item 59): why a lean was no dodge, for the log alone: none of those above; 2 as it comes with a
+        // blow, 1 as the body comes back from it, and still no dodge
+        expect(calm.kept[1] + calm.kept[2] + lean.kept[1] + lean.kept[2] == 0, "... neither told as a lean kept back", lean);
+        for (int back = 0; back < 2; back++) {
+            Motion m3;
+            m3.configure(s);
+            run(m3, 36, still, true, clock);
+            Result r = run(m3, 72, [&](double t, int h) {
+                return h == 1 ? fist(ease(Vec3{0.15f, 1.45f, -0.15f}, Vec3{0.15f, 1.45f, -0.65f}, t, 0.1, 0.14)) : fist(kRestL);
+            }, true, clock, [&](double t) {
+                const Vec3 out = ease(Vec3{0, 1.6f, 0}, Vec3{0.25f, 1.6f, 0}, t, 0.20, back ? 0.30 : 0.15);
+                return quest::Pose{back && t > 0.51 ? ease(Vec3{0.25f, 1.6f, 0}, Vec3{0, 1.6f, 0}, t, 0.52, 0.30) : out,
+                                   quest::Quat{0, 0, 0, 1}};
+            });
+            expect(r.punches[1] == 1 && r.dodges == 0 && (back ? r.kept[1] > 0 : r.kept[2] > 0 && r.kept[1] == 0),
+                   back ? "the body coming back from a punch: no dodge, told so" : "a lean with a punch: no dodge, told so", r);
+        }
         Motion m2;
         m2.configure(s);
         run(m2, 72, still, false, clock, [&](double) { return head_about_neck(kNeck, 0.0f); });
@@ -2410,6 +2438,307 @@ int main(int argc, char** argv) {
             return h == 1 ? fist(ease(Vec3{0.15f, 1.45f, -0.15f}, Vec3{0.15f, 1.45f, -0.65f}, t, 0.1, 0.14)) : fist(kRestL);
         }, false, clock);
         expect(ok.punches[1] == 1, "0.6.9: ... and a jab after it: one punch", ok);
+    }
+    // 1.0.1 (item 40, vr/engage.h; the owner: "whenever the B prompt shows up, if you do a punch ... engage in combat", "shooting
+    // a web toward the enemies should start the combat"): the game's engage prompt (HUD button 10) as the game has it: up
+    // with enemies near till the fight is on, pressed by the pad's B, the fight on as a tap of it is let go (0x32c8a0)
+    {
+        struct Prompt {
+            bool up = true, starts = true, down = false, fight = false;
+            int began = 0, taps = 0;
+            double began_at = -1;
+        } p;
+        const std::vector<Vec3> thugs{{0.6f, 1.2f, -9.0f}, {-2.0f, 1.2f, -11.0f}};
+        bool air = false;
+        g_tweak = [&](MotionInput& in) {
+            in.in_air = air;
+            in.fighting = p.fight;
+            in.engage = p.up && !p.fight;
+            for (int h = 0; h < 2; h++) {
+                in.engage_at[h] = in.engage && engage::toward(in.fi->hand_aim[h].position, quest::rotate(in.fi->hand_aim[h].orientation, Vec3{0, 0, -1}),
+                                                              thugs.data(), static_cast<int>(thugs.size()));
+            }
+        };
+        // (one run a frame at a time, so that the game sees B between)
+        auto play = [&](Motion& m, int frames, const std::function<HandPose(double, int)>& at) {
+            Result sum;
+            for (int f = 0; f < frames; f++) {
+                const double t0 = f * kDt;
+                const Result r = run(m, 1, [&](double t, int h) { return at(t0 + t, h); }, p.fight, clock);
+                for (int h = 0; h < 2; h++) {
+                    sum.punches[h] += r.punches[h], sum.thwips[h] += r.thwips[h], sum.shots[h] += r.shots[h], sum.let_go[h] += r.let_go[h];
+                }
+                sum.b_frames += r.b_frames, sum.r2_frames += r.r2_frames, sum.x_frames += r.x_frames;
+                const bool b = r.b_frames > 0;
+                if (p.down && !b && p.up && !p.fight) {
+                    p.taps++;
+                    if (p.starts) p.fight = true, p.began++, p.began_at = t0;
+                }
+                p.down = b;
+            }
+            return sum;
+        };
+        auto fresh = [&](Motion& m) {
+            m.configure(s);
+            p = {};
+            air = false;
+            play(m, 36, [](double, int h) { return open(h == 0 ? kRestL : kRest); });
+        };
+        auto jab = [](Vec3 from, Vec3 to) {
+            return [from, to](double t, int h) { return h == 1 ? fist(ease(from, to, t, 0.1, 0.14)) : open(kRestL); };
+        };
+        auto pull = [](float up, float side, bool closed) {  // the right hand out, turned `up` and `side`, its trigger from 0.1 to 0.5 s
+            return [=](double t, int h) {
+                if (h == 0) return open(kRestL);
+                HandPose a = t > 0.1 && t < 0.5 ? shot(Vec3{0.15f, 1.35f, -0.45f}) : open(Vec3{0.15f, 1.35f, -0.45f});
+                if (closed) a.grip = 1.0f;
+                const Vec3 d{std::sin(side) * std::cos(up), std::sin(up), -std::cos(side) * std::cos(up)};
+                const float w = 1 + -d.z;  // (the turn from -z to d)
+                const float n = std::sqrt(d.y * d.y + d.x * d.x + w * w);
+                a.aim = quest::Quat{d.y / n, -d.x / n, 0, w / n};
+                return a;
+            };
+        };
+        const Vec3 in_at{0.15f, 1.40f, -0.15f}, out_at{0.15f, 1.45f, -0.62f};
+        {
+            Motion m;
+            fresh(m);
+            Result r = play(m, 72, jab(in_at, out_at));
+            expect(p.began == 1 && p.began_at < 0.45, "1.0.1 engage: a jab at the game's prompt starts the fight, at once", r);
+        }
+        {
+            Motion m;
+            fresh(m);
+            Result r = play(m, 72, jab(Vec3{-0.10f, 1.35f, -0.30f}, Vec3{0.45f, 1.40f, -0.30f}));
+            expect(p.began == 1, "1.0.1 engage: a punch that goes to the side does too (\"or just a punch\")", r);
+        }
+        {
+            Motion m;
+            fresh(m);
+            p.up = false;
+            Result r = play(m, 72, jab(in_at, out_at));
+            Result w = play(m, 72, pull(0.0f, 0.0f, false));
+            expect(r.punches[1] == 1 && r.b_frames == 0 && w.b_frames == 0 &&
+                       (s.swing_style == 1 ? w.r2_frames > 0 : w.shots[1] == 1),
+                   "1.0.1 engage: no prompt: a punch and a web press no B, the web is the web as ever", w);
+        }
+        {
+            Motion m;
+            fresh(m);
+            Result r = play(m, 72, pull(0.05f, 0.1f, false));
+            expect(p.began == 1 && r.r2_frames == 0 && (s.swing_style == 1 ? r.thwips[1] == 1 : r.shots[1] == 1 && r.let_go[1] == 1),
+                   "1.0.1 engage: a web toward the enemies starts the fight (Physics: the web flies and is let go by it)", r);
+        }
+        {
+            Motion m;
+            fresh(m);
+            Result r = play(m, 72, pull(0.75f, 0.0f, false));
+            Result side = play(m, 72, pull(0.05f, 1.5f, false));
+            expect(p.began == 0 && r.b_frames == 0 && side.b_frames == 0 &&
+                       (s.swing_style == 1 ? r.r2_frames > 0 : r.shots[1] == 1 && side.shots[1] == 1),
+                   "1.0.1 engage: a web to a roof over them, or away from them, is the web as ever, no fight", r);
+        }
+        {
+            Motion m;
+            fresh(m);
+            Result r = play(m, 72, pull(0.0f, 0.0f, true));
+            expect(p.began == 0 && r.b_frames == 0 && r.shots[1] == 0, "1.0.1 engage: a fist's trigger shoots nothing and starts nothing", r);
+        }
+        {
+            Motion m;
+            fresh(m);
+            air = true;
+            play(m, 10, [](double, int h) { return open(h == 0 ? kRestL : kRest); });
+            Result r = play(m, 72, pull(0.0f, 0.0f, false));
+            expect(p.began == 0 && r.b_frames == 0 && (s.swing_style == 1 || r.shots[1] == 1),
+                   "1.0.1 engage: in the air nothing of this: his webs are the swing's", r);
+        }
+        {
+            Motion m;
+            fresh(m);
+            p.starts = false;  // (the game starts nothing for it: the prompt stays)
+            Result r = play(m, 72, jab(in_at, out_at));
+            const int first = p.taps;
+            p.starts = true;
+            r = play(m, 72, jab(in_at, out_at));
+            expect(first == 1 && p.taps == 2 && p.began == 1, "1.0.1 engage: the prompt still up: the next punch asks again", r);
+        }
+        {
+            Motion m;
+            fresh(m);
+            g_b_button = true;
+            play(m, 8, [](double, int h) { return open(h == 0 ? kRestL : kRest); });
+            g_b_button = false;
+            Result r = play(m, 8, [](double, int h) { return open(h == 0 ? kRestL : kRest); });
+            expect(p.began == 1, "1.0.1 engage: the B button itself, as ever", r);
+        }
+        // the rule of "toward": the enemies' places, and without them level and ahead
+        {
+            auto way = [](double up, double side) {
+                return Vec3{static_cast<float>(std::sin(side) * std::cos(up)), static_cast<float>(std::sin(up)),
+                            static_cast<float>(-std::cos(side) * std::cos(up))};
+            };
+            const Vec3 hand{0.15f, 1.35f, -0.45f}, near[1] = {{0.2f, 1.1f, -1.8f}}, roof[1] = {{0.0f, 9.0f, -8.0f}};
+            const bool ok = engage::toward(hand, way(0, 0), thugs.data(), 2) && engage::toward(hand, way(-0.3, 0.4), thugs.data(), 2) &&
+                            !engage::toward(hand, way(0.6, 0), thugs.data(), 2) && !engage::toward(hand, way(0, 1.4), thugs.data(), 2) &&
+                            !engage::toward(hand, way(0, 3.1), thugs.data(), 2) && engage::toward(hand, way(0.2, 0.5), near, 1) &&
+                            !engage::toward(hand, way(1.3, 0), near, 1) && engage::toward(hand, way(0.8, 0), roof, 1) &&
+                            !engage::toward(hand, way(0, 0), thugs.data(), 0) && engage::level_ahead(way(0, 0), Vec3{0, 0, -1}) &&
+                            !engage::level_ahead(way(0.6, 0), Vec3{0, 0, -1}) && !engage::level_ahead(way(0, 2.0), Vec3{0, 0, -1});
+            expect(ok, "1.0.1 engage: which lines go toward the enemies", Result{});
+        }
+        g_tweak = nullptr;
+    }
+    // ---- 1.0.1 (item 39, the owner: the first fight's takedown mash "must work properly by punching in VR"). The game's tap-
+    // fast mash (FINISHMOVETAP, X_icon_TapFast; log (23) l.1432: up 2.34 s) fills its gauge by 30 a press of X (0x55af68: 100 =
+    // done, so 4 presses). The game here steps at 24 fps with hitches (the 3S player's log (23): fps 24) and reads X at each
+    // step: a press it sees = X down at a step after a step that saw it up.
+    {
+        struct Game {
+            long steps = 0;
+            double next = 0, clock = 0;
+            int k = 0, seen = 0;
+            bool was = false;
+        };
+        static const double kSteps[] = {0.042, 0.042, 0.070, 0.042, 0.055, 0.042, 0.065};  // its step times (s)
+        const auto with_game = [&](Game& g, bool up) {
+            g_tweak = [&g, up](MotionInput& in) {
+                in.combat = true;
+#ifndef MASH_ON_BASE
+                in.tap_fast = up;
+                in.game_steps = g.steps;
+#else
+                (void)up;
+#endif
+            };
+            g_game = [&g](const PadOut& out) {
+                g.clock += kDt;
+                while (g.clock >= g.next) {
+                    g.steps++;
+                    g.next += kSteps[g.k++ % 7];
+                    const bool x = out.value[15] > 0;
+                    if (x && !g.was) g.seen++;
+                    g.was = x;
+                }
+            };
+        };
+        // a wrist mash: both fists in turn, 10 cm strokes ahead of the chest (peak 2.1 m/s), 4 a second each = 8 in all
+        const auto wrist = [](double t, int h) {
+            const double period = 0.25, ph = std::fmod(t + 10 - (h == 0 ? 0.0 : 0.125), period);
+            const float x = h == 0 ? -0.15f : 0.15f;
+            const Vec3 a{x, 1.35f, -0.25f}, b{x, 1.35f, -0.35f};
+            return fist(ph < 0.07 ? ease(a, b, ph, 0.0, 0.07) : ease(b, a, ph, 0.10, 0.08));
+        };
+        {
+            Motion m;
+            m.configure(s);
+            run(m, 36, still, true, clock);
+            Game g;
+            with_game(g, true);
+            const Result r = run(m, 166, wrist, true, clock);  // 2.3 s
+            const bool ok = g.seen >= 6 && g.seen == r.x_presses && r.mash_taps >= 16 && r.punches[0] + r.punches[1] == 0;
+            std::printf("%s 1.0.1: the takedown's mash up 2.3 s, a wrist mash of both fists (8 strokes a second), the game at 24 fps "
+                        "with hitches: %d taps given, %d presses of X, %d the game saw (4 fill its gauge), %d blows\n",
+                        ok ? "PASS" : "FAIL", r.mash_taps, r.x_presses, g.seen, r.punches[0] + r.punches[1]);
+            if (!ok) g_failed++;
+        }
+        {   // the triggers: either one pulled fast, in turn (8 a second in all), the hands still
+            Motion m;
+            m.configure(s);
+            run(m, 36, still, true, clock);
+            Game g;
+            with_game(g, true);
+            const Result r = run(m, 166, [](double t, int h) {
+                const double ph = std::fmod(t + 10 - (h == 0 ? 0.0 : 0.125), 0.25);
+                HandPose p = open(h == 0 ? kRestL : kRest);
+                p.trigger = ph < 0.08 ? 1.0f : 0.0f;
+                p.finger = true;
+                return p;
+            }, true, clock);
+            const bool ok = g.seen >= 6 && g.seen == r.x_presses && r.mash_taps >= 16 && r.shots[0] + r.shots[1] == 0;
+            std::printf("%s 1.0.1: ... the triggers pulled in turn (8 a second): %d taps given, %d presses of X, %d the game saw, "
+                        "%d web shots\n", ok ? "PASS" : "FAIL", r.mash_taps, r.x_presses, g.seen, r.shots[0] + r.shots[1]);
+            if (!ok) g_failed++;
+        }
+#ifndef MASH_ON_BASE
+        {   // the game stalled (no step for 0.3 s): X stays down until it has stepped (kMashMost 0.25 s at most), none lost
+            Motion m;
+            m.configure(s);
+            run(m, 36, still, true, clock);
+            Game g;
+            with_game(g, true);
+            g.next = 0.40;  // its first step at 0.40 s
+            const Result r = run(m, 72, wrist, true, clock);
+            const bool ok = r.mash_taps >= 4 && g.seen >= 2;
+            std::printf("%s 1.0.1: ... the game stalled 0.4 s: %d taps given, %d presses seen once it stepped again\n",
+                        ok ? "PASS" : "FAIL", r.mash_taps, g.seen);
+            if (!ok) g_failed++;
+        }
+        {   // the mash over with taps still waiting: no X after it (no stray attack); the finisher's A prompt with it: X, not A
+            Motion m;
+            m.configure(s);
+            run(m, 36, still, true, clock);
+            Game g;
+            with_game(g, true);
+            g_tweak = [&g](MotionInput& in) {
+                in.combat = true;
+                in.tap_fast = true;
+                in.game_steps = g.steps / 4;  // (a slow game: taps wait)
+                in.finisher_prompt = true;
+            };
+            const Result r = run(m, 36, wrist, true, clock);
+            with_game(g, false);
+            const Result after = run(m, 36, still, true, clock);
+            const bool ok = r.mash_taps >= 3 && r.x_frames > 0 && r.a_frames == 0 && after.x_frames <= 1 &&
+                            after.punches[0] + after.punches[1] == 0;
+            std::printf("%s 1.0.1: ... with the finisher's A prompt too: X frames %d, A frames %d; the mash over with taps "
+                        "waiting: X frames after it %d\n", ok ? "PASS" : "FAIL", r.x_frames, r.a_frames, after.x_frames);
+            if (!ok) g_failed++;
+        }
+#endif
+        {   // not up: the same wrist mash in a fight is no blow at all (short strokes), as ever: never spammy
+            Motion m;
+            m.configure(s);
+            run(m, 36, still, true, clock);
+            Game g;
+            with_game(g, false);
+            const Result r = run(m, 166, wrist, true, clock);
+            const bool ok = r.punches[0] + r.punches[1] == 0 && g.seen == 0 && r.mash_taps == 0;
+            std::printf("%s 1.0.1: ... no mash up: the same wrist mash in a fight: %d blows, %d presses of X (as in 1.0.0)\n",
+                        ok ? "PASS" : "FAIL", r.punches[0] + r.punches[1], g.seen);
+            if (!ok) g_failed++;
+        }
+#ifndef MASH_ON_BASE
+        {   // the read (qte.h tap_fast_widget): one of the FINISHMOVETAP widgets 12, 13, 14 shown (+0x2c), as the game's X tests
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> mem;
+            const auto word = [&mem](std::uint32_t a) -> std::uint32_t {
+                for (const auto& [k, v] : mem) if (k == a) return v;
+                return 0;
+            };
+            const std::uint32_t bias = 0x1000000;
+            mem = {{0x134fa98 + bias, 0x5000}, {0x5000, 0x6000}, {0x6000 + 4 * 12, 0x7000}, {0x6000 + 4 * 13, 0x8000},
+                   {0x6000 + 4 * 14, 0x9000}};
+            int shown12 = 0, shown13 = 0, shown14 = 0;
+            const auto read = [&]() {
+                return tap_fast_widget(word, [&](std::uint32_t a) -> std::uint8_t {
+                    return (a == 0x702c && shown12) || (a == 0x802c && shown13) || (a == 0x902c && shown14) ? 1 : 0;
+                }, bias);
+            };
+            const int none = read();
+            shown14 = 1;
+            const int w14 = read();
+            shown13 = 1;
+            const int w13 = read();
+            mem[0].second = 0;  // no HUD manager yet
+            const int no_mgr = read();
+            const bool ok = none == 0 && w14 == 14 && w13 == 13 && no_mgr == 0;
+            std::printf("%s 1.0.1: the mash read: none shown %d, widget 14 %d, 13 and 14 %d (13 first, as the game's X), no HUD %d\n",
+                        ok ? "PASS" : "FAIL", none, w14, w13, no_mgr);
+            if (!ok) g_failed++;
+        }
+#endif
+        g_tweak = nullptr;
+        g_game = nullptr;
     }
     std::printf(g_failed == 0 ? "motion_test: all cases hold\n" : "motion_test: %d case(s) failed\n", g_failed);
     return g_failed == 0 ? 0 : 1;

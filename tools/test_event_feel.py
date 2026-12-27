@@ -34,18 +34,30 @@ def option_checks():
     for name, want in (("controls.txt", "Feel the game (first person) | "), ("hints.txt", "Game events (VR options, ")):
         if want not in (ROOT / "assets" / name).read_text(encoding="utf8"):
             bad.append("assets/%s does not tell of it: %r" % (name, want))
-    # the hook: the last of the list (the 32nd of guest.cpp's 32), off at its first line, never calling the game
+    # the hook: in the list once, and the list fits guest.cpp's table (kMaxHooks), off at its first line, never calling the game
     ev = (ROOT / "src/native/vr/game_events.cpp").read_text(encoding="utf8")
     pushes = re.findall(r"list\.push_back\(\{\s*(0x[0-9a-fA-F]+)", ev)
-    if not pushes or pushes[-1] != "0x4ddf00":
-        bad.append("game_events.cpp: 0x4ddf00 is not the last hook of the list")
+    room = re.search(r"constexpr int kMaxHooks = (\d+);", (ROOT / "src/native/game/guest.cpp").read_text(encoding="utf8"))
+    if pushes.count("0x4ddf00") != 1:
+        bad.append("game_events.cpp: 0x4ddf00 is not once in the list of hooks")
+    if not room or len(pushes) > int(room.group(1)):  # one past the table is left out of the game
+        bad.append("game_events.cpp: %d hooks, more than guest.cpp's table holds" % len(pushes))
     body = re.search(r"bool sound_event_hook\(Cpu& cpu\) \{\r?\n(.*?)\r?\n\}", ev, re.S)
     if not body:
         bad.append("game_events.cpp: no sound_event_hook")
     else:
-        lines = body.group(1).splitlines()
-        if "if (!g_event_on.load(std::memory_order_relaxed)) return false;" not in lines[0]:
-            bad.append("sound_event_hook: its first line is not the option's return")
+        # 1.0.1 (item 77): two blocks of the web sound's may stand before it, each behind a flag of its own and nothing outside them
+        # (item 88: a third, the names for the log; item 103: a fourth, for one without webs: its flag is one relaxed read)
+        lines = [l for l in body.group(1).splitlines() if l.strip() and not l.strip().startswith("//")]
+        load = "    if (%s.load(std::memory_order_relaxed)) {"
+        no_webs = "    if (no_webs_on()) {  // 1.0.1 (item 103): he has no webs: what one sounds like is not heard of him"
+        if "\nbool no_webs_on() { return g_nw.on.load(std::memory_order_relaxed); }\n" not in (ROOT / "src/native/vr/no_webs_game.inl").read_text(encoding="utf8"):
+            bad.append("no_webs_game.inl: no_webs_on is more than one relaxed read")
+        for flag in (load % "g_web_sound_copies", load % "g_wd.quiet", no_webs, load % "g_names_on"):
+            if lines and lines[0] == flag:
+                lines = lines[lines.index("    }") + 1:] if "    }" in lines else []
+        if not lines or lines[0] != "    if (!g_event_on.load(std::memory_order_relaxed)) return false;":
+            bad.append("sound_event_hook: with both options off it does not return at once")
         if re.search(r"game_call|Cpu::call|\.call\(|return true", body.group(1)):
             bad.append("sound_event_hook: calls the game or skips its function")
         if re.search(r"guest_ptr<(?!const)", body.group(1)):

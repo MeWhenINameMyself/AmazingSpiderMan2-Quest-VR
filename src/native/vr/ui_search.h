@@ -25,6 +25,13 @@
 // 0.6.11 (p68): in play the runtime's aot::init writes an `svc` (0xEF800000 | its entry) over the FIRST word of every function it
 // compiled ahead of time, after the hooks go in: eval_is could not read one is() in play (0.6.10's log: all 27,303 searches
 // refused). learn() below runs them at the hooks' install, while the game's own words are still there, and keeps the answers.
+// 1.0.1 (fight, item 45: the fights' frame rate): in fights the runtime's hide_buttons asks FlashFX::Find (0x1ababc) for ~13
+// iOS/online buttons that the Android movies never hold (work75/readings/pass81.md): each a miss that walks the whole tree (~5,600
+// entries), up to 1,500 a second, 7.3 ms a step (12.8 at most). The same walk, less work per entry, the SAME answers and memory:
+// the path's first segment found once per path (not per entry), the is() answer kept per vtable for the search, the entries
+// ahead fetched before they are needed (prefetch hints; the near ones' name and vtable read early: words the walk reads anyway),
+// the commit one block copy, and the live check at most once a second (check_due). tests/ui_search_test.cpp holds it against
+// 0.6.11's search (a copy) and the game's own code.
 #pragma once
 
 #include <cstdint>
@@ -51,6 +58,9 @@ struct GuestMem {
     }
     std::uint8_t u8(std::uint32_t a) const { return base[a]; }
     void put32(std::uint32_t a, std::uint32_t v) const { std::memcpy(base + a, &v, 4); }
+    // 1.0.1: n words at a (as n put32 one after another), and a hint to fetch a's line (never a fault: no read is made)
+    void put_words(std::uint32_t a, const std::uint32_t* w, size_t n) const { std::memcpy(base + a, w, 4 * n); }
+    void prefetch(std::uint32_t a) const { __builtin_prefetch(base + a); }
 };
 
 // ---- is(): a function's own ARM words run on the argument alone. 1 / 0 its answer (r0 != 0, as the caller tests it), -1
@@ -324,8 +334,31 @@ struct Result {
     std::uint32_t levels = 0;    // levels walked
 };
 
+// 1.0.1 (fight): within one search, the is() answer of each node's vtable (its slot 2 is read-only data: the same function, so
+// the same answer, and its unproven slot already noted at the first node of that vtable). Direct-mapped; cleared per search; a
+// slot taken by another vtable is simply asked again (IsCache::get, as 0.6.11 did for every node).
+struct VtMemo {
+    static constexpr int kSize = 32;
+    std::uint32_t vt[kSize] = {};
+    signed char sprite[kSize] = {};
+    static int at(std::uint32_t v) { return static_cast<int>(((v >> 2) * 0x9e3779b1u) >> 27); }
+    void clear() {
+        for (std::uint32_t& v : vt) v = 0;
+    }
+    int get(std::uint32_t v) const {  // 1 / 0, or -2: not kept
+        const int k = at(v);
+        return v != 0 && vt[k] == v ? sprite[k] : -2;
+    }
+    void put(std::uint32_t v, int answer) {
+        const int k = at(v);
+        vt[k] = v;
+        sprite[k] = static_cast<signed char>(answer);
+    }
+};
+
 // Host buffers, kept between searches (no allocation once grown), and what the last search found in the game's arrays.
 struct Scratch {
+    VtMemo memo;  // 1.0.1
     std::vector<std::uint32_t> q;   // pushed entries: node, path, node, path ...
     std::vector<std::uint32_t> lv;  // pushed level starts
     std::uint32_t q_data = 0, lv_data = 0;
@@ -346,12 +379,11 @@ struct Scratch {
 };
 
 // The dry run's pushes written into the game's arrays, as its own code would have left them (only after kDone).
+// 1.0.1 (fight): each array in one block (0.6.11: word by word; the same words at the same places).
 template <class M>
 void commit(const M& m, std::uint32_t self, const Scratch& s) {
-    for (size_t k = 0; k < s.q.size(); k++)
-        m.put32(s.q_data + 8u * static_cast<std::uint32_t>(s.q_size0) + 4u * static_cast<std::uint32_t>(k), s.q[k]);
-    for (size_t k = 0; k < s.lv.size(); k++)
-        m.put32(s.lv_data + 4u * static_cast<std::uint32_t>(s.lv_size0) + 4u * static_cast<std::uint32_t>(k), s.lv[k]);
+    if (!s.q.empty()) m.put_words(s.q_data + 8u * static_cast<std::uint32_t>(s.q_size0), s.q.data(), s.q.size());
+    if (!s.lv.empty()) m.put_words(s.lv_data + 4u * static_cast<std::uint32_t>(s.lv_size0), s.lv.data(), s.lv.size());
     if (!s.q.empty()) m.put32(self + kQueue + 4, static_cast<std::uint32_t>(s.q_size0) + static_cast<std::uint32_t>(s.q.size() / 2));
     if (!s.lv.empty()) m.put32(self + kLevels + 4, static_cast<std::uint32_t>(s.lv_size0) + static_cast<std::uint32_t>(s.lv.size()));
 }
@@ -360,6 +392,155 @@ void commit(const M& m, std::uint32_t self, const Scratch& s) {
 // the same input instead (through the runtime's Cpu::call) and what it left is compared with the dry run's.
 constexpr std::uint32_t kCheckEvery = 64;
 inline bool check_now(std::uint32_t answered_before) { return answered_before % kCheckEvery == 0; }
+// 1.0.1 (fight): the first answered search, then every 64th but at most one a second (kCheckGap). In the fights' storm (~1,200
+// searches a second) every 64th was ~19 checks a second, each running the game's own code as well (~0.35 ms a step); calm play
+// (~20 a second: every 64th = one in ~3 s) is as before. The searches a learned is() answer not proven yet used are still
+// all checked (the hook). `now_ns` / `last_ns`: steady clock; last_ns the last check's (0: none yet).
+constexpr long long kCheckGapNs = 1000000000LL;
+inline bool check_due(std::uint32_t answered_before, long long now_ns, long long last_ns) {
+    if (answered_before == 0) return true;
+    return check_now(answered_before) && now_ns - last_ns >= kCheckGapNs;
+}
+
+// 1.0.1 (fight, diagnostic for the headset log): the (start node, path) pairs asked in one game step, and how many asks repeated a
+// pair already asked in it (a memo would have answered those: pass81's gain 3, not made: not provably exact). Cleared each step.
+struct StepAsks {
+    static constexpr int kSize = 32;
+    std::uint32_t start[kSize] = {}, path[kSize] = {};
+    int n = 0;
+    void clear() { n = 0; }
+    bool seen(std::uint32_t st, std::uint32_t p) {  // true: asked before in this step (else noted, while there is room)
+        for (int k = 0; k < n; k++)
+            if (start[k] == st && path[k] == p) return true;
+        if (n < kSize) {
+            start[n] = st;
+            path[n] = p;
+            n++;
+        }
+        return false;
+    }
+};
+
+// 1.0.1 (perf87, item 59): one walk for all the runtime's names. RedMemories' runtime hides 18 fixed buttons (hide_buttons, libtasmr.so
+// 0xb4580): for a movie it asks FlashFX::Find for the names one after another in this order, on one thread, and between two of its
+// asks no game code runs that adds or removes a node (a found one's "visible" byte is all it writes): the tree is the same for all
+// of them. Nearly every ask is a miss that walks all ~5,500 entries. So the walk of the first one also compares each node's name
+// with the FIRST segment of every other name (a length test, then the bytes): a name whose first segment is no node's name walks
+// the very same nodes in the same order with its own path beside each and finds nothing. Its answer (0) and the game's arrays (the
+// same entries with its path) are then written from the walk just made (reuse): byte for byte what its own walk leaves.
+// Used only inside one run of hide_buttons: the names strictly in its order (each run starts at the first due name), the same
+// thread, finder, start node and arrays, at most kGapNs after the last ask ended, and no other ask between (clear()).
+constexpr int kRuntimeNames = 18;
+inline constexpr const char* kRuntimeName[kRuntimeNames] = {
+    "mainmenu.btnMe", "igm.btnMe", "mainmenu.btnGL", "mainmenu.btnGooglePlus", "mainmenu.Events.btnFriends", "mainmenu.Events.btnEvents",
+    "igm.btnEvents", "igm.btnSocial", "Trophy.btnGGS", "Result.btnShare", "Result2.btnShare", "Photo0.btnShare", "Shop.btnRestore",
+    "btnTerms", "btnTerm", "btnPrivacy", "btnexcalmatory", "btnSupport"};
+constexpr std::uint32_t kAllNames = (1u << kRuntimeNames) - 1u;
+
+// Which of the runtime's names the guest string at `path` is, or -1.
+template <class M>
+int runtime_name(const M& m, std::uint32_t path) {
+    if (!m.ok(path) || !m.ok(path + 32)) return -1;
+    const std::uint8_t c = m.u8(path);
+    for (int k = 0; k < kRuntimeNames; k++) {
+        const char* n = kRuntimeName[k];
+        if (static_cast<std::uint8_t>(n[0]) != c) continue;
+        std::uint32_t i = 1;
+        while (n[i] != 0 && m.u8(path + i) == static_cast<std::uint8_t>(n[i])) i++;
+        if (n[i] == 0 && m.u8(path + i) == 0) return k;
+    }
+    return -1;
+}
+
+struct SharedWalk {
+    static constexpr long long kGapNs = 200000;
+    struct Seg {
+        const char* text;
+        std::uint32_t len, names;  // the names (bits) that start with it
+    };
+    Seg seg[kRuntimeNames] = {};
+    int segs = 0;
+    std::uint32_t lens = 0;     // the segments' lengths (bits)
+    std::uint32_t present = 0;  // names whose first segment is a node's name in the walk being made
+    // the walk kept
+    bool have = false;
+    std::uint32_t self = 0, start = 0, there = 0, thread = 0;
+    int last = -1;
+    long long end_ns = 0;
+    Result res;
+    SharedWalk() {
+        for (int k = 0; k < kRuntimeNames; k++) {
+            std::uint32_t n = 0;
+            while (kRuntimeName[k][n] != 0 && kRuntimeName[k][n] != '.') n++;
+            int s = 0;
+            while (s < segs && !(seg[s].len == n && std::memcmp(seg[s].text, kRuntimeName[k], n) == 0)) s++;
+            if (s == segs) seg[segs++] = Seg{kRuntimeName[k], n, 0};
+            seg[s].names |= 1u << k;
+            lens |= 1u << n;
+        }
+    }
+    void clear() { have = false; }
+    // a node's name in the walk (its length < 32 and in `lens`)
+    template <class M>
+    void see(const M& m, std::uint32_t chars, std::uint32_t len) {
+        if (!m.ok(chars)) {
+            present = kAllNames;
+            return;
+        }
+        const std::uint8_t c = m.u8(chars);
+        for (int s = 0; s < segs; s++) {
+            if (seg[s].len != len || static_cast<std::uint8_t>(seg[s].text[0]) != c) continue;
+            std::uint32_t i = 1;
+            while (i < len && m.u8(chars + i) == static_cast<std::uint8_t>(seg[s].text[i])) i++;
+            if (i == len) present |= seg[s].names;
+        }
+    }
+    // the finder as 0xf4db0c seeds it (levels [0], one entry): its start node, or 0
+    template <class M>
+    static std::uint32_t seeded(const M& m, std::uint32_t self, const Scratch& s) {
+        if (s.lv_size0 != 1 || s.q_size0 != 1 || m.u32(s.lv_data) != 0) return 0;
+        return m.u32(self + kQueue) == s.q_data ? m.u32(s.q_data) : 0;
+    }
+    // after a walk for name `slot` (kDone, not committed or committed: its pushes are in `s`): kept when it walked everything
+    template <class M>
+    void keep(const M& m, std::uint32_t self_, int slot, const Scratch& s, const Result& r, std::uint32_t thread_) {
+        have = false;
+        if (r.outcome != kDone || r.found != 0 || s.n_unproven > 0) return;
+        start = seeded(m, self_, s);
+        if (start == 0) return;
+        self = self_;
+        there = present;
+        thread = thread_;
+        last = slot;
+        res = r;
+        have = true;
+    }
+    // name `slot`'s ask (its path in the finder's first entry) answered from the walk kept: true, with `s` holding what its own
+    // dry run would have pushed and `r` its answer (r.visited 0: no entry walked). False: it needs its own walk (which is then
+    // the one kept).
+    template <class M>
+    bool reuse(const M& m, std::uint32_t self_, int slot, long long now, std::uint32_t thread_, Scratch& s, Result& r) {
+        if (!have) return false;
+        if (slot <= last || thread_ != thread || self_ != self || now - end_ns > kGapNs || now < end_ns || !m.ok(self_) || !m.ok(self_ + 0x24) ||
+            (there >> slot & 1u) != 0 || m.u32(self_ + kLevels) != s.lv_data || m.u32(self_ + kQueue) != s.q_data ||
+            m.u32(self_ + kLevels + 4) != 1 || m.u32(self_ + kQueue + 4) != 1 ||
+            m.u32(self_ + kLevels + 8) != static_cast<std::uint32_t>(s.lv_cap) ||
+            m.u32(self_ + kQueue + 8) != static_cast<std::uint32_t>(s.q_cap) || seeded(m, self_, s) != start) {
+            have = false;
+            return false;
+        }
+        const std::uint32_t path = m.u32(s.q_data + 4);
+        for (size_t k = 1; k < s.q.size(); k += 2) s.q[k] = path;
+        r = res;
+        r.visited = 0;
+        last = slot;
+        return true;
+    }
+};
+
+// 1.0.1 (fight): how far ahead the walk fetches: the entries kFar ahead (their node's lines: a hint), kNear ahead (the node's name
+// and, for a class known to be a sprite, its child array: their words read, the lines they point at hinted).
+constexpr std::int32_t kFar = 16, kNear = 8;
 
 // After the game's own 0xf3d8c4 ran on the input the dry run `dry` (kDone) saw: true when it returned the same node and left
 // its two arrays exactly as commit() would have (same buffers, sizes and entries; it did not grow them).
@@ -382,8 +563,9 @@ bool same_as_game(const M& m, std::uint32_t self, const Scratch& s, const Result
 // 0xf3d8c4(self, level) natively. `commit_now`: write the game's arrays when answered (else a dry run: nothing written;
 // commit() later writes them).
 template <class M>
-Result search(const M& m, std::uint32_t self, std::uint32_t level, Scratch& s, bool commit_now) {
+Result search(const M& m, std::uint32_t self, std::uint32_t level, Scratch& s, bool commit_now, SharedWalk* shared = nullptr) {
     Result res;
+    if (shared != nullptr) shared->present = 0;  // 1.0.1 (perf87)
     if (!m.ok(self) || !m.ok(self + 0x24)) return res;
     const std::uint32_t lv_data = m.u32(self + kLevels), q_data = m.u32(self + kQueue);
     const std::int32_t lv_size0 = static_cast<std::int32_t>(m.u32(self + kLevels + 4));
@@ -414,6 +596,33 @@ Result search(const M& m, std::uint32_t self, std::uint32_t level, Scratch& s, b
     };
     std::uint32_t found = 0;
     bool answered = false;
+    // 1.0.1 (fight): the is() answers by vtable for this search; the last path whose first segment was found (its '.' or end)
+    s.memo.clear();
+    std::uint32_t seg_path = 0, seg_dot = 0;
+    // 1.0.1 (fight): the entries ahead of entry i (in the queue already: pushed by the walk or there before it). Hints only, except
+    // the near node's name pointer and vtable (words of a node in the queue, which the walk reads when it gets there) and, for a
+    // vtable known to be a sprite's, its child array pointer (a sprite's field). Nothing it reads decides anything.
+    const auto ahead = [&](std::int32_t i) {
+        if (i + kFar < q_size) {
+            const std::uint32_t n = q_word(i + kFar, 0);
+            if (m.ok(n)) {
+                m.prefetch(n);
+                m.prefetch(n + kNodeName);
+                m.prefetch(n + kNodeKids);
+            }
+        }
+        if (i + kNear < q_size) {
+            const std::uint32_t n = q_word(i + kNear, 0);
+            if (m.ok(n)) {
+                const std::uint32_t name = m.u32(n + kNodeName);
+                if (m.ok(name)) m.prefetch(name);
+                if (s.memo.get(m.u32(n)) > 0) {
+                    const std::uint32_t kids = m.u32(n + kNodeKids);
+                    if (m.ok(kids)) m.prefetch(kids);
+                }
+            }
+        }
+    };
     for (std::int32_t L = static_cast<std::int32_t>(level); !answered; L++) {
         res.levels++;
         const std::int32_t start = static_cast<std::int32_t>(lv_at(L));
@@ -436,13 +645,20 @@ Result search(const M& m, std::uint32_t self, std::uint32_t level, Scratch& s, b
             for (;;) {
                 res.visited++;
                 const std::uint32_t node = q_word(i, 0);
+                ahead(i);  // 1.0.1
                 if (!m.ok(path) || !m.ok(node)) return res;
-                // the segment: up to the first '.', else the end
+                // the segment: up to the first '.', else the end (1.0.1: once per path: its bytes do not change in a search)
                 std::uint32_t dot = path;
-                for (std::uint32_t k = 0;; k++, dot++) {
-                    if (k >= kMostChars || !m.ok(dot)) return res;
-                    const std::uint8_t c = m.u8(dot);
-                    if (c == '.' || c == 0) break;
+                if (path == seg_path) {
+                    dot = seg_dot;
+                } else {
+                    for (std::uint32_t k = 0;; k++, dot++) {
+                        if (k >= kMostChars || !m.ok(dot)) return res;
+                        const std::uint8_t c = m.u8(dot);
+                        if (c == '.' || c == 0) break;
+                    }
+                    seg_path = path;
+                    seg_dot = dot;
                 }
                 const std::uint32_t seg = dot - path;
                 const std::uint32_t name = m.u32(node + kNodeName);
@@ -456,6 +672,7 @@ Result search(const M& m, std::uint32_t self, std::uint32_t level, Scratch& s, b
                     len = static_cast<std::uint32_t>(b0 - 1);
                     chars = name + 1;
                 }
+                if (shared != nullptr && len < 32u && (shared->lens >> len & 1u) != 0) shared->see(m, chars, len);  // 1.0.1 (perf87)
                 if (seg == len) {
                     bool same = true;  // strncmp(chars, path, seg) == 0
                     if (seg > 0 && !m.ok(chars)) return res;
@@ -478,20 +695,24 @@ Result search(const M& m, std::uint32_t self, std::uint32_t level, Scratch& s, b
                 }
                 const std::uint32_t vt = m.u32(node);
                 if (!m.ok(vt)) return res;
-                const std::uint32_t is_fn = m.u32(vt + 8);
-                int slot = -1;
-                const int sprite = s.is.get(m, is_fn, &slot);
+                int sprite = s.memo.get(vt);  // 1.0.1: this vtable's answer in this search, else as 0.6.11
                 if (sprite < 0) {
-                    s.refused_fn = is_fn;
-                    s.refused_word = m.ok(is_fn) ? m.u32(is_fn) : 0;
-                    s.refused_vt = vt;
-                    res.outcome = kUnknownIs;
-                    return res;
-                }
-                if (slot >= 0) {  // a learned answer not proven yet: this search is checked against the game's own
-                    bool have = false;
-                    for (int k = 0; k < s.n_unproven; k++) have = have || s.unproven[k] == slot;
-                    if (!have && s.n_unproven < Scratch::kMostUnproven) s.unproven[s.n_unproven++] = slot;
+                    const std::uint32_t is_fn = m.u32(vt + 8);
+                    int slot = -1;
+                    sprite = s.is.get(m, is_fn, &slot);
+                    if (sprite < 0) {
+                        s.refused_fn = is_fn;
+                        s.refused_word = m.ok(is_fn) ? m.u32(is_fn) : 0;
+                        s.refused_vt = vt;
+                        res.outcome = kUnknownIs;
+                        return res;
+                    }
+                    if (slot >= 0) {  // a learned answer not proven yet: this search is checked against the game's own
+                        bool have = false;
+                        for (int k = 0; k < s.n_unproven; k++) have = have || s.unproven[k] == slot;
+                        if (!have && s.n_unproven < Scratch::kMostUnproven) s.unproven[s.n_unproven++] = slot;
+                    }
+                    s.memo.put(vt, sprite);
                 }
                 if (sprite > 0) {
                     const std::int32_t n = static_cast<std::int32_t>(m.u32(node + kNodeKidCount));

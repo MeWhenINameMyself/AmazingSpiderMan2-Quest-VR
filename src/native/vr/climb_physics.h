@@ -143,6 +143,11 @@ constexpr float kLatchCalm = 1.0f;        // ... m/s (a fist thrown at a wall cl
 constexpr double kLatchKeep = 0.05;       // s: one answer of the touch missed does not lose the surface
 constexpr double kReadyAgain = 0.35;      // s off the wall before the tick that says "you can grip" comes again
 
+// 1.0.1 (move87): what counts as a fight for the hands on a wall. The game's own fight always (the fist wins). The 8 s after a
+// blow or a spider-sense warning (`echo`) only on his feet: up to 1.0.0 one warning made hands that held him on a wall let
+// go of it, and none could take one for those 8 s.
+inline bool climb_fight(bool fighting, bool echo, bool on_feet) { return fighting || (echo && on_feet); }
+
 struct LatchIn {
     bool may = false;      // climbing on, his own view in Physics, in play, the hand tracked, no phone in it or behind it
     bool fight = false;    // a fight: the fist always wins
@@ -256,6 +261,9 @@ constexpr float kClimbFollow = 0.0152f;   // s: he closes on where his hands hol
 constexpr float kClimbFollowMost = 0.65f; // ... of 1/72 s, never more than this: his eyes are read a step late at times, and
                                           // all of it at once would then ring)
 constexpr float kClimbSlip = 0.45f;       // m: a hand held this far from its hold (the body could not follow) lets go
+// 1.0.1 (move87): a snap turn swings the hand round his head in one step (0.6 m at 90 degrees): that is no slip, his body follows
+constexpr float kClimbSlipTurn = 1.6f;   // m, for kClimbTurned
+constexpr double kClimbTurned = 0.30;      // s after it
 constexpr float kThrowLeast = 1.3f;       // m/s of the arm at the let-go: less is a plain let-go
 constexpr float kThrowGain = 2.1f;        // a throw: the arm's speed at the let-go times this ...
 constexpr float kThrowMost = 15.0f;       // ... at most (m/s; times the option climb_launch)
@@ -275,6 +283,7 @@ struct ClimbHold {
 struct ClimbIn {
     ClimbHold hold[2];
     quest::Vec3 up{0, 0, 1};
+    bool turned = false;      // 1.0.1 (move87) a snap turn a moment ago (kClimbSlipTurn)
 };
 
 struct ClimbState {
@@ -304,6 +313,13 @@ inline void climb_step(ClimbState& s, const quest::Vec3& at, const ClimbIn& in, 
     s.move = s.off = {0, 0, 0};
     s.holds = 0;
     quest::Vec3 sum{0, 0, 0};
+    // 1.0.1 (rev_move): a snap turn with his hands far apart on the wall (0.9 m and more at 90 degrees): his body can follow only
+    // one of them, so the farther lets go at once and the other keeps him (else both slipped as kClimbTurned ended: he fell)
+    int far = -1;
+    if (in.turned && in.hold[0].on && in.hold[1].on) {
+        const quest::Vec3 a = hold_error(in.hold[0], at, in.up), b = hold_error(in.hold[1], at, in.up);
+        if (quest::length(a - b) > 1.9f * kClimbSlip) far = quest::length(a) > quest::length(b) ? 0 : 1;
+    }
     for (int h = 0; h < 2; h++) {
         const ClimbHold& c = in.hold[h];
         s.slip[h] = false;
@@ -311,7 +327,7 @@ inline void climb_step(ClimbState& s, const quest::Vec3& at, const ClimbIn& in, 
         if (!c.on || !finite(c.anchor) || !finite(c.hand) || !finite(at)) continue;
         const quest::Vec3 e = hold_error(c, at, in.up);
         s.stretch[h] = quest::length(e);
-        if (!(s.stretch[h] <= kClimbSlip)) {
+        if (h == far || !(s.stretch[h] <= (in.turned ? kClimbSlipTurn : kClimbSlip))) {
             s.slip[h] = true;
             continue;
         }
@@ -642,8 +658,24 @@ struct WebOff {
     }
 };
 
+// 1.0.1 (item 101, speed.h) the Flash on a wall: `a` along it, `r` up it, m/s. The stick says where (into the wall is up); he neither tires
+// nor sinks, and goes to `super` m/s. `loose`: s without the stick.
+constexpr float kSuperTurn = 4.0f, kSuperPicksUp = 28.0f, kSuperRise = 24.0f;
+inline void run_super(float& a, float& r, float& loose, float qs, float qu, float super, float dt) {
+    if (std::sqrt(qs * qs + qu * qu) < 0.25f) {
+        loose += dt;
+        return;
+    }
+    loose = 0;
+    const float speed = std::sqrt(a * a + r * r), is = std::atan2(r, a);
+    const float way = is + std::clamp(quest::wrap_angle(std::atan2(qu, qs) - is), -kSuperTurn * dt, kSuperTurn * dt);
+    const float v = speed + std::clamp(super - speed, -kSuperPicksUp * dt, kSuperPicksUp * dt);
+    a = v * std::cos(way), r = std::min(kSuperRise, v * std::sin(way));
+}
+
 struct WallRun {
     bool on = false;
+    float super = 0, loose = 0;  // (item 101) the Flash's: run_super; 0: everybody else's
     quest::Vec3 v;            // his speed on the wall (along it)
     quest::Vec3 n;            // the wall's normal (out of it)
     float t = 0;
@@ -661,6 +693,7 @@ struct WallRun {
         v = s;
         on = true;
         t = metres = stride = 0;
+        super = loose = 0;
     }
     // The wall turned (the game's wall normal now): the speed laid along the new wall, kept.
     void follow(const quest::Vec3& wall_out) {
@@ -687,6 +720,13 @@ struct WallRun {
         // the stick on the wall
         float qs = 0, qu = 0;
         if (finite(steer)) qs = dot(steer, side), qu = -dot(steer, n);
+        if (super > 0) {
+            run_super(a, r, loose, qs, qu, super, dt);
+            v = side * a + wall_up * r;
+            const float l = quest::length(v) * dt;
+            metres += l, stride += l;
+            return true;
+        }
         const float q = std::min(1.0f, std::sqrt(qs * qs + qu * qu));
         const float speed0 = std::sqrt(a * a + r * r);
         const float ahead = q > 0.2f && speed0 > 1e-3f ? (a * qs + r * qu) / (speed0 * q) : 0.0f;  // 1 with it, -1 against
@@ -820,6 +860,118 @@ struct ViewEase {
         rel1 = rel, at1 = body, step1 = moved, ease1 = ease, raw1 = raw, cut1 = cut_place;
         pending = true;
         return ease;
+    }
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// 1.0.1 (item 55 a; the owner: "it seems like the game has a native animation for getting onto a wall that triggers ... it
+// interrupts the flow of climbing naturally"): each time he goes onto a wall, which way he came and through which of the
+// game's own transitions, for the headset's log (tasm2vr.cpp climb_after_step: "1.0.1 climb: onto the wall ..."). The clip
+// is the game's GRAPH's, not its state's (Ghidra, session 85: AirToWall, type 31 = MCAirToWallState: vtable 0x12f7968, its
+// enter 0x2663dc a bare return, its update 0x26604c nothing, its 20-byte object from 0x44be08 {vtable, owner, 0, -1, -1}
+// holds no clip; the graph's nodes 38 AirToWall and 99 DoSwingToWall carry SA_Script 194 / 195 and end "IsAnimEnd or
+// WaitMilliseconds > 100"; the animations air_to_wall, adjust_to_wall_normal and on_the_wall are looked up by name at
+// 0x40a158 (their names at 0x11aaeac, 0x11aae78, 0x11aaeb8); from his feet the game's own 111-114 GroundToWall, StandToWall,
+// NearWall 'idle_to_wall_idle', ClimbToWall SA_Script 192, no AirToWall). Told, not cut: cut, IsAnimEnd could end AirToWall
+// at once (the praised catch's 100 ms, item 55 c) and his turn to the wall (adjust_to_wall_normal) could be lost.
+enum class OntoBy { kHand, kRun, kFeet, kGame, kFeetDirect };
+constexpr const char* onto_by_name(OntoBy b) {
+    return b == OntoBy::kHand ? "a hand's hold" : b == OntoBy::kRun ? "a wall run" : b == OntoBy::kFeet ?
+           "a hand from his feet (the game's jump)" : b == OntoBy::kFeetDirect ?
+           "a hand from his feet: straight on (no jump)" : "the game's own (no hold of his)";
+}
+
+// 1.0.1 (item 55 a, the owner's moment: his video 15-20 s, his hands on a wall from a roof): from his feet a hold drawn
+// down kJumpAsk asked the game's JUMP (the lead pressed R2: Idle [43] -> 33 -> 34 -> 35 JumpFromIdleStart
+// 'jump_from_idle_start', which asks for the wall only after "WaitMilliseconds > 500"), then AirToWall, then OnWall: half
+// a second of the game's jump before his hands had him on the wall. Option climb_from_feet_direct: a hold on a WALL drawn
+// down lifts him straight off his feet by his hands, as a hold in the air does (no weight, the hands' speed, drawn to the
+// wall, the game told he is far from the ground): the game's own way off his feet (MC.gr.txt: Idle [43] -> 108 "WaitMilli-
+// seconds > 50 and FallingTimer > 50 and DistanceToGround > 300", Run [45] -> 108 "Falling" = mover+0xd8 > 100 ms, the port's
+// off_feet), whose FIRST question is the wall's (108 -> 36 FallToWall "CanMCFallToWall", no wait: the port's own ask, as in
+// the air) -> AirToWall (its 100 ms, as the praised catch) -> OnWall. No R2, no jump, no 500 ms. Should the game keep him
+// on his feet all the same for kFeetLiftWait, the jump as before (until he is off his feet or lets go). A hold on no wall
+// (a top, a rail), any state on his feet but the game's Idle (Run [45] asks its auto edge jump, 106 "WaitMilliseconds > 100
+// and CanMCDoAutoEdgeJump", before "Falling") and the option Off: the jump exactly as before.
+enum class FeetHold { kNone, kLift, kJump };
+constexpr double kFeetLiftWait = 0.15;  // s on his feet with the lift asked, then the game's jump as before
+struct FeetLift {
+    double since = -1;          // the lift asked since (-1: not now)
+    bool failed = false;        // the game kept him on his feet: the jump for these holds
+    long lifts = 0, jumps = 0;  // lifts begun; ... that ended in the jump as before (counts for the log)
+    void off() { since = -1, failed = false; }
+    // Each step that a hand holds him on his feet (any other step: off()): `direct` the option, `drawn` the holds drawn
+    // down past kJumpAsk, `wall` one of them on a wall as he stands in the game's Idle. kJump: the lead presses R2 (as 1.0.0
+    // did whenever `drawn`).
+    FeetHold step(bool direct, bool drawn, bool wall, double now) {
+        if (!direct) {
+            off();
+            return drawn ? FeetHold::kJump : FeetHold::kNone;
+        }
+        if (failed) return drawn ? FeetHold::kJump : FeetHold::kNone;
+        if (since < 0) {
+            if (!(drawn && wall)) return drawn ? FeetHold::kJump : FeetHold::kNone;
+            since = now;
+            lifts++;
+        }
+        if (now - since <= kFeetLiftWait) return FeetHold::kLift;
+        since = -1;
+        failed = true;
+        jumps++;
+        return drawn ? FeetHold::kJump : FeetHold::kNone;
+    }
+};
+struct OntoWallEvent {
+    bool on = false;            // he came onto the wall at this step (OnWall, type 26, began)
+    OntoBy by = OntoBy::kGame;
+    int from = -1;              // the game's last state before the wall's (its type)
+    bool air_to_wall = false;   // through the game's AirToWall (31): its get-onto-the-wall clip
+    double at = 0;              // s (when the wall's states began)
+    float took = 0;             // s in AirToWall
+};
+constexpr bool wall_type(int t) { return t >= 26 && t <= 31; }
+struct OntoWallWatch {
+    static constexpr double kFeetFor = 2.0;  // s: a hold drawn down from his feet (the jump asked) counts for this long
+    int last = -1;              // the type at the last step
+    int before = -1;            // the last type outside the wall's
+    double began = -1;          // the wall's states began (AirToWall, or OnWall at once); -1: not under way
+    bool through = false;       // ... through AirToWall
+    double feet_at = -100;      // the last jump a hold asked from his feet
+    double lift_at = -100;      // 1.0.1 the last step a hold lifted him straight off his feet (FeetLift kLift)
+    bool hand = false, run = false;  // a hold or a run had him as the wall's states began (or since)
+    // Once a frame: the game's state type now (-1 unknown: nothing told), whether a hand holds him, a wall run has him, and
+    // a jump is asked of the game from his feet by a hold drawn down (ClimbDriveState.want_jump on the ground), or a hold
+    // lifts him straight off his feet (ClimbDriveState.feet_lift).
+    OntoWallEvent step(int type, double now, bool holds, bool running, bool feet_jump, bool feet_lift = false) {
+        OntoWallEvent e;
+        if (feet_jump) feet_at = now;
+        if (feet_lift) lift_at = now;
+        if (type < 0) {
+            last = type;
+            began = -1;
+            return e;
+        }
+        if (wall_type(type) && !wall_type(last) && last >= 0) {
+            began = now, through = type == 31, hand = holds, run = running;
+        } else if (began >= 0) {
+            hand = hand || holds, run = run || running;
+            through = through || type == 31;
+        }
+        if (!wall_type(type)) before = type, began = -1;
+        if (type == 26 && last != 26 && began >= 0 && (last == 31 || !wall_type(last))) {
+            e.on = true;
+            e.from = before;
+            e.air_to_wall = through;
+            e.at = began;
+            e.took = through ? static_cast<float>(now - began) : 0.0f;
+            // (from his feet: the newer of the jump and the lift, within kFeetFor)
+            const double feet = std::max(feet_at, lift_at);
+            e.by = hand ? (now - feet <= kFeetFor ? (lift_at > feet_at ? OntoBy::kFeetDirect : OntoBy::kFeet) : OntoBy::kHand) :
+                   run ? OntoBy::kRun : OntoBy::kGame;
+            began = -1;
+        }
+        last = type;
+        return e;
     }
 };
 

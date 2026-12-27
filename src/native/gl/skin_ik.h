@@ -84,6 +84,10 @@ struct Targets {
     // 0.6.5: how far the eyes are held off his head joint by the view's steadying (world, game units: the steadied head
     // less the joint; vr/engine_camera.cpp steadies its bob). His head goes with the eyes: followed at once, never eased.
     float bob[3] = {};
+    // 1.0.1 (item 96, vr/steady_view.h): how much the eyes are held over his place (0..1; bob then holds all of the way from his
+    // animated head to them, level too): the whole of him is moved level under them, his knees straighten as far as they go
+    // before he is lifted, and his trunk stays within 55 degrees of upright under his head (a flip, a dodge)
+    float steady = 0;
     // 0.6.0: his body follows the player's (the whole-body turn, the lean and crouch, the legs, the arms). False (the
     // "neck camera", fp_body 0): nothing but the head's hiding; what was posed eases back to the game's.
     bool body_follow = true;
@@ -118,6 +122,25 @@ struct Targets {
     // 0.6.11 (the owner: "walk backwards ... the body's going to go in your view"): on the ground his hips are kept from
     // coming before the eyes (false in a fight: the game's own moves)
     bool trunk_behind = true;
+    // 1.0.1 (item 55 b; the owner: "when on a wall and climbing, and looking behind you or something, the body can look weird
+    // ... make it so that looks better, more natural"; option wall_body_natural): on a wall (body_state 3) his chest follows
+    // the player's only a little (kWallTwistNatural about his own long axis; 0.6.1's 50 degrees when false) and his trunk
+    // never goes deeper into the wall than the game's own pose has it there: the part of the lean into the wall is not bent
+    // to, and what of his trunk would still be deeper is moved out of it (the whole of him, rigidly, as the wall's lean moves
+    // him). His head turns on his neck from his chest (turn_head's limits); his pelvis and legs stay the game's, his arms the
+    // player's. All of it eased in and out (kEase). wall_valid: wall_n is the wall's normal (world, unit, out of the wall:
+    // the game's player+0x428), kept while the ease lasts; never valid: only the twist's limit.
+    bool wall_natural = true;
+    // 1.0.1 (item 80): he rides the glider: his feet stand in its two wells whatever the game's clip does (it falls), his knees
+    // carry him, his trunk stands over it; his chest, his crouch and his arms are the player's as ever. ride_at: the middle between
+    // the wells, at his soles; ride_nose, ride_up: the board's own way and up (world, unit), its bank and nose with them.
+    bool ride = false;
+    float ride_at[3] = {}, ride_nose[3] = {}, ride_up[3] = {};
+    // 1.0.1 (item 89b): he flies: the whole of him laid forward (rad) round his head joint, toward `forward`; the caller eases it.
+    float fly = 0;
+    bool loose_shoulders = false;  // 1.0.1 (M5): solve_arm: the clavicle goes with the reach sooner and farther, eased
+    bool wall_valid = false;
+    float wall_n[3] = {};
 };
 // 0.6.11 the eyes' palettes carry marks in each matrix's last row, which the game's skinning never reads (it takes .xyz of
 // every product; the game leaves 0 0 0 1 there): [3] (column 0) 1 for his trunk, neck, head and legs, 0.5 his clavicles, 0
@@ -164,6 +187,11 @@ constexpr const char* parts_name(int c) {
 
 // The VR side, each frame before the game's draws that use it (or with on = false).
 void set_targets(const Targets& t);
+// 1.0.1 (item 80): how far under his head joint (world units, down) the middle between the glider's wells hangs so that both his
+// feet stand in them with his knees a little bent, however it banks (less the more it does); `rise`: how far the player's head is
+// over where it began (m; under it: less than 0): more than his knees give and the glider comes with him. ride_at = head joint -
+// up * this.
+float ride_under(const float nose[3], const float up[3], float scale, float rise);
 // 0.6.5: asked once a frame, before his palette is posed: are the targets this step's? His first draw of a frame is in the
 // sun's shadow map, before any draw of the eyes' camera told the VR side where the eyes are now, so his hands were posed
 // from the last frame's eyes: a frame's movement off (the owner's fight: 12 cm on average, 49 at most).
@@ -204,6 +232,28 @@ struct Status {
     // fast move: the targets a step behind by more than 40 cm), frames an arm was held where its hand was lost past
     // 0.10 s (0.6.9: the game's arm then), and frames that began with no body of his just before (his arms his at once)
     long fast_known = 0, held_long = 0, restarts = 0;
+    // 1.0.1 (items 15, 16), counted since the context began: frames his palette was known only by its mesh (his own posed
+    // meshes; a long fast fall or swing, or his first draw in the sun's map with the targets a step behind)
+    long mesh_known = 0;
+    // 1.0.1 (item 37), counted since the context began: frames of first person that ended with no palette of his posed,
+    // by why: no skinned draw of his rig's size at all (the game drew none of him), the nearest one's head slot off his
+    // head (and that distance in the last such frame, game units), not his bones' lengths, not his scale
+    long miss_none = 0, miss_head = 0, miss_bones = 0, miss_scale = 0;
+    float miss_off = 0;
+    // 1.0.1 (session 76, lower_legs): in the air, this frame the most a leg was turned down about its hip to keep it out of
+    // the eyes' height (degrees); the frames that did so and the most of any frame, since the context began
+    float legs_lowered_deg = 0, legs_lowered_most = 0;
+    long legs_lowered = 0;
+    // 1.0.1 (item 55 b, Targets::wall_natural) this frame on a wall: degrees his chest is twisted about his own long axis
+    // (signed), the lean into the wall not bent to and his trunk moved out of it (game units), and the deepest his trunk
+    // ends up past the game's own pose (units); the last frame on a wall the wall's normal was known: how far the game's long
+    // axis of him lies along it (|cos|: 0 upright against the wall, 1 straight out of it) and the way the game's chest faces
+    // against it (-1: into the wall); counted since the context began: frames on a wall (his body followed), of them with
+    // wall_natural on, frames any of it was moved, and the most of each
+    float wall_twist = 0, wall_in = 0, wall_out = 0, wall_deep = 0;
+    float wall_axis_n = 0, wall_face_n = 0;
+    long wall_frames = 0, wall_natural_frames = 0, wall_held = 0;
+    float wall_twist_most = 0, wall_in_most = 0, wall_out_most = 0, wall_deep_most = 0;
 };
 // After the frame's draws.
 Status status();
@@ -237,6 +287,15 @@ using Reader = bool (*)(void* ctx, MeshRead& out);
 // WeightMask. True when `out` (count matrices) holds the palette to draw with instead. (`key`, `read`, `ctx`: unused
 // since 0.6.0.)
 bool pose(const MeshKey& key, const float* bones, int count, const float mask[4], Reader read, void* ctx, float* out);
+// 1.0.1 (item 62, gl/roster.h): is this skinned draw a piece of Spider-Man, first person or third, his body posed by the player
+// or not? By his bones' lengths and scale in a whole palette; a smaller piece (a mask's lens) by carrying the matrices of his
+// palette seen this frame, or, drawn before his body, by its mesh having been his lately. Reads nothing of the frame's pose.
+bool his_draw(const MeshKey& key, const float* bones, int count);
+// The last his_draw's palette made one of his rig: only when it was of the older rig that he has in some of the game's cutscenes
+// (gl/old_rig.inl); nullptr: it is his already.
+const float* his_fixed();
+// ... and where the game had his head's joint in the last such body (world); false: none in the last 3 frames
+bool his_head(float out[3]);
 // 0.6.2: the next pose() is for a draw the eyes do not see (the sun's shadow map): his head is kept there, so his
 // shadow has a head while the eyes (in it) do not see it. The GL layer says so before each skinned draw.
 void set_draw_for_eyes(bool eyes);
@@ -285,5 +344,7 @@ int warp_limbs(float a[][3], float b[][3], float radius[], int max);
 // joint (`off`, world, game units: his lean and the eyes' bob as the body took them), this frame or one of the last two.
 // False: his head was not collapsed lately (third person, his palette not found, the head's hiding off).
 bool head_drawn(float off[3]);
+// Item 84: his own eyes' frame: his head is folded away in it.
+bool head_away();
 
 }  // namespace tvr::glx::skin

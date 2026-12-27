@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <string>
 #include <vector>
 
 #include "core/crash.h"
@@ -48,6 +49,12 @@ struct Game {
     int calls = 0;
     int wall_updates = 0, wraps = 0;
     float thrown = 0;      // the fastest he ever moved since it was cleared
+    // 1.0.1 (item 55 a; only the cases F1-F3 set them, every other case as before): the game's jump from his feet asks for
+    // the wall only after this long (MC.gr.txt [35] JumpFromIdleStart "WaitMilliseconds > 500"); a game that keeps him on
+    // his feet in Idle (nothing lifts him there)
+    double jump_wait = 0;
+    bool jump_start = false;
+    bool feet_stuck = false;
     Vec3 v() const {
         return (Vec3{f32(kMv + 0xa0), f32(kMv + 0xa4), f32(kMv + 0xa8)} * f32(kMv + 0xac) +
                 Vec3{f32(kMv + 0xb4), f32(kMv + 0xb8), f32(kMv + 0xbc)} * f32(kMv + 0xc4)) * (1.0f / kSc);
@@ -62,6 +69,7 @@ struct Game {
     }
     void enter(int t) {  // its state enters give him his weight (0x40fac4), the wall's takes it
         type = t;
+        jump_start = false;
         since = 0;
         f32(kMv + 0xc8) = t == 26 || t == 28 ? 0.0f : 25.0f * kSc;
         if (t == 26) {
@@ -90,6 +98,7 @@ struct Game {
     }
     void move(float dt) {
         const Vec3 was = at;
+        if (feet_stuck && type == 13) f32(kMv + 0xac) = 0, f32(kMv + 0xc4) = std::max(f32(kMv + 0xc4), 0.0f);
         f32(kMv + 0xc4) += f32(kMv + 0xc8) * dt;
         at = at + v() * dt;
         thrown = std::max(thrown, quest::length(v()));
@@ -178,7 +187,8 @@ static void game_step(float dt) {
         const bool feet = u8(kMv + 0x5c) != 0;
         if (t == 32 || t == 20) {
             const bool falling = *reinterpret_cast<std::int32_t*>(g_mem_at + kMv + 0xd8) > 100;
-            if ((t == 32 || g.since > 0.2) && ask_wall()) g.enter(31), went = true;
+            const bool waits = g.jump_start && g.since < g.jump_wait;  // (F1-F3 only)
+            if ((t == 32 || g.since > 0.2) && !waits && ask_wall()) g.enter(31), went = true;
             else if (feet && !falling && g.since > 0.1) g.enter(13), went = true;
             else if (g.r2 && g.r2_swings && g.since > 0.1) g.enter(19), went = true;
         } else if (t == 31 && g.since > 0.1) {
@@ -200,6 +210,7 @@ static void game_step(float dt) {
         } else if (t == 13) {
             if (g.r2) {
                 g.enter(32), went = true;
+                g.jump_start = true;
                 f32(kMv + 0xc4) = -7.0f * kSc;
             } else if (!feet && g.since > 0.05) {
                 g.enter(32), went = true;
@@ -240,6 +251,143 @@ bool last_crash_in(const char*) { return false; }
 }  // namespace crash
 }  // namespace tvr
 
+// ---- 1.0.1 (item 55 c, the owner: swinging into a building and catching it with the hands into a climb is PRAISED: its
+// timing, momentum and feel stay exactly): the golden trace. Every case below, frame by frame (his state, place, speed,
+// weight, holds, the drive's state and its counters), as recorded on the 1.0.1 joined tree (W/j82/tree_joined) before any
+// change of item 55: the catch cases (G1-G4) line by line, every other case as one hash. A change that alters any of it
+// differs (tools/test_climb.py: CLIMB_GOLDEN = tests/data/climb_catch_trace.txt; CLIMB_GOLDEN_RECORD=1 writes it anew).
+struct Gold {
+    std::string text;           // the trace as this run has it
+    std::string name, next;     // the case's name; a name asked for the next case (kept line by line)
+    bool keep = false, held = false, open = false;
+    bool skip = false;          // 1.0.1 (item 55 a): the cases after the trace (F1-F3) are not in it
+    int n = 0, frame = 0;
+    unsigned long long hash = 1469598103934665603ull;
+    ClimbDriveStats tot;        // its counters, summed over the case
+};
+static Gold s_gold;
+static void gold_end() {
+    if (!s_gold.open) return;
+    char b[200];
+    std::snprintf(b, sizeof b, "#case %d %s: %d frames, fnv %016llx\n", s_gold.n, s_gold.name.c_str(), s_gold.frame, s_gold.hash);
+    s_gold.text += b;
+    s_gold.open = false;
+}
+static void gold_case() {  // (the end of reset(): a new case, unless one is held over many)
+    if (s_gold.skip) return;
+    if (s_gold.held && s_gold.open) return;
+    gold_end();
+    s_gold.n++;
+    s_gold.open = true;
+    s_gold.frame = 0;
+    s_gold.hash = 1469598103934665603ull;
+    s_gold.tot = ClimbDriveStats{};
+    s_gold.keep = !s_gold.next.empty();
+    s_gold.name = s_gold.keep ? s_gold.next : "c" + std::to_string(s_gold.n);
+    s_gold.next.clear();
+}
+static void gold_frame(const ClimbAsk& ask, const DriveAsk& drive, const ClimbDriveState& st) {
+    if (!s_gold.open) return;
+    const ClimbDriveStats s = climb_drive_stats();  // (only counters: nothing in climb.cpp reads them)
+    ClimbDriveStats& t = s_gold.tot;
+    t.steps += s.steps, t.air_steps += s.air_steps, t.wall_steps += s.wall_steps, t.ground_steps += s.ground_steps;
+    t.wraps += s.wraps, t.fed += s.fed, t.presses += s.presses, t.attach_asked += s.attach_asked, t.attached += s.attached;
+    t.attach_no += s.attach_no, t.distance_told += s.distance_told, t.run_over += s.run_over, t.run_lost += s.run_lost;
+    t.edges += s.edges, t.climbed += s.climbed, t.run_metres += s.run_metres;
+    const Vec3 v = g.v();
+    char b[640];
+    std::snprintf(b, sizeof b,
+                  "%d %d t%d at %.4f %.4f %.4f v %.4f %.4f %.4f w %.4f s%u ask %d%d drive %d%d ride %d | %d %d %d %d %d %.4f %.4f %.4f "
+                  "%.4f %.4f | %ld %ld %ld %ld %ld %ld %ld %ld %.4f | %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %.4f %.4f\n",
+                  s_gold.n, s_gold.frame, g.type, g.at.x, g.at.y, g.at.z, v.x, v.y, v.z, g.weight(), u32(kPl + 0x444),
+                  ask.hold[0].on, ask.hold[1].on, drive.hold[0].on, drive.hold[1].on, swing_drive_state().riding, st.climbing,
+                  st.hanging, st.running, st.want_jump, st.clambering, st.climb_speed, st.run_speed, st.slide, st.stretch[0],
+                  st.stretch[1], st.launches, st.pushes, st.jumps, st.clambers, st.clambered, st.runs, st.run_ends, st.wall_hits,
+                  st.launch_speed, t.steps, t.air_steps, t.wall_steps, t.ground_steps, t.wraps, t.fed, t.presses, t.attach_asked,
+                  t.attached, t.attach_no, t.distance_told, t.run_over, t.run_lost, t.edges, t.climbed, t.run_metres);
+    s_gold.frame++;
+    if (s_gold.keep) s_gold.text += b;
+    for (const char* p = b; *p; p++) s_gold.hash = (s_gold.hash ^ static_cast<unsigned char>(*p)) * 1099511628211ull;
+}
+static std::vector<std::string> gold_lines(const std::string& s) {
+    std::vector<std::string> out;
+    std::size_t at = 0;
+    while (at < s.size()) {
+        std::size_t e = s.find('\n', at);
+        if (e == std::string::npos) e = s.size();
+        std::string l = s.substr(at, e - at);
+        if (!l.empty() && l.back() == '\r') l.pop_back();
+        out.push_back(l);
+        at = e + 1;
+    }
+    return out;
+}
+static bool gold_same(const std::string& a, const std::string& b) {  // the same words, numbers within 1.5e-4
+    if (a == b) return true;
+    std::vector<std::string> wa, wb;
+    for (const auto* w : {&a, &b}) {
+        auto& o = w == &a ? wa : wb;
+        std::size_t i = 0;
+        while (i < w->size()) {
+            while (i < w->size() && (*w)[i] == ' ') i++;
+            std::size_t j = i;
+            while (j < w->size() && (*w)[j] != ' ') j++;
+            if (j > i) o.push_back(w->substr(i, j - i));
+            i = j;
+        }
+    }
+    if (wa.size() != wb.size()) return false;
+    for (std::size_t i = 0; i < wa.size(); i++) {
+        if (wa[i] == wb[i]) continue;
+        char* ea = nullptr;
+        char* eb = nullptr;
+        const double x = std::strtod(wa[i].c_str(), &ea), y = std::strtod(wb[i].c_str(), &eb);
+        if (*ea || *eb || wa[i].find('.') == std::string::npos || std::fabs(x - y) > 1.5e-4) return false;
+    }
+    return true;
+}
+static void gold_check() {
+    gold_end();
+    const char* path = std::getenv("CLIMB_GOLDEN");
+    if (!path || !*path) {
+        printf("(the golden trace: CLIMB_GOLDEN not set, not compared)\n");
+        return;
+    }
+    const char* rec = std::getenv("CLIMB_GOLDEN_RECORD");
+    if (rec && *rec == '1') {
+        FILE* f = std::fopen(path, "wb");
+        CHECK(f != nullptr, "the golden trace: cannot write %s", path);
+        if (f) std::fwrite(s_gold.text.data(), 1, s_gold.text.size(), f), std::fclose(f);
+        printf("the golden trace recorded: %s (%zu lines)\n", path, gold_lines(s_gold.text).size());
+        return;
+    }
+    std::string was;
+    if (FILE* f = std::fopen(path, "rb")) {
+        char b[65536];
+        std::size_t k;
+        while ((k = std::fread(b, 1, sizeof b, f)) > 0) was.append(b, k);
+        std::fclose(f);
+    }
+    CHECK(!was.empty(), "the golden trace: %s missing", path);
+    const auto a = gold_lines(was), b = gold_lines(s_gold.text);
+    int differ = 0;
+    for (std::size_t i = 0; i < std::max(a.size(), b.size()); i++) {
+        const std::string x = i < a.size() ? a[i] : "(none)", y = i < b.size() ? b[i] : "(none)";
+        if (gold_same(x, y)) continue;
+        if (++differ <= 4) printf("golden line %zu:\n  was %s\n  now %s\n", i + 1, x.c_str(), y.c_str());
+    }
+    CHECK(!was.empty() && differ == 0, "the golden trace (the praised swing-catch-climb flow and every other case): %d lines "
+          "differ of %zu", differ, a.size());
+    printf("the golden trace: %zu lines, %d differ\n", b.size(), differ);
+}
+
+// 1.0.1 (item 55 a) option climb_from_feet_direct as tools/test_climb.py asks it: CLIMB_FEET_DIRECT=0 Off, else On (its
+// default)
+static bool feet_direct_on() {
+    const char* e = std::getenv("CLIMB_FEET_DIRECT");
+    return !(e && *e == '0');
+}
+
 // ---- the lead's side (tasm2vr.cpp climb_ask): his hands on it
 struct Lead {
     ClimbAsk ask;
@@ -252,6 +400,7 @@ struct Lead {
         st = was = climb_drive_state();
         ask.throw_id = ask.jump_id = 0;
         ask.climbing = ask.wall_run = true;
+        ask.feet_direct = feet_direct_on();
         ask.per_metre = kSc;
         ask.eye_valid = true;
         ask.eye[2] = 1.65f * kSc;
@@ -310,6 +459,7 @@ struct Lead {
         was = st;
         game_step(dt);
         st = climb_drive_state();
+        gold_frame(ask, drive, st);
         for (int h = 0; h < 2; h++) {
             if (st.slips[h] != was.slips[h] || st.refused[h] != was.refused[h] || st.clambers != was.clambers) let_go(h);
         }
@@ -336,6 +486,7 @@ static void reset(int type, const Vec3& at, const Vec3& v) {
     f32(kPl + 0x19c) = 0, f32(kPl + 0x1a0) = 0, f32(kPl + 0x1a4) = 1;
     g.touch();
     climb_drive_stats();
+    gold_case();
 }
 
 static void setup() {
@@ -763,7 +914,94 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 30; i++) l.frame();
         CHECK(l.st.climbing && std::fabs(g.at.z - 0.6f) < 0.05f, "drawn down 0.6 m: %.2f m up, type %d", g.at.z, g.type);
     }
-    // any hands, webs, A, sticks and options in any order: what must always hold
+    // 1.0.1 (item 55 c) THE PRAISED FLOW, kept line by line in the golden trace: swinging into a building, a hand catches
+    // it, and the climb hand over hand (each hand in turn takes a hold higher on the wall and draws it down)
+    const auto climb_up = [&](Lead& l, int reps, const char* tag) {
+        int h = l.ask.hold[1].on && !l.ask.hold[0].on ? 1 : 0;
+        for (int r = 0; r < reps; r++) {
+            const int o = 1 - h;
+            l.hand[o] = {g.wall_x - g.at.x, o ? 0.2f : -0.2f, 1.7f};
+            l.hold(o);
+            for (int i = 0; i < 6; i++) l.frame(), say(tag, l);
+            l.let_go(h);
+            h = o;
+            for (int i = 0; i < 36; i++) l.hand[h].z -= 0.45f / 36, l.frame(), say(tag, l);
+            for (int i = 0; i < 12; i++) l.frame(), say(tag, l);
+        }
+    };
+    for (const float speed : {9.0f, 16.0f, 24.0f}) {  // G1: a hand catches the wall in the swing, before he touches it
+        s_gold.next = "G1 swing " + std::to_string(static_cast<int>(speed)) + " m/s, a hand catches the wall";
+        reset(19, {2.65f - 0.15f * speed * 0.8f, 0, 14}, {0.8f * speed, 0.6f * speed, 0});
+        Lead l;
+        l.swings = true;
+        l.web(1, {1, 4, 34});
+        int i = 0;
+        for (; i < 160 && g.at.x <= g.wall_x - kRadius - 0.45f; i++) l.frame(), say("G1 swing", l);
+        l.hand[0] = {g.wall_x - g.at.x, -0.2f, 1.4f};
+        l.hold(0);
+        l.drive.hold[1].on = false;  // (a hold taken stands the webs down: climb_stand_webs)
+        for (int k = 0; k < 72; k++) l.frame(), say("G1 catch", l);
+        CHECK(g.type == 26 && l.st.climbing && !l.st.running, "G1 a swing at %.0f m/s caught by a hand (after %d frames): type %d, "
+              "climbing %d, running %d", speed, i, g.type, l.st.climbing, l.st.running);
+        const float z0 = g.at.z;
+        climb_up(l, 4, "G1 climb");
+        CHECK(l.st.climbing && g.at.z > z0 + 1.0f, "G1 ... and climbed hand over hand %.2f m", g.at.z - z0);
+    }
+    {  // G2: the web let go 1.2 m out, no run: the game's own way onto the wall (not asked), then a hand on it and the climb
+        s_gold.next = "G2 swing 16 m/s, the game's own onto the wall, then a hand";
+        reset(19, {2.65f - 0.15f * 16 * 0.8f, 0, 14}, {0.8f * 16, 0.6f * 16, 0});
+        Lead l;
+        l.ask.wall_run = false;
+        l.swings = true;
+        l.web(1, {1, 4, 34});
+        for (int i = 0; i < 160 && g.at.x <= g.wall_x - kRadius - 1.2f; i++) l.frame(), say("G2 swing", l);
+        l.drive.hold[1].on = false;
+        for (int i = 0; i < 60; i++) l.frame(), say("G2 fly", l);
+        CHECK(g.type == 26 && !l.st.climbing, "G2 the game's own onto the wall: type %d", g.type);
+        l.hand[0] = {g.wall_x - g.at.x, -0.2f, 1.5f};
+        l.hold(0);
+        for (int i = 0; i < 20; i++) l.frame(), say("G2 hold", l);
+        const float z0 = g.at.z;
+        climb_up(l, 4, "G2 climb");
+        CHECK(l.st.climbing && g.at.z > z0 + 1.0f, "G2 ... climbed %.2f m", g.at.z - z0);
+    }
+    {  // G3: the swing's run on the wall, a hand takes hold 20 frames into it, then the climb
+        s_gold.next = "G3 swing 16 m/s, the run, a hand 20 frames into it";
+        reset(19, {2.65f - 0.15f * 16 * 0.8f, 0, 14}, {0.8f * 16, 0.6f * 16, 0});
+        Lead l;
+        l.swings = true;
+        l.web(1, {1, 4, 34});
+        int into = -1;
+        for (int i = 0; i < 160 && into < 20; i++) {
+            l.frame(), say("G3 swing", l);
+            if (l.st.runs != l.was.runs) l.drive.hold[1].on = false, into = 0;
+            else if (into >= 0) into++;
+        }
+        CHECK(into == 20 && l.st.running, "G3 the run (%d frames, running %d)", into, l.st.running);
+        l.hand[0] = {g.wall_x - g.at.x, -0.2f, 1.5f};
+        l.hold(0);
+        for (int i = 0; i < 40; i++) l.frame(), say("G3 hold", l);
+        const float z0 = g.at.z;
+        climb_up(l, 4, "G3 climb");
+        CHECK(l.st.climbing && g.at.z > z0 + 1.0f, "G3 ... climbed %.2f m", g.at.z - z0);
+    }
+    {  // G4: from his feet a hold drawn down takes him up, then the climb
+        s_gold.next = "G4 from his feet, then the climb";
+        reset(13, {2.5f, 0, 0}, {0, 0, 0});
+        for (int i = 0; i < 3; i++) g.touch();
+        Lead l;
+        l.hand[0] = {g.wall_x - g.at.x, -0.2f, 1.3f};
+        l.hold(0);
+        for (int i = 0; i < 20; i++) l.frame(), say("G4 feet", l);
+        for (int i = 0; i < 40; i++) l.hand[0].z -= 0.6f / 40, l.frame(), say("G4 feet", l);
+        for (int i = 0; i < 30; i++) l.frame(), say("G4 up", l);
+        const float z0 = g.at.z;
+        climb_up(l, 4, "G4 climb");
+        CHECK(l.st.climbing && g.at.z > z0 + 1.0f, "G4 from his feet, climbed %.2f m", g.at.z - z0);
+    }
+    // any hands, webs, A, sticks and options in any order: what must always hold (the golden trace: one case, its hash)
+    gold_end();
+    s_gold.held = true;
     for (int seed = 1; seed <= 3000; seed++) {
         std::srand(static_cast<unsigned>(seed));
         const auto r = [] { return static_cast<float>(std::rand() % 10000) / 9999.0f; };
@@ -820,6 +1058,162 @@ int main(int argc, char** argv) {
         }
         g_all++;
     }
+    s_gold.held = false;
+
+    // 1.0.1 (item 55 a, option climb_from_feet_direct; the owner's moment: his hands on a wall from his feet, drawn down):
+    // F1-F3, with the game's jump start modelled (its 500 ms before it asks for the wall), outside the golden trace
+    gold_end();
+    s_gold.skip = true;
+    struct Feet {
+        bool r2 = false, through = false, wall = false, climbing = false;
+        double pulled = -1, on_wall = -1;
+        float up = 0;
+        long presses = 0, lifts = 0, jumps = 0;
+    };
+    const auto from_feet = [&](bool direct, float x, bool stuck, const char* tag) {
+        reset(13, {x, 0, 0}, {0, 0, 0});
+        for (int i = 0; i < 3; i++) g.touch();
+        g.jump_wait = 0.5;
+        g.feet_stuck = stuck;
+        Lead l;
+        l.ask.feet_direct = direct;
+        l.hand[0] = {g.wall_x - g.at.x, -0.2f, 1.3f};
+        l.hold(0);
+        Feet f;
+        const long lifts0 = l.st.feet_lifts, jumps0 = l.st.feet_jumps;
+        for (int i = 0; i < 20; i++) l.frame(), say(tag, l);
+        climb_drive_stats();
+        f.pulled = g_test_time;
+        for (int i = 0; i < 100; i++) {
+            if (i < 40) l.hand[0].z -= 0.6f / 40;
+            l.frame(), say(tag, l);
+            f.r2 = f.r2 || l.st.want_jump || g.r2;
+            f.through = f.through || g.type == 31;
+            if (g.type == 26 && f.on_wall < 0) f.on_wall = g_test_time - f.pulled;
+        }
+        f.presses = climb_drive_stats().presses;
+        f.wall = g.type == 26;
+        f.climbing = l.st.climbing;
+        f.up = g.at.z;
+        f.lifts = l.st.feet_lifts - lifts0, f.jumps = l.st.feet_jumps - jumps0;
+        return f;
+    };
+    {  // F1: the owner's moment. Off: 1.0.0's (R2, the game's jump, its half second, then the wall); On: straight on
+        const Feet off = from_feet(false, 2.6f, false, "F1 off");
+        const Feet on = from_feet(true, 2.6f, false, "F1 on");
+        CHECK(off.r2 && off.presses == 1 && off.lifts == 0 && off.through && off.wall && off.on_wall > 0.6,
+              "F1 Off (as 1.0.0): R2 %d (presses %ld), the jump, then AirToWall %d, on the wall %d after %.2f s", off.r2,
+              off.presses, off.through, off.wall, off.on_wall);
+        CHECK(!on.r2 && on.presses == 0 && on.lifts == 1 && on.jumps == 0, "F1 On: no R2 (%d, presses %ld), lifted %ld, the jump "
+              "after it %ld", on.r2, on.presses, on.lifts, on.jumps);
+        CHECK(on.through && on.wall && on.climbing && on.on_wall > 0 && on.on_wall < 0.35 && on.on_wall < off.on_wall - 0.3,
+              "F1 On: straight onto the wall (AirToWall %d, its 100 ms kept) %.2f s after the pull began (Off %.2f s)", on.through,
+              on.on_wall, off.on_wall);
+        CHECK(std::fabs(on.up - 0.6f) < 0.05f && std::fabs(off.up - 0.6f) < 0.05f,
+              "F1 his body where his hands hold: drawn down 0.6 m, %.2f m up (Off %.2f)", on.up, off.up);
+        const Feet far = from_feet(true, 2.5f, false, "F1 far");  // (G4's place: 14 cm from the wall, drawn to it)
+        CHECK(!far.r2 && far.through && far.wall && far.on_wall < 0.5 && far.on_wall < off.on_wall - 0.2,
+              "F1 On, 14 cm from the wall: drawn to it, on it after %.2f s, no R2 (%d)", far.on_wall, far.r2);
+        printf("F1 from his feet, the pull to OnWall: Off (R2, the game's jump, its 500 ms) %.2f s; On (no R2, lifted) %.2f s; "
+               "On 14 cm from the wall %.2f s\n", off.on_wall, on.on_wall, far.on_wall);
+    }
+    {  // F2: a game that keeps him on his feet: the lift for kFeetLiftWait, then its jump as before: he is still on the wall
+        const Feet f = from_feet(true, 2.6f, true, "F2 stuck");
+        CHECK(f.lifts == 1 && f.jumps == 1 && f.r2 && f.presses == 1 && f.wall && f.climbing && std::fabs(f.up - 0.6f) < 0.05f,
+              "F2 kept on his feet: lifts %ld, then the jump as before %ld (R2 %d), on the wall %d after %.2f s, %.2f m up",
+              f.lifts, f.jumps, f.r2, f.wall, f.on_wall, f.up);
+    }
+    {  // F3: let go while the lift has him still on his feet: his weight his own again, no R2
+        reset(13, {2.6f, 0, 0}, {0, 0, 0});
+        for (int i = 0; i < 3; i++) g.touch();
+        g.feet_stuck = true;
+        const float w0 = g.weight();
+        Lead l;
+        l.ask.feet_direct = true;
+        l.hand[0] = {g.wall_x - g.at.x, -0.2f, 1.3f};
+        l.hold(0);
+        for (int i = 0; i < 20; i++) l.frame();
+        int lifted = 0;
+        for (int i = 0; i < 40 && lifted < 3; i++) l.hand[0].z -= 0.6f / 40, l.frame(), lifted += l.st.feet_lift ? 1 : 0;
+        const float w_lift = g.weight();
+        l.both_off();
+        for (int i = 0; i < 3; i++) l.frame();
+        CHECK(lifted == 3 && w_lift < 1 && g.type == 13 && std::fabs(g.weight() - w0) < 1e-3f && !l.st.want_jump,
+              "F3 let go on his feet: weight %.1f in the lift, then %.1f (his own %.1f), type %d, R2 %d", w_lift, g.weight(), w0,
+              g.type, l.st.want_jump);
+    }
+    {  // F4: on his feet in the game's Run (its auto edge jump comes before "Falling"): no lift, the jump as before
+        reset(15, {2.6f, 0, 0}, {0, 0, 0});
+        for (int i = 0; i < 3; i++) g.touch();
+        Lead l;
+        l.ask.feet_direct = true;
+        l.hand[0] = {g.wall_x - g.at.x, -0.2f, 1.3f};
+        l.hold(0);
+        const long lifts0 = l.st.feet_lifts;
+        bool r2 = false, lift = false;
+        for (int i = 0; i < 20; i++) l.frame();
+        for (int i = 0; i < 20; i++) l.hand[0].z -= 0.3f / 20, l.frame(), r2 = r2 || l.st.want_jump, lift = lift || l.st.feet_lift;
+        CHECK(r2 && !lift && l.st.feet_lifts == lifts0 && g.weight() > 10, "F4 from Run: R2 %d (the jump as before), lifted %d, "
+              "weight %.1f", r2, lift, g.weight());
+    }
+    // 1.0.1 (move87) M1: a snap turn while a hand holds the wall: the hand goes round his head in one step; the hold stays, he
+    // follows it (up to 1.0.0 a 90 degree one stretched it past kClimbSlip and he fell). Without a turn the slip is as it was
+    for (const bool told : {true, false}) {
+        for (const float deg : {45.0f, 60.0f, 90.0f, -90.0f}) {
+            reset(32, {2.4f, 0, 10}, {0, 0, -3});
+            Lead l;
+            l.hold(0);
+            for (int i = 0; i < 72; i++) l.frame();
+            const long slips = l.st.slips[0];
+            const Vec3 h = l.hand[0];
+            const float c = std::cos(deg * 0.0174533f), s = std::sin(deg * 0.0174533f);
+            l.hand[0] = {h.x * c - h.y * s, h.x * s + h.y * c, h.z};
+            l.ask.turned = told;
+            float fast = 0;
+            for (int i = 0; i < 22; i++) l.frame(), fast = std::max(fast, l.st.climb_speed);
+            l.ask.turned = false;
+            for (int i = 0; i < 36; i++) l.frame();
+            if (told) {
+                CHECK(l.st.slips[0] == slips && l.st.climbing && l.st.stretch[0] < 0.03f && fast <= kClimbFastest + 0.01f,
+                      "M1 a snap turn of %.0f: slips %ld, holds %d, the arm %.2f m off after it, %.1f m/s", deg,
+                      l.st.slips[0] - slips, l.st.climbing, l.st.stretch[0], fast);
+            } else if (deg > 80) {  // (to the other side the hand goes only 0.2 m along the wall)
+                CHECK(l.st.slips[0] > slips, "M1 a hand 0.6 m off its hold with no turn: it slips as before");
+            }
+        }
+    }
+    // 1.0.1 (rev_move) M2: a snap turn as he pulls himself up to the edge of a roof: over it all the same, and he stands on it
+    for (const bool game_finds : {true, false}) {
+        for (const float deg : {45.0f, 90.0f, -90.0f}) {
+            reset(32, {2.4f, 0, 28.0f}, {0, 0, -1});
+            g.roof_found = game_finds;
+            Lead l;
+            l.hold(0);
+            for (int i = 0; i < 30; i++) l.frame();
+            const long c = l.st.clambers, slips = l.st.slips[0];
+            int since = -1;
+            for (int i = 0; i < 500 && l.st.clambers == c; i++) {
+                if (since < 0 && g.at.z > g.top - 1.9f) {
+                    const Vec3 h = l.hand[0];
+                    const float co = std::cos(deg * 0.0174533f), si = std::sin(deg * 0.0174533f);
+                    l.hand[0] = {h.x * co - h.y * si, h.x * si + h.y * co, h.z};
+                    since = 0;
+                }
+                l.ask.turned = since >= 0 && since++ < 22;
+                if (l.hand[0].z > 1.0f) l.hand[0].z -= 0.01f;
+                l.frame();
+                if (l.hand[0].z <= 1.0f && l.ask.hold[0].on && g.at.z < g.top - 0.9f) l.hand[0] = {0.4f, -0.2f, 1.6f}, l.hold(0);  // (hand over hand, at the wall again)
+            }
+            CHECK(since > 0 && l.st.clambers > c && l.st.slips[0] == slips, "M2 a snap turn of %.0f under the edge (%s way): turned %d, "
+                  "%ld clambers, %ld slips, at %.1f", deg, game_finds ? "the game's" : "the port's", since, l.st.clambers - c,
+                  l.st.slips[0] - slips, g.at.z);
+            l.ask.turned = false;
+            for (int i = 0; i < 150; i++) l.frame();
+            CHECK(g.at.z >= g.top - 0.05f && g.at.x > g.wall_x - 0.4f && g.type == 13, "M2 ... he stands on it: (%.2f, %.2f), type %d",
+                  g.at.x, g.at.z, g.type);
+        }
+    }
+    gold_check();
     printf("climb_drive_test: %d checks, %d failed\n", g_all, g_bad);
     return g_bad != 0;
 }

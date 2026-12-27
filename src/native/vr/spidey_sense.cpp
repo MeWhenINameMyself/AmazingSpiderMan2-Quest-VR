@@ -5,6 +5,7 @@
 // bias); what each function does and takes: notes session 23, read in the disassembly.
 #include "vr/spidey_sense.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -13,6 +14,8 @@
 #include "core/crash.h"
 #include "core/log.h"
 #include "game/guest.h"
+#include "vr/flash_time.h"  // 1.0.1 (item 101)
+#include "vr/web_sound.h"  // 1.0.1 (who takes the sound queue)
 
 namespace tvr {
 namespace {
@@ -41,8 +44,11 @@ std::atomic<int> g_answer{0};          // 1 the slow motion began, -1 refused
 std::atomic<bool> g_sense_silent{false};  // ... and the game's sound did not play
 constexpr int kSoundMost = 4;
 std::atomic<const char*> g_sounds[kSoundMost];
+std::atomic<double> g_sound_at[kSoundMost];  // 1.0.1 (item 88): when it was asked for
+playlog::Sounds g_sounds_told;
 std::atomic<long> g_played{0}, g_hook_runs{0};
 std::atomic<double> g_drained_at{-100};  // 0.6.10 when the game's step last took the queue (hit_stop_clock)
+web_sound::Takers g_takers;              // 1.0.1 ... the gameplay's step or the HUD's update (the game's thread only)
 SenseRun g_run;                        // the port's slow motion (the hook's)
 std::uint32_t g_buffer = 0;            // guest memory for a sound's handle, place and name
 
@@ -64,6 +70,8 @@ bool calls_allowed() {
     return g_host.cpu_call != nullptr && !s_blocked;
 }
 
+thread_local bool t_port_sound = false;  // 1.0.1 (item 77, web_sound.h drop_tension)
+
 bool play_event(const char* name) {
     const std::uint32_t manager = rd(kSoundManager + kBias);
     const std::size_t len = std::strlen(name);
@@ -78,7 +86,9 @@ bool play_event(const char* name) {
     std::memset(p, 0, 0xC0);
     std::memcpy(p + 0x60, name, len + 1);
     const std::uint32_t args[7] = {g_buffer, manager, g_buffer + 0x60, g_buffer + 0x40, 0, 1, 1};
+    t_port_sound = true;
     game_call(kPlayEvent, args, 7);
+    t_port_sound = false;
     game_call(kReleaseHandle, &g_buffer, 1);
     g_played.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -87,6 +97,7 @@ bool play_event(const char* name) {
 // 0.6.5 the hit-stop (hit_stop.h): the frame's word, and the hook's side
 std::atomic<bool> g_stop_allowed{false};
 std::atomic<double> g_stop_asked{-1};  // when a hard punch asked (hit_stop_clock), -1 none
+std::atomic<int> g_stop_ms{kHitStopMs};  // 1.0.1 (item 51, combat_impact): how long it asked for
 std::atomic<bool> g_stop_froze{false};  // the game has done it (its hint)
 HitStop g_stop;
 static_assert(kHitStopFactor != kSenseFactor && kHitStopFactor != kSenseRampFactor,
@@ -103,6 +114,54 @@ SlowNow slow_now() {
     s.factor = rd_int(kSlowFactor);
     s.clock = spidey_game_time_scale();
     return s;
+}
+
+// The port's sounds asked for this step, played (the game's thread: the gameplay's step hook, or 1.0.1 the HUD's update in a
+// step whose gameplay the game skipped)
+int take_sounds() {
+    int played = 0;
+    for (auto& s : g_sounds) {
+        const char* name = s.exchange(nullptr, std::memory_order_relaxed);
+        if (name == nullptr) continue;
+        const bool ok = calls_allowed() && play_event(name);
+        played += ok ? 1 : 0;
+        g_sounds_told.begun(name, g_sound_at[&s - g_sounds].load(std::memory_order_relaxed), hit_stop_clock(), ok);  // 1.0.1 (item 88)
+    }
+    g_drained_at.store(g_takers.taken_at, std::memory_order_relaxed);  // 0.6.10 (game_sounds_work)
+    return played;
+}
+
+// 1.0.1 (item 101): the Flash's (vr/flash_time.h): what the frame says, what the hook did
+struct WorldSlow {
+    std::atomic<bool> ask{false}, on{false};
+    std::atomic<int> factor{flash_time::kSpeeds[0]}, hold{kHoldLet}, answer{0};
+    std::atomic<long> again{0};
+    SenseRun run{flash_time::kSpeeds[0], flash_time::kEase};  // (the hook's)
+} g_world;
+void world_slow_step() {
+    WorldSlow& w = g_world;
+    const bool ask = w.ask.exchange(false, std::memory_order_relaxed);
+    if (!ask && !w.run.on()) return;
+    if (ask) w.run.factor(w.factor.load(std::memory_order_relaxed));
+    const SlowNow now = slow_now();
+    const SenseStep what = w.run.step(now, now.ms > 0 && g_stop.running(now), ask, 0, static_cast<SenseHold>(w.hold.load(std::memory_order_relaxed)), calls_allowed);
+    bool begun = false;
+    if (what.what == SenseDo::kStart || what.what == SenseDo::kAgain) {
+        const std::uint32_t args[3] = {static_cast<std::uint32_t>(w.run.factor()), static_cast<std::uint32_t>(what.ms), 0};
+        game_call(kSetSlowMotion, args, 3);
+        begun = w.run.began(slow_now(), what.what);
+        if (begun && what.what == SenseDo::kAgain) w.again.fetch_add(1, std::memory_order_relaxed);
+    } else if (what.what == SenseDo::kLonger) {
+        if (int* ms = guest_ptr<int>(kSlowState + 0x10 + kBias)) *ms = what.ms;
+    } else if (what.what == SenseDo::kEase) {
+        const std::uint32_t args[3] = {static_cast<std::uint32_t>(w.run.ramp()), static_cast<std::uint32_t>(what.ms), 0};
+        game_call(kSetSlowMotion, args, 3);
+    } else if (what.what == SenseDo::kEnd) {
+        const std::uint32_t none = 0;
+        game_call(kEndSlowMotion, &none, 1);
+    }
+    if (ask) w.answer.store(begun ? 1 : -1, std::memory_order_relaxed);
+    w.on.store(w.run.on(), std::memory_order_relaxed);
 }
 
 SpideyGesture g_gesture;
@@ -144,28 +203,60 @@ bool spidey_slowmo_hook(Cpu& cpu) {
     }
     if (ask) g_answer.store(begun ? 1 : -1, std::memory_order_relaxed);
     g_run_on.store(g_run.on(), std::memory_order_relaxed);
-    for (auto& s : g_sounds) {
-        const char* name = s.exchange(nullptr, std::memory_order_relaxed);
-        if (name != nullptr && calls_allowed()) play_event(name);
-    }
-    g_drained_at.store(hit_stop_clock(), std::memory_order_relaxed);  // 0.6.10 (game_sounds_work)
+    world_slow_step();  // 1.0.1 (item 101)
+    g_takers.step(hit_stop_clock());  // 1.0.1 (web_sound.h Takers)
+    take_sounds();
     return false;
+}
+
+void world_slow_say(int factor, bool ask, SenseHold hold) {
+    g_world.hold.store(hold, std::memory_order_relaxed);
+    if (ask) g_world.factor.store(factor, std::memory_order_relaxed), g_world.ask.store(true, std::memory_order_relaxed);
+    else if (hold == kHoldEnd) g_world.ask.store(false, std::memory_order_relaxed);  // (one the game never answered)
+}
+int world_slow_answer() { return g_world.answer.exchange(0, std::memory_order_relaxed); }
+bool world_slow_on() { return g_world.on.load(std::memory_order_relaxed); }
+long world_slow_again() { return g_world.again.exchange(0, std::memory_order_relaxed); }
+
+void game_sounds_hud_step() {
+    if (!g_takers.hud(hit_stop_clock())) return;  // (a step whose gameplay the game skipped: web_sound.h Takers)
+    if (take_sounds() > 0) {
+        static bool s_told = false;
+        if (!s_told) {
+            s_told = true;
+            LOGI("vr: 1.0.1 the port's sounds played while the game holds its play (the HUD's step took them): a web shot "
+                 "sounds as it leaves his hand");
+        }
+    }
 }
 
 void hit_stop_allow(bool on) { g_stop_allowed.store(on, std::memory_order_relaxed); }
 bool hit_stop_froze() { return g_stop_froze.load(std::memory_order_relaxed); }
-void hit_stop_ask() { g_stop_asked.store(hit_stop_clock(), std::memory_order_relaxed); }
+void hit_stop_ask(int ms) {
+    g_stop_ms.store(std::clamp(ms, kHitStopLeastMs, kHitStopMostMs), std::memory_order_relaxed);
+    g_stop_asked.store(hit_stop_clock(), std::memory_order_relaxed);
+}
 
 void hit_stop_step() {
     const double asked_at = g_stop_asked.exchange(-1, std::memory_order_relaxed);
     const bool allowed = g_stop_allowed.load(std::memory_order_relaxed);
     if (asked_at < 0 && !g_stop.on()) return;  // (the option off: never past here but to end a freeze it was turned off in)
     const double now = hit_stop_clock();
-    const HitStopDo what = g_stop.step(slow_now(), allowed, calls_allowed(), asked_at, now);
+    const int ms = g_stop_ms.load(std::memory_order_relaxed);  // 1.0.1: the blow's weight (1.0.0: always kHitStopMs)
+    const HitStopDo what = g_stop.step(slow_now(), allowed, calls_allowed(), asked_at, now, ms);
     if (what == HitStopDo::kFreeze) {
-        const std::uint32_t args[3] = {static_cast<std::uint32_t>(kHitStopFactor), static_cast<std::uint32_t>(kHitStopMs), 0};
+        const std::uint32_t args[3] = {static_cast<std::uint32_t>(kHitStopFactor), static_cast<std::uint32_t>(ms), 0};
         game_call(kSetSlowMotion, args, 3);
-        g_stop.began(slow_now(), now);
+        g_stop.began(slow_now(), now, ms);
+        static int s_told_ms[4] = {};  // 1.0.1: each length once
+        for (int& t : s_told_ms) {
+            if (t == ms) break;
+            if (t == 0) {
+                t = ms;
+                if (ms != kHitStopMs) LOGI("vr: 1.0.1 combat: hit-stop by the blow's weight: %d ms (%s)", ms, g_stop.on() ? "done" : "not taken");
+                break;
+            }
+        }
         if (g_stop.on()) g_stop_froze.store(true, std::memory_order_relaxed);
         static bool s_told = false;
         if (!s_told) {
@@ -187,9 +278,39 @@ HitStopCount hit_stop_stats() {
 bool game_sound(const char* event) {
     for (auto& s : g_sounds) {
         const char* none = nullptr;
-        if (s.compare_exchange_strong(none, event, std::memory_order_relaxed)) return true;
+        if (s.load(std::memory_order_relaxed) == nullptr) g_sound_at[&s - g_sounds].store(hit_stop_clock(), std::memory_order_relaxed);
+        if (s.compare_exchange_strong(none, event, std::memory_order_relaxed)) {
+            g_sounds_told.asked(event, true);
+            return true;
+        }
     }
+    g_sounds_told.asked(event, false);
     return false;
+}
+
+playlog::Sounds& sounds_told() { return g_sounds_told; }
+
+bool port_sound_playing() { return t_port_sound; }
+
+Ears g_ears;
+long g_ears_heard = 0;
+void ears_say(const Ears& ears) { g_ears = ears; }
+long ears_heard() { return g_ears_heard; }
+bool ear_hook(Cpu& cpu) {
+    const std::uint32_t* r = guest_regs(cpu);
+    if (!g_ears.on || r == nullptr || r[0] == 0 || !calls_allowed()) return false;
+    const std::uint32_t engine = rd(r[0] + 0x2a0);
+    if (engine == 0 || (engine & 3u) != 0) return false;
+    float place[3], way[6];
+    for (int i = 0; i < 3; i++) place[i] = g_ears.eye[i] * 0.01f, way[i] = g_ears.fwd[i], way[i + 3] = g_ears.up[i];
+    for (float f : place) if (!std::isfinite(f)) return false;
+    for (float f : way) if (!std::isfinite(f)) return false;
+    std::uint32_t a[4] = {engine}, b[7] = {engine};
+    std::memcpy(a + 1, place, sizeof place), std::memcpy(b + 1, way, sizeof way);
+    game_call(0xbd4508, a, 4);
+    game_call(0xbd4540, b, 7);
+    g_ears_heard++;
+    return true;  // (the game's own is its camera's, every fifth step)
 }
 
 bool game_sounds_work() {

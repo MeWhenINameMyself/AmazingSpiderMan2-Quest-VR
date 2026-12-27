@@ -18,6 +18,10 @@
 #include <vector>
 
 #include "vr/space_warp.cpp"
+#include "vr/overlay.h"
+#if __has_include("vr/people_blood.h")
+#include "vr/people_blood.h"
+#endif
 
 namespace tvr {
 void vlogf(int level, const char* fmt, va_list ap) {
@@ -428,6 +432,189 @@ void compare(const char* what, const Result& base, const Result& got, const Warp
     check(other_bad == 0, "every other dot: as without the webs, bit for bit", other_bad);
 }
 
+// 1.0.1 (item 59 B): the fight's prompts (combat_marks.h) in the motion: where the overlay's picture of each eye shows a line of
+// them, the motion image has their own step and depth; hidden behind a wall as there; every other dot as without them.
+#ifdef TVR_WARP_MARKS
+Overlay g_ov;
+OverlayFrame g_of[2];
+template <int F>
+void marks_into_motion(int w, int h, int e) {
+    const Pose eye{Vec3{kEyeX[e], 0, 0}, quest::Quat{0, 0, 0, 1}};
+    g_ov.draw_marks_motion(g_of[F], w, h, eye, kFov, e);
+}
+OverlayFrame prompt(int kind, Vec3 at, float size) {
+    OverlayFrame f;
+    const WarpDepthRows r = rows();
+    f.depth.valid = true;
+    f.depth.p22 = r.p22, f.depth.p23 = r.p23, f.depth.p32 = r.p32, f.depth.p33 = r.p33;
+    f.depth.forward = r.forward, f.depth.scale = r.scale;
+    f.eye_depth[0] = g_scene_depth[0], f.eye_depth[1] = g_scene_depth[1];
+    f.marks[0].kind = kind, f.marks[0].at = at, f.marks[0].size = size, f.marks[0].way = Vec3{0, -1, 0};
+    f.marks[0].rgb = 0xffffff;
+    f.mark_count = 1;
+    return f;
+}
+void prompt_case(const char* what, const Result& base, int kind, Vec3 then, Vec3 now, bool same) {
+    const float size = 0.15f, wall = 0.20f + 0.35f + 0.02f * 0.20f;
+    g_of[0] = prompt(kind, then, size), g_of[1] = prompt(kind, now, size);
+    // the eyes' pictures of this frame's prompt, on black
+    std::vector<unsigned char> seen[2];
+    for (int e = 0; e < 2; e++) {
+        GLuint tex = 0, fb = 0;
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, kW, kH);
+        glGenFramebuffers(1, &fb);
+        glBindFramebuffer(GL_FRAMEBUFFER, fb);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glBindSampler(0, 0);
+        const Pose eye{Vec3{kEyeX[e], 0, 0}, quest::Quat{0, 0, 0, 1}};
+        g_ov.draw_eye(g_of[1], tex, kW, kH, eye, kFov, e);
+        glBindFramebuffer(GL_FRAMEBUFFER, fb);
+        seen[e].resize(kW * kH * 4);
+        glReadPixels(0, 0, kW, kH, GL_RGBA, GL_UNSIGNED_BYTE, seen[e].data());
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &fb);
+        glDeleteTextures(1, &tex);
+    }
+    check(g_ov.draws_marks(), "the prompts' motion program is built");
+    WarpWebs w1 = webs_of(WebStrand{}), w2 = w1;
+    w1.marks = marks_into_motion<0>, w2.marks = marks_into_motion<1>;
+    long a = 0, b = 0;
+    g_ov.marks_motion(a, b);
+    const Result got = run(&w1, &w2);
+    g_ov.marks_motion(a, b);
+    check(got.st == base.st, "the prompts leave the GL state as the pass does");
+    check(same ? a == 2 && b == 2 : a == 0 && b == 4, "counted: moved on in both eyes, or new", a * 10 + b);
+    const float ahead = -now.z, mark_depth = 1.0f - depth_of(ahead);
+    float want[3] = {0, 0, 0};
+    if (same) {
+        want[0] = (now.x - then.x) / ahead, want[1] = (now.y - then.y) / ahead;
+    }
+    int lit = 0, missed = 0, mine = 0, far_off = 0, hidden = 0;
+    for (int e = 0; e < 2; e++) {
+        const float cx = ((now.x - kEyeX[e]) / ahead * 0.5f + 0.5f) * kW, cy = (now.y / ahead * 0.5f + 0.5f) * kH;
+        const float half = size / ahead * 0.5f * kW;
+        for (int i = 0; i < kW * kH; i++) {
+            const float* g = &got.im.motion[e][i * 4];
+            double m = 0;
+            for (int k = 0; k < 3; k++) m = std::max(m, double(std::fabs(g[k] - want[k])));
+            const bool as_mark = m < 2e-3 && g[3] == 0.0f && std::fabs(got.im.depth[e][i] - mark_depth) < 2e-5;
+            const bool as_base = std::memcmp(g, &base.im.motion[e][i * 4], 4 * sizeof(float)) == 0 &&
+                                 got.im.depth[e][i] == base.im.depth[e][i];
+            const int x = i % kW, y = i / kW;
+            const bool in = std::fabs(x + 0.5f - cx) < half + 1 && std::fabs(y + 0.5f - cy) < half + 1;
+            const int dx = std::min(kDW - 1, static_cast<int>((x + 0.5f) / kW * kDW));
+            const bool walled = scene_metres((dx + 0.5f) / kDW, 0) < 0.25f && ahead > wall;
+            if (in && walled) hidden++;
+            if (!as_base) {
+                if (as_mark && in && !walled) mine++;
+                else far_off++;
+            }
+            if (seen[e][i * 4 + 1] > 150) {
+                lit++;
+                missed += as_mark ? 0 : 1;
+            }
+        }
+    }
+    std::printf("%s: %d dots of its lines in the eyes' pictures, %d of them without its own movement; %d dots given it, %d "
+                "others changed, %d behind the near wall\n", what, lit, missed, mine, far_off, hidden);
+    check(lit > 60, "the prompt shows in the eyes", lit);
+    check(missed == 0, "every dot of its lines moves with it", missed);
+    check(far_off == 0, "nothing else changed", far_off);
+    check(mine < 5 * lit, "its lines, not its whole square", mine);
+    check(hidden > 20, "part of it lies behind the near wall", hidden);
+}
+// 1.0.1 (item 73): a bite's splash (people_blood.h): solid dark red dots in both eyes, all 40 of them, hidden by what stands before them.
+#if __has_include("vr/people_blood.h")
+void splash() {
+    blood::Splashes s;
+    double now = 5;
+    s.add(Vec3{0.05f, 0, 0}, Vec3{0.7f, 0.2f, 0.6f}, 1.0f, Vec3{0, 0, 0}, now);
+    s.add(Vec3{0.05f, 0, 0}, Vec3{-0.7f, 0.2f, 0.6f}, 1.0f, Vec3{0, 0, 0}, now);
+    s.add(Vec3{0.05f, 0, 0}, Vec3{0.1f, 0.2f, 0.9f}, 1.0f, Vec3{0, 0, 0}, now);  // (the most drops there can be)
+    for (int i = 0; i < 6; i++) now += 1 / 72.0, s.step(1 / 72.0f, now);
+    OverlayFrame f = prompt(kMarkArrow, Vec3{0, 0, -0.45f}, 0.1f);
+    f.mark_count = 0;
+
+    s.each(now, [&](const Vec3& at, const Vec3& v, const blood::Drop& d, float solid) {
+        CombatMark& m = f.blood[f.blood_count++];  // (the world's z up to the room's y up, half a metre ahead)
+        m.kind = d.kind, m.at = Vec3{at.x, at.z, -0.45f - at.y}, m.way = Vec3{v.x, v.z, -v.y} * 0.01f;
+        m.size = d.size, m.alpha = solid, m.pulse = d.seed, m.rgb = blood::kRim, m.line = blood::kInside;
+    });
+    // (item 99: a batch holds 32 now and 40 drops are the most there can be, people_blood.h kMost = kBloodMarksMax: two batches, the last one not full)
+    static_assert(blood::kMost == kBloodMarksMax && kBloodMarksMax > kCombatMarksMax && kBloodMarksMax % kCombatMarksMax != 0);
+    check(f.blood_count == s.count() && f.blood_count == kBloodMarksMax, "as many drops as there can be, more than one batch of marks", f.blood_count);
+    const int all = f.blood_count;
+    int red[4][2] = {}, other = 0, behind = 0;
+    for (int pass = 0; pass < 4; pass++) {  // whole; the first batch alone; none; no depth of the game's known
+        f.blood_count = pass == 1 ? kCombatMarksMax : pass == 2 ? 0 : all;
+        f.depth.valid = pass != 3;
+        if (pass == 3) f.eye_depth[0] = f.eye_depth[1] = 0;
+        for (int e = 0; e < 2; e++) {
+            GLuint tex = 0, fb = 0;
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, kW, kH);
+            glGenFramebuffers(1, &fb);
+            glBindFramebuffer(GL_FRAMEBUFFER, fb);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+            glClearColor(0.5f, 0.6f, 0.5f, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glBindSampler(0, 0);
+            g_ov.draw_eye(f, tex, kW, kH, Pose{Vec3{kEyeX[e], 0, 0}, quest::Quat{0, 0, 0, 1}}, kFov, e);
+            glBindFramebuffer(GL_FRAMEBUFFER, fb);
+            std::vector<unsigned char> px(kW * kH * 4);
+            glReadPixels(0, 0, kW, kH, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            if (const char* out = std::getenv("SPLASH_OUT"); out != nullptr && pass != 2) {
+                std::FILE* p = std::fopen((std::string(out) + "/splash" + std::to_string(pass) + std::to_string(e) + ".ppm").c_str(), "wb");
+                if (p != nullptr) {
+                    std::fprintf(p, "P6 %d %d 255\n", kW, kH);
+                    for (int y = kH - 1; y >= 0; y--) for (int x = 0; x < kW; x++) std::fwrite(&px[static_cast<size_t>(y * kW + x) * 4], 1, 3, p);
+                    std::fclose(p);
+                }
+            }
+            for (int i = 0; i < kW * kH; i++) {
+                const unsigned char* c = &px[static_cast<size_t>(i) * 4];
+                const bool still = std::abs(c[0] - 128) < 3 && std::abs(c[1] - 153) < 3 && std::abs(c[2] - 128) < 3;
+                const bool is = c[0] > 60 && c[1] < 40 && c[2] < 48;
+                const int dx = std::min(kDW - 1, static_cast<int>((i % kW + 0.5f) / kW * kDW));
+                if (is) red[pass][e]++;
+                else if (!still && pass == 2) other++;
+                if (is && pass == 0 && scene_metres((dx + 0.5f) / kDW, 0) < 0.25f) behind++;
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glDeleteFramebuffers(1, &fb);
+            glDeleteTextures(1, &tex);
+        }
+    }
+    std::printf("a splash: %d drops, dots %d %d; the first batch %d %d; none %d %d; without the game's depth %d %d; %d before the near wall\n", all, red[0][0],
+                red[0][1], red[1][0], red[1][1], red[2][0], red[2][1], red[3][0], red[3][1], behind);
+    for (int e = 0; e < 2; e++) {
+        check(red[0][e] > 60, "the splash shows in each eye", red[0][e]);
+        check(red[0][e] > red[1][e], "... every batch of it", red[1][e]);
+        check(red[2][e] == 0 && other == 0, "none: the eye's picture untouched", other);
+        check(red[3][e] >= red[0][e], "... and without the game's depth it is all there", red[3][e]);
+    }
+    check(behind == 0, "nothing of it before what stands nearer", behind);
+}
+#else
+void splash() {}
+#endif
+void prompts(const Result& base) {
+    splash();
+    const Vec3 now{0.08f, 0.02f, -0.6f};
+    prompt_case("an arrow moved on", base, kMarkArrow, now - Vec3{0.03f, 0.015f, 0}, now, true);
+    prompt_case("a strike circle moved on", base, kMarkCircle, now - Vec3{0.03f, 0.015f, 0}, now, true);
+    prompt_case("a counter cue moved on", base, kMarkCue, now + Vec3{0.03f, 0, 0}, now, true);
+    prompt_case("a new one (the last 0.7 m off)", base, kMarkArrow, now + Vec3{-0.7f, 0, 0}, now, false);
+}
+#else
+void prompts(const Result&) { check(false, "the fight's prompts have no movement of their own in the made frames"); }
+#endif
+
 }  // namespace
 
 int main() {
@@ -493,6 +680,7 @@ int main() {
         const Result got = run(nullptr, &held_now);
         compare("no last eye", base, got, held_now, none);
     }
+    prompts(base);
     std::printf(g_bad == 0 ? "ALL PASS\n" : "%d FAILED\n", g_bad);
     return g_bad == 0 ? 0 : 1;
 }

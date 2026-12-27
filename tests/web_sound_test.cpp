@@ -64,6 +64,11 @@ struct World {
     int step_every = 1;                // a game step every N frames
     std::vector<double> queue_full;    // times at which the four places are taken by other sounds for that frame
     bool rules_069 = false;            // 0.6.9: the shot played "ev_mc_web_shot", nothing was left out
+    // 1.0.1: the game holds its play over [held_from, held_until) (the tutorial's cards after a load: the gate 0x400b00 skips
+    // the gameplay, its step hook and his animation's events); the HUD's update runs every step while the HUD is up (`hud`),
+    // before the gameplay (`hud_first`) or after it; rules_100: 1.0.0's, only the gameplay's step hook took the queue
+    double held_from = -1, held_until = -1;
+    bool hud = true, hud_first = false, rules_100 = false;
 };
 
 struct Web {
@@ -82,6 +87,7 @@ struct Result {
     std::vector<Sound> sounds;
     std::vector<double> haptic;        // the "leaves the wrist" clip (tasm2vr.cpp: the rope's state 1)
     int left_out = 0;
+    int hud_takes = 0;                 // 1.0.1 steps the HUD's update took the queue in
 };
 
 Result run(const World& w, const std::vector<Shot>& shots, double until, const std::vector<ClipEvent>& extra = {}) {
@@ -93,7 +99,7 @@ Result run(const World& w, const std::vector<Shot>& shots, double until, const s
     } queue[4];
     web_sound::Copies copies_state;
     std::vector<ClipEvent> events = extra;  // the game's animation events still to come
-    double drained_at = -100;
+    web_sound::Takers takers;  // 1.0.1 (spidey_sense.cpp: the gameplay's step hook, the HUD's update)
     // (frames counted, not times summed: a time on a frame's edge is that one frame's)
     const auto frame_of = [](double at) { return static_cast<int>(std::ceil(at / kFrame - 1e-6)); };
     for (int frame = 0; frame * kFrame < until; frame++) {
@@ -151,7 +157,7 @@ Result run(const World& w, const std::vector<Shot>& shots, double until, const s
                 push("ev_mc_web_shot");
             } else {
                 // tasm2vr.cpp: p.sounded = game_sounds_work() && game_sound(web_sound::kShot)
-                const bool works = w.calls && w.manager && t - drained_at < 0.5;
+                const bool works = w.calls && w.manager && takers.fresh(t);
                 b.sounded = works && push(web_sound::kShot);
             }
         }
@@ -161,14 +167,28 @@ Result run(const World& w, const std::vector<Shot>& shots, double until, const s
         const bool held_on = copies_state.frame(live, sounded, t);
         const bool copies = !w.rules_069 && w.play && w.first_person && w.physics && held_on;
         if (frame % w.step_every != 0) continue;
-        // the game's step: its step hook takes the queue (spidey_slowmo_hook), then his animation's events
-        if (w.hook) {
+        // the game's step: its step hook takes the queue (spidey_slowmo_hook), then his animation's events; 1.0.1: the HUD's
+        // update (game_sounds_hud_step) takes it in a step whose gameplay the game skipped
+        const bool held = t >= w.held_from && t < w.held_until;
+        const auto take = [&] {
             for (auto& slot : queue) {
                 if (slot.name != nullptr && w.calls && w.manager) r.sounds.push_back({t, slot.name, true, slot.shot});
                 slot = Queued{};
             }
-            drained_at = t;
+        };
+        const auto hud = [&] {
+            if (w.hud && !w.rules_100 && takers.hud(t)) {
+                take();
+                r.hud_takes++;
+            }
+        };
+        if (w.hud_first) hud();
+        if (w.hook && !held) {
+            takers.step(t);
+            take();
         }
+        if (!w.hud_first) hud();
+        if (held) continue;  // (his animation runs again with the gameplay)
         for (std::size_t i = 0; i < events.size();) {
             if (events[i].t > t + 1e-9) {
                 i++;
@@ -250,13 +270,13 @@ void one_web_one_sound_at_the_shot() {
 
 void never_silent_when_the_port_cannot_play() {
     const char* why[] = {"the game's sound manager not made yet", "the port's calls off after a crash",
-                         "the game's step hook not running", "the queue full in that frame"};
+                         "neither the game's step hook nor the HUD's update running", "the queue full in that frame"};
     for (int k = 0; k < 4; k++) {
         for (float d : {10.0f, 60.0f}) {
             World w;
             if (k == 0) w.manager = false;
             if (k == 1) w.calls = false;
-            if (k == 2) w.hook = false;
+            if (k == 2) w.hook = w.hud = false;
             if (k == 3) w.queue_full = {0.6};
             Shot s;
             s.at = 0.6;
@@ -379,8 +399,159 @@ void what_he_heard_in_069() {
 
 }  // namespace
 
+// 1.0.1 (the owner's 1.0.0 log: l.1361 3 of 4, l.2368 0 of 1 shots sounded as the web left his hand; the earlier run 3 of 5):
+// each silent shot was made while the game held its play for the tutorial's card that waits for R2 after a load (77.7 s,
+// 86.6 s, 213.97 s: the trigger that ends the card shoots the web; the game plays again 0.3-0.5 s later)
+void a_shot_while_the_game_holds_its_play() {
+    int n = 0, worst_ms = 0;
+    for (int rate : {1, 2}) {
+        for (bool first : {false, true}) {
+            for (float d : {-1.0f, 4.0f, 20.0f, 60.0f}) {
+                for (double rest : {0.05, 0.3, 0.5}) {  // the hold goes on this long after the trigger
+                    World w;
+                    w.step_every = rate;
+                    w.hud_first = first;
+                    w.held_from = 0.0;
+                    w.held_until = 1.3 + rest;
+                    Shot s;
+                    s.at = 1.3;
+                    s.dist = d;
+                    s.hold = 1.0;
+                    const Result r = run(w, {s}, 5.0);
+                    const double at = first_fly(r, 0);
+                    const int ms = static_cast<int>(std::lround((at - s.at) * 1000.0));
+                    worst_ms = std::max(worst_ms, ms);
+                    check(fly_sounds(r) == 1, "held play (%s, %.2f s more, a step every %d, the HUD %s): one sound (%d)",
+                          kDistName(d), rest, rate, first ? "first" : "after", fly_sounds(r));
+                    check(at >= s.at && at - s.at <= 0.05, "held play (%s, %.2f s more, a step every %d): the sound as it "
+                          "leaves the hand: %d ms after the trigger", kDistName(d), rest, rate, ms);
+                    World old = w;
+                    old.rules_100 = true;
+                    const Result o = run(old, {s}, 5.0);
+                    const double oat = first_fly(o, 0);
+                    check(oat < 0 || oat - s.at > 0.05, "the model shows 1.0.0's: no sound at the shot in a held play (%s: %.0f ms)",
+                          kDistName(d), (oat - s.at) * 1000.0);
+                    if (d <= 0) check(fly_sounds(o) == 0, "1.0.0: a miss in a held play made no sound (%d)", fly_sounds(o));
+                    n++;
+                }
+            }
+        }
+    }
+    // the gameplay's own steps: the HUD's update never takes the queue (the step hook does, as in 1.0.0), either order
+    for (int rate : {1, 2}) {
+        for (bool first : {false, true}) {
+            World w;
+            w.step_every = rate;
+            w.hud_first = first;
+            Shot a, b;
+            a.at = 0.6;
+            b.hand = 1;
+            b.at = 1.9;
+            b.dist = -1;
+            const Result r = run(w, {a, b}, 4.0);
+            check(r.hud_takes == (first ? 1 : 0), "in play the HUD's update takes nothing but before the first step (%d steps; "
+                  "every %d, HUD %s)", r.hud_takes, rate,
+                  first ? "first" : "after");
+            World no_hud = w;
+            no_hud.hud = false;
+            const Result q = run(no_hud, {a, b}, 4.0);
+            check(q.sounds.size() == r.sounds.size(), "in play the same sounds with or without the HUD (%d, %d)",
+                  static_cast<int>(r.sounds.size()), static_cast<int>(q.sounds.size()));
+            for (std::size_t i = 0; i < q.sounds.size() && i < r.sounds.size(); i++) {
+                check(q.sounds[i].t == r.sounds[i].t && q.sounds[i].name == r.sounds[i].name, "in play the same moment (%d)",
+                      static_cast<int>(i));
+            }
+        }
+    }
+    {  // a held play with no HUD up: as 1.0.0, never silent for a web that holds (the game's own at its swing start)
+        World w;
+        w.hud = false;
+        w.held_from = 0.0;
+        w.held_until = 1.6;
+        Shot s;
+        s.at = 1.3;
+        s.dist = 20;
+        const Result r = run(w, {s}, 5.0);
+        check(fly_sounds(r) == 1 && r.left_out == 0, "no HUD: the game's own copy (%d sounds, %d left out)", fly_sounds(r),
+              r.left_out);
+    }
+    {  // a cutscene's way (the gameplay every 10th step, the HUD every step): every queued sound plays once
+        World w;
+        w.held_from = 0.0;
+        w.held_until = 3.0;
+        Shot s;
+        s.at = 0.5;
+        s.dist = -1;
+        const Result r = run(w, {s}, 4.0);
+        check(fly_sounds(r) == 1, "a long hold: one sound (%d)", fly_sounds(r));
+    }
+    std::printf("a shot while the game holds its play: %d cases, the latest %d ms after the trigger\n", n, worst_ms);
+}
+
+// 1.0.1 (item 77): the shot's sound is asked for at the trigger, before the game's step, once; a hand not tracked, a sound that
+// could not play, and the game's own second "web tension"
+void the_shot_sounds_in_its_own_frame() {
+    using web_sound::ShotSound;
+    {  // the usual shot: heard at the trigger, not again as it leaves
+        ShotSound s;
+        s.trigger(10.0, true);
+        check(s.leaves(10.0, 0.35), "a shot heard at the trigger is not played again");
+        s.left(10.0, true);
+        check(!s.retry(10.01), "a shot that sounded is not tried again");
+        check(!s.leaves(10.2, 0.35), "the next web of that hand has its own sound");
+    }
+    {  // the hand out of sight at the trigger: it sounds as it leaves
+        ShotSound s;
+        check(!s.leaves(5.2, 0.35), "no trigger sound: played as it leaves");
+    }
+    {  // the sound not there: tried for kAgain, then left
+        ShotSound s;
+        s.trigger(7.0, false);
+        check(!s.leaves(7.0, 0.35), "a trigger whose sound could not play counts as unheard");
+        s.left(7.0, false);
+        int tries = 0;
+        for (int i = 1; i <= 72; i++) tries += s.retry(7.0 + i * kFrame) ? 1 : 0;
+        check(tries >= 13 && tries <= 15, "tried again for 0.2 s (%d frames)", tries);
+    }
+    {  // a trigger whose web never left (a menu came up) never keeps a later one silent
+        ShotSound s;
+        s.trigger(1.0, true);
+        check(!s.leaves(2.0, 0.35), "an old trigger's sound is not this web's");
+    }
+    {  // 1.0.1 (session 93): let go at once in a fight, it was a tap: was the pull heard?
+        ShotSound s;
+        s.trigger(3.0, true);
+        check(s.let_go_as_tap(3.02, true, false), "heard at the trigger, its web still waiting for the hand");
+        s.trigger(4.0, true);
+        s.leaves(4.0, 0.35), s.left(4.0, true);
+        check(s.let_go_as_tap(4.1, false, true), "heard as its web left");
+        s.trigger(5.0, false);
+        s.leaves(5.0, 0.35), s.left(5.0, false);
+        check(s.retry(5.05) && !s.let_go_as_tap(5.1, false, false), "a pull that could not sound was not heard: the game's shot sounds");
+        check(!s.retry(5.12), "... and its web, gone, is not sounded late");
+        check(!s.let_go_as_tap(6.0, true, true), "the web of an earlier pull is not this one's");
+        web_sound::Copies c;
+        const bool one[2] = {true, false}, none[2] = {false, false}, yes[2] = {true, true};
+        check(c.frame(one, yes, 7.0) && c.frame(none, yes, 7.1), "a web let go: the game's copy may still come");
+        c.none();
+        check(!c.frame(none, yes, 7.11), "a web that was a tap: no copy of the game's is waited for");
+        check(web_sound::shot_event("S_audio-p-ev_mc_web_shot") && !web_sound::shot_event("S_audio-p-ev_mc_web_fly") &&
+                  !web_sound::shot_event("ev_mc_web_shot") && !web_sound::shot_event(nullptr), "the clips' web shot, no other");
+        check(web_sound::shot_sound("ev_mc_web_shot", false) && !web_sound::shot_sound("ev_mc_web_shot", true) &&
+                  !web_sound::shot_sound("ev_mc_web_shot2", false) && !web_sound::shot_sound(nullptr, false), "the code's, never the port's own");
+    }
+    using web_sound::drop_tension;
+    check(drop_tension("ev_mc_web_tension", true, false), "the game's own tension on the port's web is left out");
+    check(!drop_tension("ev_mc_web_tension", true, true), "the port's own tension is never left out");
+    check(!drop_tension("ev_mc_web_tension", false, false), "the game's swing style and third person keep it");
+    check(!drop_tension("ev_mc_web_shot", true, false) && !drop_tension("ev_mc_web_tension2", true, false) &&
+              !drop_tension(nullptr, true, false), "no other sound is left out");
+}
+
 int main() {
     the_decision();
+    the_shot_sounds_in_its_own_frame();
+    a_shot_while_the_game_holds_its_play();
     one_web_one_sound_at_the_shot();
     never_silent_when_the_port_cannot_play();
     the_games_own_ways_untouched();

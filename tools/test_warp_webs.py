@@ -52,7 +52,7 @@ def hide_rule_same():
                  "webs.depth.p32 = ov.depth.p32, webs.depth.p33 = ov.depth.p33;", "webs.depth.forward = ov.depth.forward;",
                  "webs.depth.scale = ov.depth.scale;", "webs.depth.flip_x = ov.depth.flip_x;",
                  "webs.depth.flip_y = ov.depth.flip_y;", "webs.web[k] = ov.web[k];", "webs.eye[k] = g_drawn_pose[k];",
-                 "webs.drawn = g_overlay.draws_webs();",
+                 "webs.drawn = g_overlay.draws_webs();", "webs.marks = [](int w, int h, int e) {",
                  "g_warp.frame(*g_headset, warp_view(glx::camera()), warp_body(), depth, res.drew, &webs"):
         if line not in t:
             bad.append("tasm2vr.cpp does not hand the motion the overlay's webs: " + line)
@@ -104,7 +104,7 @@ def gl():
     cmd = [str(LLVM / "clang++.exe"), *FLAGS, "-g", "-Wno-language-extension-token", "-DNOMINMAX",
            "-DEGL_NO_PLATFORM_SPECIFIC_TYPES", "-I", str(ROOT / "src/native"), "-I", str(ROOT / "src/native/xr"),
            "-isystem", str(inc), str(ROOT / "tests/warp_webs_gl_test.cpp"),
-           str(ROOT / "src/native/vr/space_warp_math.cpp"), *map(str, libs), "-o", str(exe)]
+           str(ROOT / "src/native/vr/space_warp_math.cpp"), str(ROOT / "src/native/vr/overlay.cpp"), *map(str, libs), "-o", str(exe)]
     if subprocess.run(cmd).returncode != 0:
         print("test_warp_webs: the GL test's build failed")
         return False

@@ -66,6 +66,14 @@ int main() {
         t += 0.5;
         check(!g.shown(true, false, t), "back: drawn at once");
     }
+    // 1.0.1 (item 38; the owner's video 014429: the ray and dot from his right hand while an NPC talks): hidden in a talk; a
+    // card/tutorial/skill pop-up over it, a cutscene's Skip, or option talk_pointer keeps them; out of a talk nothing changes
+    check(HudRayGate::talk_hidden(true, false, false, false), "a talk: the ray and dot drawn");
+    check(!HudRayGate::talk_hidden(true, true, false, false), "a card over a talk: its pointer hidden");
+    check(!HudRayGate::talk_hidden(true, false, true, false), "a cutscene's Skip: its pointer hidden");
+    check(!HudRayGate::talk_hidden(true, false, false, true), "option talk_pointer on: the ray hidden");
+    check(!HudRayGate::talk_hidden(false, false, false, false), "no talk: the ray hidden");
+    check(!HudRayGate::talk_hidden(false, true, false, false), "a card: the ray hidden");
     std::printf("hud_ray_test: %s\n", g_bad == 0 ? "every case holds" : "FAILED");
     return g_bad == 0 ? 0 : 1;
 }

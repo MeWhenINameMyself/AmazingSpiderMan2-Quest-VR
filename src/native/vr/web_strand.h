@@ -34,6 +34,7 @@ struct WebStrand {
     // 0.6.8 the splat where it sticks (web_catch): metres across (0: none), and its own threads (web_dice)
     float splat = 0;
     std::uint32_t splat_seed = 0;
+    float half = 0.0055f;     // 1.0.1 (item 104): half its width, metres (vr/grapple.h: a steel cable is thinner)
 };
 
 // 0.6.5 the game's web shot as it leaves the wrist (the owner: "the web shoots out with the game's twirl FIRST"): its swing
@@ -130,6 +131,9 @@ inline WebLook web_look(std::uint32_t seed, float speed, float along, float rise
     l.seed = seed;
     return l;
 }
+
+// 1.0.1 (M6, option web_straight): a shot with no twirl, no wave: a line.
+inline void web_straighten(WebLook& l) { l.bow = l.turns = l.twist = l.ripple = 0, l.snap *= 0.4f; }
 
 inline void web_twirl(WebStrand& s, float flown, float len, float side, const WebLook& look = WebLook{}) {
     if (!std::isfinite(flown) || !std::isfinite(len) || len <= 0) return;
@@ -308,7 +312,7 @@ inline int build_strand(const WebStrand& w, const quest::Pose& eye, const float 
         const float sl = quest::length(side);
         side = sl > 1e-6f ? side * (1.0f / sl) : Vec3{1, 0, 0};
         const float ahead = std::max(-c.z, kNear);
-        const float half = std::max(0.0055f, 0.8f * pixel * ahead);
+        const float half = std::max(w.half, 0.8f * pixel * ahead);
         for (int s = -1; s <= 1; s += 2) {
             const Vec3 q = c + side * (half * static_cast<float>(s));
             const float z = std::max(-q.z, kNear * 0.5f);

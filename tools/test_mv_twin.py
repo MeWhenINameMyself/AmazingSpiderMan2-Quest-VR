@@ -77,7 +77,10 @@ def wiring():
     need("gl_layer.cpp mv_make_twin", body(gl, "\nbool mv_make_twin(Program& p) {"), "twin_pack_depth(fs.text)",
          "p.twin_packs = pass == 0;", "packed_failed")
     need("gl_layer.cpp mv_draw", body(gl, "\nbool mv_draw(Program* p, std::uint16_t flags, GLsizei posed) {"),
-         "!p->twin_packs && g_state.depth_mask && g_state.depth_test", "glColorMaski(1, z, z, z, z);")
+         "!p->twin_packs && g_state.depth_mask && g_state.depth_test",
+         "const bool z = g_state.depth_mask && g_state.depth_test;", "mv_digits_state(!z ? 0 :")
+    need("gl_layer.cpp mv_digits_state", body(gl, "\nvoid mv_digits_state(int how) {"),
+         "const GLboolean z = how != 0 ? GL_TRUE : GL_FALSE;", "glColorMaski(1, z, z, z, z);")
     end = body(gl, "\nFrameResult end_frame() {")
     need("gl_layer.cpp end_frame", end, "mv_live_end();", "mv_replay_start();", "mv_replayed(errors);", "mv_frame_end(")
     if not 0 <= end.find("mv_live_end();") < end.find("mv_replay_start();") < end.find("replay_one(c);") < end.find("mv_frame_end("):

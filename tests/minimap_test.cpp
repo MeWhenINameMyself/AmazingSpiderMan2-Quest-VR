@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "vr/combat_moves.h"
 #include "vr/minimap.h"
 
 using namespace tvr::minimap;
@@ -256,9 +257,118 @@ void test_glance() {
     for (int i = 0; i < 2; i++) two.update(0.05f, pair, eye, unitv(pair[0].centre));
     check(two.hand == 1, "stays on its hand while within 35 deg", two.hand);
 }
+
+// 1.0.1 (item 59 D): a copy of WristGlance::update as it was up to 1.0.0, set more tightly (the new rule changes nothing else)
+struct GlanceBefore {
+    bool shown = false;
+    int hand = -1, candidate = -1;
+    float held = 0, away = 0, alpha = 0;
+    long glances = 0;
+    void update(float dt, const WristDisc disc[2], Vec3 eye, Vec3 forward) {
+        dt = std::clamp(std::isfinite(dt) ? dt : 0.0f, 0.0f, 0.1f);
+        if (shown) {
+            if (hand >= 0 && glanced(disc[hand], eye, forward, kLookStayDeg, kFacingStay)) away = 0;
+            else away += dt;
+            if (away >= kGlanceLeave) shown = false;
+        }
+        if (!shown) {
+            int best = -1;
+            float best_deg = 1e9f;
+            for (int h = 0; h < 2; h++) {
+                float deg = 0;
+                if (glanced(disc[h], eye, forward, kLookEnterDeg, kFacingEnter, &deg) && deg < best_deg) best = h, best_deg = deg;
+            }
+            if (best >= 0 && best == candidate) held += dt;
+            else candidate = best, held = best >= 0 ? dt : 0.0f;
+            if (candidate >= 0 && held >= kGlanceHold) shown = true, hand = candidate, away = 0, glances++;
+        }
+        const float target = shown ? 1.0f : 0.0f, step = dt / kWristFadeSeconds;
+        alpha = alpha < target ? std::min(target, alpha + step) : std::max(target, alpha - step);
+        if (!shown && alpha <= 0.0f) hand = -1;
+    }
+};
+
+// Random play: the hands go from pose to pose (a glance with one arm, the guard, a stance, hanging), fights come and go.
+void test_guard() {
+    std::mt19937 rng(59);
+    const auto u = [&](float a, float b) { return std::uniform_real_distribution<float>(a, b)(rng); };
+    const Vec3 neck{0, -0.12f, 0.15f}, fwd{0, 0, -1};
+    // the place is the guard's own: whatever Guard::step takes standing still, and nothing else
+    long same = 0, in = 0;
+    for (int i = 0; i < 200000; i++) {
+        const Vec3 pos[2] = {neck + Vec3{u(-0.4f, 0.3f), u(-0.4f, 0.5f), u(-0.7f, 0.1f)}, neck + Vec3{u(-0.3f, 0.4f), u(-0.4f, 0.5f), u(-0.7f, 0.1f)}};
+        const Vec3 vel[2] = {};
+        tvr::moves::Guard g;
+        g.step(pos, vel, true, neck, fwd, true, 0);
+        const bool takes = g.step(pos, vel, true, neck, fwd, true, 0.2), place = tvr::moves::guard_place(pos, neck, fwd);
+        same += takes == place;
+        in += place;
+    }
+    check(same == 200000 && in > 2000, "guard_place is the counter block's own place", static_cast<float>(in));
+    const Vec3 bad[2] = {{NAN, 0, 0}, {0, 0, -0.1f}};
+    check(!tvr::moves::guard_place(bad, neck, fwd), "a hand that is not a number: no guard");
+
+    WristGlance free_now, fight_now;
+    GlanceBefore before, one_arm;
+    long differ = 0, in_guard = 0, new_in_guard = 0, old_in_guard = 0, kept = 0, one_arm_differ = 0, one_arm_shown = 0;
+    WristGlance one;
+    Vec3 pos[2], to[2], fing[2], palm[2];
+    int pose = 0;
+    for (int f = 0; f < 72 * 60 * 60; f++) {
+        if (f % 60 == 0) {
+            pose = static_cast<int>(u(0, 3.999f));
+            for (int h = 0; h < 2; h++) {
+                const float s = h == 0 ? -1.0f : 1.0f;
+                const bool up = pose == 1 || (pose == 0 && h == 0) || (pose == 2 && h == 1);
+                to[h] = up ? neck + Vec3{s * u(-0.1f, 0.18f), u(-0.18f, 0.12f), -u(0.25f, 0.5f)} : neck + Vec3{s * u(0.15f, 0.3f), u(-0.7f, -0.3f), -u(-0.1f, 0.3f)};
+                fing[h] = unitv(Vec3{-s * u(-0.2f, 1.0f), u(0.3f, 1.0f), u(-0.4f, 0.4f)});
+                const Vec3 p{-s * u(0, 1), 0, u(0.2f, 1)};
+                palm[h] = unitv(p - fing[h] * dotv(p, fing[h]));
+            }
+        }
+        WristDisc d[2];
+        for (int h = 0; h < 2; h++) {
+            pos[h] = f == 0 ? to[h] : pos[h] + (to[h] - pos[h]) * 0.12f;
+            d[h] = wrist_disc(pos[h] - fing[h] * 0.09f, fing[h], palm[h] * -1.0f);
+        }
+        const float p = 0.35f * std::sin(static_cast<float>(f) * 0.011f);
+        const Vec3 look = unitv(Vec3{0.2f * std::sin(static_cast<float>(f) * 0.017f), p - 0.2f, -1});
+        const float dt = u(0.008f, 0.03f);
+        const bool guard = tvr::moves::guard_place(pos, neck, fwd);
+        const auto equal = [](const WristGlance& a, const GlanceBefore& b) {
+            return a.shown == b.shown && a.hand == b.hand && a.candidate == b.candidate && a.held == b.held && a.away == b.away &&
+                   a.alpha == b.alpha && a.glances == b.glances;
+        };
+        before.update(dt, d, {}, look);
+        free_now.update(dt, d, {}, look, false);  // no fight: the guard's place or not
+        differ += !equal(free_now, before);
+        const long g0 = fight_now.glances;
+        const bool shown = fight_now.shown;
+        fight_now.update(dt, d, {}, look, guard);  // a fight all the time
+        in_guard += guard;
+        new_in_guard += guard && fight_now.glances != g0;
+        old_in_guard += guard && before.shown && before.away == 0;
+        kept += guard && shown && fight_now.shown;
+        // the same play with the other arm never in the guard's place
+        WristDisc alone[2] = {d[0], WristDisc{}};
+        const Vec3 apart[2] = {pos[0], neck + Vec3{0.25f, -0.6f, 0}};
+        one.update(dt, alone, {}, look, tvr::moves::guard_place(apart, neck, fwd));
+        one_arm.update(dt, alone, {}, look);
+        one_arm_differ += !equal(one, one_arm);
+        one_arm_shown += one.shown;
+    }
+    std::printf("an hour of play: %ld frames in the guard's place, the map up in %ld of them before; new glances there now %ld; a map already up kept %ld frames; "
+                "one arm %ld frames of map\n", in_guard, old_in_guard, new_in_guard, kept, one_arm_shown);
+    check(differ == 0, "outside a fight a glance is not as it was", static_cast<float>(differ));
+    check(one_arm_differ == 0 && one_arm_shown > 1000, "a glance with one arm in a fight is not as it was", static_cast<float>(one_arm_differ));
+    check(in_guard > 10000 && old_in_guard > 100, "the play does not come to the guard", static_cast<float>(old_in_guard));
+    check(new_in_guard == 0, "the counter block's pose brings the map up in a fight", static_cast<float>(new_in_guard));
+    check(kept > 0, "a map already up goes as the arms come up");
+}
 }  // namespace
 
 int main() {
+    test_guard();
     test_map();
     test_near();
     test_disc();

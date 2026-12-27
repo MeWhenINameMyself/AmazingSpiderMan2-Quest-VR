@@ -145,6 +145,19 @@ static void button() {
 int main() {
     follow();
     button();
+    {  // 1.0.1 (item 4, review75's LOW): the game's Skip offered where the port sees no cutscene: drawn after 1 s, never at once;
+       // in any cutscene state, or not offered: SkipOutside gives nothing (the button above rules there)
+        SkipOutside o;
+        double t = 50;
+        bool early = false;
+        for (int f = 0; f < 60; f++, t += 1.0 / 72) early = early || o.alpha(false, true, t) > 0.0f;  // 0.82 s
+        CHECK(!early, "outside a cutscene: the Skip drawn in its first moment (a flash over a cutscene's opening black)");
+        t += 0.2;
+        CHECK(o.alpha(false, true, t) == 1.0f, "outside a cutscene: the Skip still invisible after 1 s");
+        CHECK(o.alpha(true, true, t) == 0.0f, "a cutscene: the outside rule drew the Skip");
+        CHECK(o.alpha(false, true, t + 0.1) == 0.0f, "after a cutscene: the Skip drawn at once");
+        CHECK(o.alpha(false, false, t + 5) == 0.0f, "not offered: drawn");
+    }
     std::printf("hud_look_test: %s\n", g_bad == 0 ? "every case holds" : "FAILED");
     return g_bad != 0;
 }

@@ -13,6 +13,7 @@
 
 #include "core/host.h"
 #include "core/log.h"
+#include "vr/people_hold.h"
 #include "vr/player.h"
 #endif
 
@@ -425,6 +426,9 @@ void read_pedestrians(const CivInput& in) {
                 g_stats.not_pedestrians++;
                 continue;
             }
+            std::int32_t id = 0;
+            std::memcpy(&id, block + 0x18, 4);
+            if (people_hold::has(id)) continue;  // 1.0.1 (items 65, 73): on his web or in his hand: no greeting
             Track* t = track_for(g_state, p, g_frame);
             if (t == nullptr || t->seen == g_frame) continue;  // full, or in both lists
             g_stats.listed++;

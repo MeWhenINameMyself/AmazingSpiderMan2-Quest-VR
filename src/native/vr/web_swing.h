@@ -45,6 +45,7 @@ inline float web_flight(float d) {
     if (!(d > 0) || !std::isfinite(d)) return 0.0f;
     return d <= kWebFarFrom ? d / kWebSpeed : kWebFarFrom / kWebSpeed + (d - kWebFarFrom) / kWebFarSpeed;
 }
+constexpr float kWebQuick = 1.7f;     // 1.0.1 (M6, option web_straight): this much faster all the way
 constexpr float kWebNearest = 1.5f;   // a surface nearer than this along the shot is the hand's own wall: not held
 constexpr float kAirReach = 30.0f;    // a web held in the air sticks this far out (a shorter rope: a rounder, quicker swing)
 constexpr float kAirLeastUp = 0.42f;  // ... and is at least this steep (sin 25 degrees): a swing hangs
@@ -287,8 +288,15 @@ public:
     bool holding() const { return state == RopeState::kHeld || state == RopeState::kSwinging; }
     quest::Vec3 end() const { return origin + dir * target; }
     float flown(double now) const {
-        return web_flown(static_cast<float>(now - shot_at));  // (0.6.8: faster past kWebFarFrom)
+        return web_flown(static_cast<float>(now - shot_at)) * quick;  // (0.6.8: faster past kWebFarFrom)
     }
+    // How far it has flown for shot_decided's waits (the aim's help gets as long as ever: metres at the plain speed), until it
+    // is as far as it goes.
+    float heard_by(double now, float nothing_by) const {
+        const float f = flown(now);
+        return f >= nothing_by ? f : f / quick;
+    }
+    float quick = 1;  // 1.0.1 (M6): kWebQuick with straight webs
 
     void shoot(quest::Vec3 from, quest::Vec3 way, int attach_mode, double now, float hand_side = 1) {
         *this = WebRope{};

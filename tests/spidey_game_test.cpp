@@ -982,6 +982,56 @@ void the_thumb_rest() {
 }
 #endif
 
+#ifndef SPIDEY_065
+// 1.0.1 (item 97): the game's ears. Its step sets them from its camera; with his head told, the hook sets them itself, in metres, and says so.
+void the_ears() {
+    static std::uint32_t s_seen[8][8];
+    static int s_calls = 0;
+    const auto was = g_host.cpu_call;
+    g_host.cpu_call = [](std::uint32_t a, const std::uint32_t* args, unsigned long n) -> std::uint32_t {
+        if (s_calls < 8) {
+            s_seen[s_calls][0] = a;
+            for (unsigned long i = 0; i < n && i < 7; i++) s_seen[s_calls][i + 1] = args[i];
+        }
+        s_calls++;
+        return 0;
+    };
+    const std::uint32_t owner = 0x2700000, engine = 0x2710000;
+    std::uint32_t& held = *reinterpret_cast<std::uint32_t*>(g_stub_memory + owner + 0x2a0);
+    held = engine;
+    Cpu cpu;
+    cpu.r[0] = owner;
+    Ears e;
+    e.eye[0] = 1200, e.eye[1] = -350, e.eye[2] = 180, e.fwd[1] = 1, e.up[2] = 1;
+    ears_say(e);  // (not on: a menu, a film on the screen)
+    CHECK(!ear_hook(cpu) && s_calls == 0, "ears: off, and the hook took the game's step (%d calls)", s_calls);
+    e.on = true;
+    ears_say(e);
+    const long heard = ears_heard();
+    CHECK(ear_hook(cpu) && s_calls == 2 && ears_heard() == heard + 1, "ears: on, %d calls instead of 2", s_calls);
+    const auto f = [](std::uint32_t w) { float v; std::memcpy(&v, &w, 4); return v; };
+    const std::uint32_t *p = nullptr, *d = nullptr;
+    for (int i = 0; i < 2; i++) (s_seen[i][0] % 0x1000000u == 0xbd4508u ? p : d) = s_seen[i];
+    CHECK(p != nullptr && d != nullptr && d[0] % 0x1000000u == 0xbd4540u && p[1] == engine && d[1] == engine, "ears: not the place's and the direction's setters on its engine");
+    if (p != nullptr && d != nullptr) {
+        CHECK(std::fabs(f(p[2]) - 12) < 1e-4f && std::fabs(f(p[3]) + 3.5f) < 1e-4f && std::fabs(f(p[4]) - 1.8f) < 1e-4f, "ears: at %.2f %.2f %.2f, not his head in metres", f(p[2]), f(p[3]), f(p[4]));
+        CHECK(f(d[2]) == 0 && f(d[3]) == 1 && f(d[4]) == 0 && f(d[5]) == 0 && f(d[6]) == 0 && f(d[7]) == 1, "ears: ahead and up are not his");
+    }
+    s_calls = 0;
+    e.eye[1] = NAN;
+    ears_say(e);
+    CHECK(!ear_hook(cpu) && s_calls == 0, "ears: a place that is no number reached the game");
+    e.eye[1] = 0;
+    ears_say(e);
+    held = 0;
+    CHECK(!ear_hook(cpu) && s_calls == 0, "ears: no engine, and it was called");
+    held = engine + 2;
+    CHECK(!ear_hook(cpu) && s_calls == 0, "ears: an engine at an odd place was called");
+    ears_say(Ears{});
+    g_host.cpu_call = was;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1001,6 +1051,7 @@ int main(int argc, char** argv) {
     its_charge();
     until_he_ends_it();
     the_thumb_rest();
+    the_ears();
 #endif
     std::printf("spidey_game_test: %s\n", g_bad == 0 ? "all cases hold" : "FAILED");
     return g_bad != 0;

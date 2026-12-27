@@ -35,6 +35,47 @@ inline bool drop(const char* name, bool copies_now) {
 // the step after the hold: a web let go (or gone) a moment before that still made that clip's copy.
 inline constexpr double kLinger = 0.6;
 
+// 1.0.1 (item 77, his words: "whenever you actually shoot the web, the sound comes out properly as you shoot it"). The shot's
+// sound was asked for after the game's step of its frame, so it was heard one frame after the web was seen: it is asked for
+// at the trigger, before the step, and once (leaves()). A hand not tracked at that moment shoots when it is back, and sounds
+// then. A shot whose sound could not play is tried again for kAgain (a miss was silent then).
+inline constexpr double kAgain = 0.2;
+struct ShotSound {
+    double asked = -1;     // the trigger whose sound is out already, -1 none
+    double again = -1;     // a shot that has not sounded: tried until then
+    void trigger(double now, bool played) { asked = played ? now : -1; }
+    bool leaves(double now, double wait) {  // the web leaves the wrist: true = heard already
+        const bool heard = asked >= 0 && now - asked <= wait;
+        asked = -1;
+        return heard;
+    }
+    void left(double now, bool sounded) { again = sounded ? -1 : now + kAgain; }
+    bool retry(double now) const { return again >= 0 && now < again; }
+    // 1.0.1 (session 93, web_hold.h): this pull is let go at once, in a fight: a tap, whose web shot the game gives (and sounds). Whether
+    // the pull was heard already: at the trigger (its web still waiting for the hand, `waits`), or as its web left (`sounded`).
+    bool let_go_as_tap(double now, bool waits, bool sounded) {
+        const bool heard = (asked >= 0 && now - asked <= 0.35) || (!waits && sounded);
+        asked = again = -1;  // (a web that is gone sounds no more)
+        return heard;
+    }
+};
+
+// 1.0.1 (session 93) one pull is heard once: the game's web shot sound, as its clips' events name it and as its code asks for it
+inline constexpr const char* kShotCopy = "S_audio-p-ev_mc_web_shot";
+inline constexpr const char* kShotName = "ev_mc_web_shot";
+inline bool shot_event(const char* name) { return name != nullptr && std::strcmp(name, kShotCopy) == 0; }
+inline bool shot_sound(const char* name, bool the_ports_own) {
+    return !the_ports_own && name != nullptr && std::strcmp(name, kShotName) == 0;
+}
+
+// 1.0.1 (item 77): the game's own swing line (hidden in first person: his web is the port's strand) plays its "web tension"
+// (0x2c313c, its state 2) when its own start clip is over, after the port's web took hold and sounded so: one catch was heard
+// twice. The game's is left out while his webs out are the port's (copies above); never the port's own.
+inline constexpr const char* kTension = "ev_mc_web_tension";
+inline bool drop_tension(const char* name, bool copies_now, bool the_ports_own) {
+    return copies_now && !the_ports_own && name != nullptr && std::strcmp(name, kTension) == 0;
+}
+
 // Each frame (tasm2vr.cpp, before the game's step): copies() over his webs, held on kLinger s after its last web is gone,
 // never while a web of his is out whose sound did not play (the game's swing on it keeps its own)
 struct Copies {
@@ -46,6 +87,30 @@ struct Copies {
         if (unsounded) until = -1;
         return !unsounded && (all || now < until);
     }
+    void none() { until = -1; }  // 1.0.1 (session 93): his last web was a tap: no swing of the game's began on it
+};
+
+// 1.0.1 (the owner's 1.0.0 log l.2368, 1361: the first web shots after a load made no sound at the shot): who takes the queue
+// of the port's sounds (spidey_sense.cpp). The gameplay's step hook (0x331168) takes it, as since 0.6.4; but while the game
+// holds its play (the tutorial's steps 8 and 10 that wait for R2 after a load, and a moment after them: the level's +0x1d,
+// the gate 0x400b00 skips the gameplay and that hook) nothing took it, so game_sounds_work() said no to a web shot then: a
+// miss made no sound, a web that held only the game's own at its swing start. The HUD's update (0x56a848, the spoken lines'
+// widget, every step the HUD is up: in play, held or not, and in cutscenes) takes it in a step the gameplay skipped.
+inline constexpr double kFresh = 0.5;  // the queue counts as taken if a step took it within this (s)
+struct Takers {
+    bool step_ran = false;   // the gameplay's step ran since the HUD's last update
+    double taken_at = -100;  // when the queue was last taken (either way)
+    void step(double now) {  // the gameplay's step hook: it takes the queue
+        step_ran = true;
+        taken_at = now;
+    }
+    bool hud(double now) {  // the HUD's update: true = it takes the queue now (no gameplay step since its own last)
+        const bool take = !step_ran;
+        step_ran = false;
+        if (take) taken_at = now;
+        return take;
+    }
+    bool fresh(double now) const { return now - taken_at < kFresh; }  // (game_sounds_work's part)
 };
 
 }  // namespace web_sound

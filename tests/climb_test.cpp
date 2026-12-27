@@ -5,6 +5,8 @@
 // along it), the let-go (plain or a throw), the ledge and the clamber, the 0.35 s after a throw or a jump, the wall run (a
 // swing at a wall at many angles and speeds), and the view's easing of his jumps.
 #include <cstdio>
+#include <string>
+#include <vector>
 
 #include "vr/climb_physics.h"
 
@@ -263,6 +265,18 @@ int main() {
         CHECK(hold_in_world(1), "the world's ray met the wall: the hold stands");
         CHECK(hold_in_world(-1), "no ray cast: the touch's word stands");
         CHECK(kHoldRayOut > 0.2f && kHoldRayIn > 0.2f, "the ray crosses the surface both ways");
+    }
+    // 1.0.1 (move87) what is a fight for the climb: the game's own always; the 8 s after a blow or a warning on his feet only
+    for (const bool on_feet : {false, true}) {
+        Hand a;
+        a.frame(0, true);
+        CHECK(a.frame(0.9f, true) == LatchEvent::kTaken, "a hand takes the wall");
+        a.in.fight = climb_fight(false, true, on_feet);  // (a spider-sense warning)
+        const LatchEvent e = a.frame(0.9f, true);
+        CHECK(on_feet ? e == LatchEvent::kLost : (e == LatchEvent::kNone && a.s.latched),
+              "a warning %s: the hold %s", on_feet ? "on his feet" : "while he hangs on the wall", a.s.latched ? "stays" : "is gone");
+        CHECK(climb_fight(true, false, on_feet) && climb_fight(true, true, on_feet) && !climb_fight(false, false, on_feet),
+              "the game's own fight always counts, no fight never");
     }
     // a hand that holds: let go by a fight, by the phone in it; NOT by being pulled down past the hip
     {
@@ -994,6 +1008,157 @@ int main() {
             CHECK(!q.step(true, true, Vec3{0, 0, 0}, 20.31, out), "... and no more");
             CHECK(!q.step(false, true, Vec3{-3.0f, 0, 0}, 21.0, out) && !q.step(true, false, Vec3{0, 0, 0}, 21.5, out),
                   "closed, or away from the wall: nothing");
+        }
+    }
+
+    // =========================================================================================== 1.0.1 (item 55 a) onto the wall: told
+    {
+        struct Run {
+            OntoWallWatch w;
+            double t = 50;
+            std::vector<OntoWallEvent> seen;
+            void steps(int type, int n, bool holds = false, bool running = false, bool feet = false) {
+                for (int i = 0; i < n; i++, t += 1.0 / 72.0) {
+                    const OntoWallEvent e = w.step(type, t, holds, running, feet);
+                    if (e.on) seen.push_back(e);
+                }
+            }
+        };
+        {  // the praised catch: swinging (19), a hand holds the wall in the air, AirToWall 100 ms, OnWall
+            Run r;
+            r.steps(19, 30), r.steps(20, 4, true), r.steps(31, 7, true), r.steps(26, 60, true);
+            CHECK(r.seen.size() == 1 && r.seen[0].by == OntoBy::kHand && r.seen[0].air_to_wall && r.seen[0].from == 20 &&
+                      std::fabs(r.seen[0].took - 7 / 72.0f) < 1e-3f,
+                  "a swing caught by a hand: one entry, by the hand, through AirToWall for its 7 steps (%zu)", r.seen.size());
+        }
+        {  // the game's own (no hold yet), then the hand on the wall: the game's
+            Run r;
+            r.steps(20, 10), r.steps(31, 7), r.steps(26, 10), r.steps(26, 30, true);
+            CHECK(r.seen.size() == 1 && r.seen[0].by == OntoBy::kGame && r.seen[0].air_to_wall, "the game's own way onto it");
+        }
+        {  // a wall run
+            Run r;
+            r.steps(32, 10, false, true), r.steps(31, 7, false, true), r.steps(26, 40, false, true);
+            CHECK(r.seen.size() == 1 && r.seen[0].by == OntoBy::kRun && r.seen[0].from == 32, "a wall run onto it");
+        }
+        {  // from his feet: the hold drawn down asks the game's jump, then the air, AirToWall, OnWall
+            Run r;
+            r.steps(13, 20, true), r.steps(13, 3, true, false, true), r.steps(32, 30, true), r.steps(31, 7, true), r.steps(26, 30, true);
+            CHECK(r.seen.size() == 1 && r.seen[0].by == OntoBy::kFeet && r.seen[0].from == 32 && r.seen[0].air_to_wall,
+                  "from his feet by a hold: told as such");
+            Run q;  // ... a jump asked long before is no longer his feet's
+            q.steps(13, 3, true, false, true), q.steps(32, 200, true), q.steps(31, 7, true), q.steps(26, 10, true);
+            CHECK(q.seen.size() == 1 && q.seen[0].by == OntoBy::kHand, "a hand 2.8 s after a jump from his feet: by the hand");
+        }
+        {  // the game's own ground-to-wall (its generic states 0 and 1, no AirToWall): straight into OnWall
+            Run r;
+            r.steps(13, 10), r.steps(0, 20), r.steps(1, 7), r.steps(26, 20);
+            CHECK(r.seen.size() == 1 && !r.seen[0].air_to_wall && r.seen[0].from == 1 && r.seen[0].took == 0,
+                  "the game's ground-to-wall: straight into OnWall, no AirToWall");
+        }
+        {  // on the wall and its own states (a turn, over the top, off it): no entry; off and back on: a new one
+            Run r;
+            r.steps(32, 5, true), r.steps(31, 7, true), r.steps(26, 20, true), r.steps(27, 10), r.steps(26, 10), r.steps(28, 40);
+            r.steps(13, 30), r.steps(32, 20), r.steps(31, 7), r.steps(26, 5);
+            CHECK(r.seen.size() == 2 && r.seen[0].by == OntoBy::kHand && r.seen[1].by == OntoBy::kGame,
+                  "the wall's own states are no entry; off it and back: a new one (%zu)", r.seen.size());
+            Run u;  // nothing told (menus, a cutscene): nothing under way
+            u.steps(32, 5), u.steps(31, 3), u.steps(-1, 50), u.steps(26, 5);
+            CHECK(u.seen.empty(), "the state not told between: no entry made up");
+        }
+        CHECK(std::string(onto_by_name(OntoBy::kFeet)).find("feet") != std::string::npos, "the log's names");
+        // 1.0.1 (item 55 a, climb_from_feet_direct): lifted straight off his feet by a hold, then AirToWall and OnWall
+        {
+            struct Lift {
+                OntoWallWatch w;
+                double t = 50;
+                std::vector<OntoWallEvent> seen;
+                void steps(int type, int n, bool holds, bool feet_jump, bool lift) {
+                    for (int i = 0; i < n; i++, t += 1.0 / 72.0) {
+                        const OntoWallEvent e = w.step(type, t, holds, false, feet_jump, lift);
+                        if (e.on) seen.push_back(e);
+                    }
+                }
+            };
+            Lift r;  // straight on: no jump asked, the game's way off his feet (32), AirToWall, OnWall
+            r.steps(13, 20, true, false, false), r.steps(13, 4, true, false, true), r.steps(32, 3, true, false, false);
+            r.steps(31, 7, true, false, false), r.steps(26, 30, true, false, false);
+            CHECK(r.seen.size() == 1 && r.seen[0].by == OntoBy::kFeetDirect && r.seen[0].from == 32 && r.seen[0].air_to_wall,
+                  "from his feet straight on: told as such (%zu)", r.seen.size());
+            CHECK(std::string("vr: 1.0.1 climb: onto the wall by ") + onto_by_name(OntoBy::kFeetDirect) ==
+                      "vr: 1.0.1 climb: onto the wall by a hand from his feet: straight on (no jump)",
+                  "the log line's words: %s", onto_by_name(OntoBy::kFeetDirect));
+            Lift q;  // the lift, then the game kept him on his feet: its jump as before (the newer): told as the jump
+            q.steps(13, 11, true, false, true), q.steps(13, 3, true, true, false), q.steps(32, 30, true, false, false);
+            q.steps(31, 7, true, false, false), q.steps(26, 10, true, false, false);
+            CHECK(q.seen.size() == 1 && q.seen[0].by == OntoBy::kFeet, "a lift, then the jump as before: by the jump");
+            Lift u;  // a lift long before: by the hand
+            u.steps(13, 4, true, false, true), u.steps(32, 200, true, false, false), u.steps(31, 7, true, false, false);
+            u.steps(26, 10, true, false, false);
+            CHECK(u.seen.size() == 1 && u.seen[0].by == OntoBy::kHand, "a hand 2.8 s after a lift from his feet: by the hand");
+        }
+    }
+
+    // =========================================================================================== 1.0.1 (item 55 a) FeetLift
+    {
+        const double s = 1.0 / 72.0;
+        {  // Off: exactly 1.0.0's (the jump whenever the holds are drawn down; nothing kept)
+            FeetLift f;
+            bool same = true;
+            for (int i = 0; i < 400; i++) {
+                const bool drawn = (i / 7) % 3 != 0, wall = (i / 5) % 2 == 0;
+                const FeetHold h = f.step(false, drawn, wall, 10 + i * s);
+                same = same && h == (drawn ? FeetHold::kJump : FeetHold::kNone);
+            }
+            CHECK(same && f.lifts == 0 && f.jumps == 0 && f.since < 0 && !f.failed, "Off: the jump whenever drawn down, as 1.0.0");
+        }
+        {  // On: a wall's hold drawn down lifts him; not drawn down: nothing yet
+            FeetLift f;
+            CHECK(f.step(true, false, true, 20.0) == FeetHold::kNone && f.lifts == 0, "On: a hold not drawn down: nothing");
+            CHECK(f.step(true, true, true, 20.0 + s) == FeetHold::kLift && f.lifts == 1, "On: drawn down on a wall: the lift");
+            // ... it goes on while he is on his feet, drawn down or no longer (he rises to his hands), for kFeetLiftWait
+            int lift = 0;
+            double t = 20.0 + 2 * s;
+            for (; t <= 20.0 + s + kFeetLiftWait + 1e-9; t += s) lift += f.step(true, t < 20.05, true, t) == FeetHold::kLift;
+            CHECK(lift == static_cast<int>(kFeetLiftWait / s), "On: lifting for %.2f s on his feet (%d steps)", kFeetLiftWait,
+                  lift);
+            // ... then the game kept him there: the jump as before for these holds
+            CHECK(f.step(true, true, true, t) == FeetHold::kJump && f.failed && f.jumps == 1, "kept on his feet: the jump");
+            CHECK(f.step(true, true, true, t + s) == FeetHold::kJump && f.step(true, false, true, t + 2 * s) == FeetHold::kNone &&
+                      f.lifts == 1, "... and no lift again for these holds");
+            f.off();  // off his feet, or let go
+            CHECK(f.step(true, true, true, t + 3 * s) == FeetHold::kLift && f.lifts == 2, "off his feet or let go: a lift again");
+        }
+        {  // On: a hold on no wall (a top, a rail): the jump as before
+            FeetLift f;
+            CHECK(f.step(true, true, false, 30.0) == FeetHold::kJump && f.lifts == 0, "On, a hold on no wall: the jump");
+            CHECK(f.step(true, true, true, 30.0 + s) == FeetHold::kLift, "... a hand then on a wall: the lift");
+        }
+        CHECK(kFeetLiftWait >= 0.1 && kFeetLiftWait <= 0.2, "the wait before the jump as before: %.2f s (the game needs 50 ms)",
+              kFeetLiftWait);
+    }
+
+    // 1.0.1 (rev_move) a snap turn with both hands on a wall: he keeps it, however wide his arms are (the farther hand may let go)
+    for (const float span : {0.3f, 0.7f, 0.9f, 1.1f, 1.4f}) {
+        for (const float deg : {45.0f, 90.0f, -90.0f}) {
+            ClimbState s;
+            ClimbIn in;
+            Vec3 at{0, 0, 0};
+            const float a = deg / 57.29578f;
+            const Vec3 was[2] = {{-span / 2, 0.5f, 1.6f}, {span / 2, 0.5f, 1.8f}};
+            for (int h = 0; h < 2; h++) {
+                in.hold[h].on = true, in.hold[h].id = h + 1, in.hold[h].n = {0, -1, 0};
+                in.hold[h].anchor = was[h];
+                in.hold[h].hand = {was[h].x * std::cos(a) - was[h].y * std::sin(a), was[h].x * std::sin(a) + was[h].y * std::cos(a), was[h].z};
+            }
+            for (int i = 0; i < 60; i++) {
+                in.turned = i < static_cast<int>(kClimbTurned * 36);
+                climb_step(s, at, in, 1.0f / 36.0f);
+                for (int h = 0; h < 2; h++) in.hold[h].on = in.hold[h].on && !s.slip[h];
+                at = at + Vec3{s.move.x, 0, s.move.z} * (1.0f / 36.0f);
+            }
+            CHECK(in.hold[0].on || in.hold[1].on, "hands %.1f m apart, a %.0f degree snap turn: he falls off the wall", span, deg);
+            if (span < 0.8f) CHECK(in.hold[0].on && in.hold[1].on, "hands %.1f m apart, a %.0f degree snap turn: a hand lets go", span, deg);
         }
     }
 

@@ -15,6 +15,7 @@
 #pragma once
 
 #include "core/mat.h"
+#include "vr/combat_marks.h"  // 1.0.1 (item 51)
 #include "vr/touch_ease.h"
 #include "vr/web_strand.h"
 #include "vr/web_swing.h"
@@ -97,7 +98,18 @@ struct OverlayFrame {
     int body_count = 0;
     WorldFromRoom world;       // 0.6.0: first person, the room in the game's world this frame
     unsigned silk_rgb = 0xffffff;
+    float silk_sheen = 0.0f;   // 1.0.1 (item 87, character_web.h): the wet shine of a black web; 0: none, as before
+    bool cable = false;        // 1.0.1 (item 104, vr/grapple.h): the strands are steel cable
     WebStrand web[2];          // 0.6.3: his web from each hand, drawn in both eyes
+    // 1.0.1 (item 51, combat_marks.h): the fight's prompts on the enemies (arrows, strike circles, counter cues), both eyes
+    CombatMark marks[kCombatMarksMax];
+    int mark_count = 0;
+    CombatMark blood[kBloodMarksMax];  // 1.0.1 (item 73, people_blood.h): a bite's splash, both eyes
+    int blood_count = 0;
+    // 1.0.1 (item 57): his mask, over the webs and under the fight's prompts and the vignette (vr/mask_play.inl); null: none
+    void (*mask)(unsigned texture, int w, int h, const quest::Pose& eye, const float fov[4], int which) = nullptr;
+    // 1.0.1 (item 78, vr/props_play.inl): the port's own solid things (a pistol), over the webs and under his mask; null: none
+    void (*props)(unsigned texture, int w, int h, const quest::Pose& eye, const float fov[4], int which) = nullptr;
     unsigned eye_depth[2] = {0, 0};  // the scene's depth of each eye (0: the strand is drawn over everything)
     // 0.6.4 Physics swinging: a web just shot from each hand (tracking, metres; `id` the shot's number): where along it
     // the scene's depth shows a surface (web_swing.h RayAnswer, Overlay::web_answer a frame or two later). Asked while
@@ -146,6 +158,13 @@ quest::Vec3 index_tip(const quest::Pose& grip, bool left, float curl, float size
 // Spider-Man's own hand is put (skin_ik's targets).
 void glove_frame(const quest::Pose& grip, bool left, quest::Vec3& wrist, quest::Vec3& fingers, quest::Vec3& back);
 
+// 1.0.1 (item 66) How far that hand is turned back from square to the controller's handle (degrees; 0 as 1.0.0, up is more):
+// all of the above and the touch go by it from the next call on. hand_lean_toward: eased to what is wanted (the hand that
+// holds the phone goes to 0: its grip on it was made square, and is kept).
+inline constexpr float kHandLeanMost = 35.0f, kHandLeanTurn = 60.0f;  // degrees; degrees a second
+void hand_lean(bool left, float degrees);
+float hand_lean_toward(float now_degrees, float wanted, float dt);
+
 class Overlay {
 public:
     // The game's GL thread, once a frame before the eyes are drawn: the touch's answers read (the surfaces at each
@@ -158,6 +177,14 @@ public:
     void probe(const OverlayFrame& frame);
     // 0.6.8: draw_eye draws his webs (build_strand) when there are some: its program is ready (SpaceWarp's motion of them)
     bool draws_webs() const { return m_ready && m_web_prog != 0; }
+    // 1.0.1 (item 59 B): this frame's prompts into eye `which`'s motion image (bound, w x h dots, its depth test always passing),
+    // where draw_eye drew them, with their own movement since the last call's and their own depth. Eye 0 first, then eye 1.
+    bool draws_marks() const { return m_ready && m_mark_move != 0; }
+    void draw_marks_motion(const OverlayFrame& frame, int w, int h, const quest::Pose& eye, const float fov[4], int which);
+    void marks_motion(long& moved, long& fresh) {  // (prompts in an eye since the last call: moved on, new)
+        moved = m_marks_moved, fresh = m_marks_fresh;
+        m_marks_moved = m_marks_fresh = 0;
+    }
     // Before the game's frame: hand `h` (as tracked) kept out of the surfaces it is at: its grip moved out of them, its
     // fingers stopped on them or curled over them. Once a frame for each hand; what it gives goes to the IK.
     // `dt` the seconds since the last frame. `held` (0.6.5): the hand's place is the world's already (a hold on a wall):
@@ -215,6 +242,16 @@ private:
     bool m_ready = false;
     bool m_failed = false;
     unsigned m_vig_prog = 0, m_probe_prog = 0, m_web_prog = 0, m_web_vao = 0, m_web_vbo = 0;
+    unsigned m_mark_prog = 0, m_mark_vao = 0, m_mark_vbo = 0;  // 1.0.1 (item 51, combat_marks.h)
+    unsigned m_mark_move = 0;                                  // 1.0.1 (item 59 B): the same shapes into the motion image
+    struct MarksWas {
+        bool valid = false;
+        CombatMark m[kCombatMarksMax];
+        int n = 0;
+        quest::Pose eye[2];
+    } m_marks_was;                                             // the last call's prompts and eyes
+    quest::Pose m_marks_eye0;
+    long m_marks_moved = 0, m_marks_fresh = 0;
     unsigned m_quad_vao = 0;
     unsigned m_fbo = 0;
     unsigned m_probe_fbo = 0, m_probe_tex = 0;

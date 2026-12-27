@@ -13,13 +13,19 @@
 #include <vector>
 
 #include "game/guest.h"
+#include "vr/combat_contact.h"  // 1.0.1 (item 51)
 #include "vr/combat_speed.h"
 #include "vr/event_feel.h"
 #include "vr/pad_asks.h"
 #include "vr/qte.h"
+#include "vr/no_webs.h"
 #include "vr/web_taps.h"
+#include "vr/play_log.h"
 
 namespace tvr {
+
+// 1.0.1 (item 88, play_log.h): the game's sounds by the names its code asks for them, while the recorder is On
+playlog::Heard& game_names_heard(bool on);
 
 // The port's hooks in the game's code.
 const std::vector<guest::HookSpec>& game_hook_list();
@@ -78,6 +84,11 @@ struct EventFeelSeen {
     long runs = 0;  // the game's sounds it looked at
 };
 EventFeelSeen take_event_feel();
+// 1.0.1 (item 23, phone_map.h crime_sound): whether the same hook counts the game's "a crime started near him" sound (the
+// phone's crime alerts on), and how many came since the last call.
+void crime_watch(bool on);
+int take_crimes();
+
 
 // 0.6.1: the hand the next swing's web leaves (the port's: 0 his left, 1 his right; -1 the game's own choice). The
 // swing's "swing_web_shoot" event (0x2f1f38) then sets the game's own byte player+0x361 (0 his right, 1 his left),
@@ -92,9 +103,74 @@ long swing_hands_set();
 // them are, bit i for button i (0 none); A presses the first in the list's order (reach_prompts.h a_target).
 std::uint32_t hud_a_buttons();
 bool hud_a_prompt(bool& finisher);
+// 1.0.1 (item 40, engage.h): whether the game's engage prompt is up: its HUD button 10 (Combat, the pad's B), shown and
+// enabled: enemies near, he may fight and does not yet. Reads alone.
+bool hud_engage_prompt();
+// ... and where those enemies are (his own enemy set, the live ones: their chests, world, game units): how many (at most
+// `most`), -1 not read.
+int near_enemies(float (*pts)[3], int most);
+// 1.0.1 (item 51 h, combat_contact.h): the near enemies' skeletons for his fists against their bodies (world, game units, z up):
+// the game's target first (within 3 x `reach` units), then the nearest within `reach`; at most `most`. Each: its joints
+// (BodyJoint order, `ok` each read; found once by a bounded walk of his model's nodes, one walk a frame at most), his place (the
+// feet), id, type, air. -1 not read. Reads alone, on the frame's thread after the step.
+struct EnemyJoints {
+    int id = -1, type = 0;
+    bool air = false, target = false, from_joints = false;
+    float feet[3] = {};
+    float joint[kJoints][3] = {};
+    bool ok[kJoints] = {};
+};
+int enemy_skeletons(EnemyJoints* out, int most, float reach);
+// 1.0.1 (item 99, fight_signs.h): every living enemy of this fight within `reach` units, the lying ones too (read_enemies leaves
+// them out), nearest first: his template (+0x1c), the game's state flags (+0x2fc: stunned, to be countered, to be dodged, lying)
+// and the way to dodge (+0x3bc), ms until he gets up (+0x3b4, while he lies), his life, his place. -1 not read. Reads alone, after
+// the step.
+struct FoeSeen {
+    int id = -1, type = 0, type2 = 0, avoid = 4, up_in = 0;
+    unsigned flags = 0;
+    bool air = false, target = false, pickable = false;  // pickable: the game's own aim takes him
+    float health = 0, at[3] = {};
+    bool weapon = false, guards = false, armed = false;  // (+0x2f4, +0x3d9, +0x344) his guard is up: all three and points left (fight_signs.h guard_up)
+    int guard = 0, weapon_ms = 0;                        // (+0x3dc) its points; (+0x2f0) ms an electric baton has had its current, or been without
+};
+int foe_states(FoeSeen* out, int most, float reach);
+struct AimReach { float cone, max_dist, radius; };  // the rule of the pick by his hand's line (pick_along_line), units
+AimReach aim_reach(bool web);
+struct SkeletonStats { long searches = 0, found = 0, failed = 0, reads = 0; };
+SkeletonStats take_skeleton_stats();  // since the last call
+int combat_target_id();  // the game's target (his fighter part +0x80): its id, -1 none
+bool combat_enemy_boss(int enemy_id);  // ... a boss (his own hurt: no strike circle, no more damage on him; item 51 h)
+// ... the spider-sense warnings since the last call (0x27ec70's enemy and its VoidHint side, combat_moves.h WarnSide; his place,
+// world), while sense_warn_watch is on (set each frame before the step)
+struct SenseWarn {
+    int id = -1;
+    int side = 5;
+    bool placed = false;
+    float from[3] = {};
+};
+void sense_warn_watch(bool on);
+int take_sense_warns(SenseWarn* out, int most);
+// ... the ids of the enemies his blows landed on since the last call (0x2be7fc's r2), in order
+int take_hit_enemies(int* ids, int most);
+// 1.0.1 (item 79): the last of them, taken or not, and how many so far.
+int hit_enemy_last(long& count);
+// ... a strike circle met on `enemy_id` (combat_moves.h circle_bonus): his health now; once the game's own blow has taken some
+// (within kBonusWait), `share` of it again (circle_bonus_step each frame after the step); never his last bit
+// (session 87: `before` above 0: his health as it was before the step the blow landed in, a circle met by the game's lunge: the
+// frame knows it met it only once it landed; combat_enemy_health: that reading, false when his health is not read)
+void circle_bonus_ask(int enemy_id, float share, double now, float before = -1);
+bool combat_enemy_health(int enemy_id, float& health);
+void circle_bonus_step(double now);
+struct CircleBonusStats {
+    long asked = 0, given = 0, unread = 0, no_blow = 0;
+    float share = 0, last_before = 0, last_after = 0, last_new = 0;
+};
+CircleBonusStats take_circle_bonus_stats();
 // 0.6.6: what else the game waits for from its pad in play (pad_asks.h: cards, the photo mode, the quest's skill button, web
 // points on cars, a boss's target). Valid in play only, on the game's thread. Reads alone.
 PadAsks pad_asks();
+// 1.0.1 (item 60): where the one a boss's sign is on stands (his chest, the game's world); false: not found.
+bool boss_sign_at(std::int32_t id, float at[3]);
 // The name of the game's screen as its pad code knows it (the string at the controller's +0xbc, 0x3e8d08): "_Ingame." in
 // play, "_Ingame.Missionfailed", "_Ingame.SideMissionMail", "_Igm.igm", ... False: not known.
 bool game_screen(char (&out)[48]);
@@ -111,12 +187,20 @@ QteSeen hud_qte();
 // hud_skip_offered: does the game show its Skip now; `known` false: no such step lately (the hook not running).
 void set_hud_clips(bool subtitles, float skip_alpha);
 bool hud_skip_offered(bool& known);
+// 1.0.1 (item 99): the game's own flat swipe arrow (widget 27) unseen (its clip's _alpha alone: it still takes its answer), this frame's wish
+void hide_blow_arrow(bool hide);
 struct HudClipStats { long steps = 0, hides = 0, shows = 0, alphas = 0; };
 HudClipStats take_hud_clip_stats();
 // 0.6.6 (session 36, qte): the tap circles, pull bars and shoot bar up now and what a press of L1 or R1 would land on
 // (qte.h TapSeen; notes: session 35 qteaudit report, section 5): HUD widgets 31, 30, 25, 15, 24 ([[0x134fa98]] + 4 * its
 // number, shown +0x2c), each circle's animation frame (the sprite's int16 +0x140) and labels. Reads alone, no hook.
 TapSeen hud_taps();
+// 1.0.1 (item 39): the game's tap-fast mash (a takedown's FINISHMOVETAP 1..3, its X_icon_TapFast) up now: 12, 13 or 14 (the
+// widget), 0 none (qte.h tap_fast_widget). X answers it, a press a tap. Reads alone, no hook.
+int hud_tap_fast(int& gauge);  // (gauge: how full, 100 done)
+// 1.0.1 (item 22, health_beat.h): his health now, the game's guarded float of his fighter part read alone (three words, no
+// call, no write); false where its guard fails this frame (a torn read) or there is no player. `owner`: his player object.
+bool player_health(float& health, std::uint32_t& owner);
 // 0.6.1: the web pull up (the owner: "pull myself off the ground with a web"). Until `until_seconds` (the port's clock,
 // as set_web_pull_now gives it) the game's own check for its StraightUp move (0x2da5a0, CanMCDoStraightUpJump: Jump
 // released within 150 ms, the Web Lift skill, room above) answers yes; the game's graph asks it only from ReadySwing and
@@ -145,7 +229,10 @@ struct CombatAim {
     int kind = 0;            // AimKind: 1 a fist on its way out, 2 a web hand pointing
     float from_eye[3] = {};  // the line's start from the eyes' centre (game units, world axes)
     float dir[3] = {};       // the line's direction (unit, world axes)
+    double at = -100;        // 1.0.1 (session 87): when that hand last drew it (s, the frame's clock): of two, the later first
+    int enemy = -1;          // ... the enemy (its id) that fist met: the blow is his, whoever else stands on the line
 };
+
 void combat_aim(const CombatAim aim[2], long frame);
 
 // For the log.
@@ -153,6 +240,7 @@ struct CombatStats {
     long select_calls = 0;   // SelectTarget runs seen
     long aimed = 0;          // ... the port picked the target (the original skipped)
     long set_calls = 0;      // ... and called the game's setter (the target changed)
+    long met = 0;            // ... 1.0.1 (session 87): it was the enemy his fist had met
     long no_owned_eye = 0;   // a line was set but first person had no eye this frame: the game picked
     long none_on_line = 0;   // a line was set but no enemy lay along it: the game picked
     long ahead = 0;          // 0.6.9: a web tap's line met no enemy: the nearest ahead taken
@@ -188,16 +276,28 @@ int take_combat_drops(combat_speed::Waiting::Drop* out, int most);
 // 0.6.10: the attack button's attacks begun since the last call, each with its throw and its wait, or none (combat_speed.h Began)
 int take_combat_begins(combat_speed::Began* out, int most);
 
+// 1.0.1 (item 103, no_webs.h): the one he plays has no webs (and no mission's step lends him one): the game begins no web move of his,
+// draws and sounds none. Each VR frame before the game's step. And what became of each web move since the last call (no_webs::Became).
+void set_no_webs(bool on);
+void set_webs_unseen(bool on);  // (item 104)
+struct NoWebsTold {
+    long became[no_webs::kBecame] = {};
+    long wrong = 0;  // web moves that began all the same
+    long shot = 0;   // (item 104) webs the game shot for him, unheard
+};
+NoWebsTold take_no_webs();
+
 // 0.6.9 (inputs O; web_taps.h): webs from the trigger in a fight. Each VR frame before the game's step: whether the taps are
 // on (a fight, the option web_taps, no tutorial step that waits for B itself), whether B is down only because a trigger holds
 // it, whether his own B button is down (0.6.10), whether the world is the room's mirror; then each tap of a trigger, one that turned out a hold, one refused before it
 // got here (web_taps::Why). A tap waits for the game (one a hand, 0.6 s at most): it begins the web shot, leaves as its
 // second ball, or begins a web combo after a landed blow. Waits: that hand's line goes on (motion.h web_wait).
 void combat_web_frame(bool on, bool gesture_b, bool b_button, bool mirrored);
-void combat_web_tap(int hand);
+void combat_web_tap(int hand, bool heard = false);  // 1.0.1 (item 77) heard: its pull has sounded, the shot does not again
 void combat_web_held(int hand);
 void combat_web_refused(int hand, int why);
 bool combat_web_waits(int hand);
+bool web_combo_open(web_taps::ComboWindow& told);  // 1.0.1 (item 99): the game would take a web shot as a web combo now
 int take_web_drops(web_taps::Taps::Drop* out, int most);  // the taps refused since the last call, each with its reason
 struct WebTapStats {
     long taps[2] = {0, 0};  // by hand
@@ -208,8 +308,47 @@ struct WebTapStats {
     long answered = 0, swapped = 0;  // the web button answered yes; balls sent from the other hand than the clip's
 };
 WebTapStats take_web_tap_stats();  // since the last call
+// 1.0.1 (item 99): the game's combo as its HUD shows it (widget 0 of the HUD's list: shown +0x2c, its number +0x144, fight_arm.h kept_number):
+// 0 none, -1 not read. Reads alone.
+int hud_combo();
 // The game's own word that he is in a fight (player+0x30c bit 0, its IsMCInCombat): 1, 0, -1 not read
 int player_in_fight();
+// 1.0.1 (session 93, web_hold.h): the game's own way out of a fight (0x32bbdc, which its player's update calls as the last enemy is
+// gone): a long web that bears him, or A's jump, takes him out of it. Asked for each frame while wanted (`want`); done in the game's
+// step, at most kLeaveTries times a fight's leaving; the short clip after it goes fast. `may`: read each step of a fight.
+void combat_leave_frame(bool want, bool on);
+struct CombatLeave {
+    bool may = false;     // he may leave this fight now (not Electro's own, not a scripted one, his swing not taken from him)
+    int why = 0;          // ... else why not (leave_why)
+    bool failed = false;  // asked, and the game did not let him go (till this fight is over)
+    long asked = 0, left = 0, back = 0;  // since the run began: calls made, fights left by them, the game put him back in at once
+};
+CombatLeave combat_leave_state();
+const char* leave_why(int why);
+// ... and whether the world has something for a long web along a hand's line (web_hold.h holds; world, game units): asked each frame
+// of a fight, answered by the game's step; `there` the last answer with the way it was asked for
+void web_probe_ask(int hand, bool on, const float from[3], const float way[3], const float up[3], float feet, float scale);
+bool web_probe_heard(int hand, float way[3], bool& there, long& id);
+// 1.0.1 (item 51 d, e; options combat_vfx, combat_reactions; vr/combat_feel.h): his blow on its way, set each VR frame before the
+// step. The game's hit spark of his blow goes to the side his fist met and a hard or heavy one adds the game's own flash there
+// (0x2f4a08 called from 0x2be7fc, return 0x2bec88); the common enemies' hurt turns him along the fist, not straight at him
+// (0x2883d0 called from 0x314b40, return 0x316358). Both hooks run the game's own code; Off (or no blow): untouched.
+struct CombatFxArm {
+    bool vfx = false, reactions = false;  // the options, the gate open (first person 3D play; no cutscene, QTE, menu, phone)
+    bool blow = false;                    // a blow of his on its way, or just landed
+    long id = 0;                          // which one (a new throw or touch: a new id; its flash once)
+    int dummy = -1, burst = 0;            // combat_feel.h Dummy, Burst
+    bool way_ok = false;
+    float way[3] = {};                    // the fist's way in the game's world (unit)
+    int up = 2;                           // the game's up axis (0..2)
+};
+void combat_fx_arm(const CombatFxArm& a);
+struct CombatFxStats {
+    long landed = 0, redirected = 0, sparks_kept = 0, bursts = 0, faced = 0, face_kept = 0, face_not_his = 0, blocked = 0;
+    float turn_most = 0;  // degrees: the largest turn given
+    long calls_effect = 0, calls_face = 0;  // every call of 0x2f4a08 and 0x2883d0 (the hooks' own cost: a compare for the rest)
+};
+CombatFxStats take_combat_fx_stats();  // since the last call
 
 // 0.6.10 (opt65, option game_code_fast "Faster game code"; vr/ui_search.h): the game's UI search 0xf3d8c4 done by the port
 // with the same result and the same memory (Off: the game's own code, 0.6.9's way). Set each VR frame before the step.

@@ -119,7 +119,7 @@ SLresult engine_player(SLEngineItf self, SLObjectItf* player, SLDataSource* sour
     p.bits = static_cast<int>(f->bitsPerSample);
     p.feel.format(p.rate, p.channels);
     take_object(*player);
-    LOGI("sound: a player of %d Hz, %d channels, %d bits: its blows are felt in the hands", p.rate, p.channels, p.bits);
+    TVR_LOG_LIMITED(60, kInfo, "sound: a player of %d Hz, %d channels, %d bits: its blows are felt in the hands", p.rate, p.channels, p.bits);
     return r;
 }
 

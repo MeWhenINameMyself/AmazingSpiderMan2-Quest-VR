@@ -11,9 +11,22 @@
 //  - finds the game's camera in the uniforms it uploads (its view-projection matrix, split into projection and view).
 #pragma once
 
+#include "gl/day_look.h"  // 1.0.1 (item 72)
+#include "gl/fov_density.h"
+#include "gl/picture_mods.h"  // 1.0.1 (item 68)
+#include <memory>  // 1.0.1 (item 62)
+#include <string>  // 1.0.1 (perf76)
+#include <vector>
+
 #include "core/got.h"
 #include "core/mat.h"
 #include "gl/object_draws.h"
+#include "gl/roster.h"  // 1.0.1 (item 62)
+#include "gl/cape.h"       // 1.0.1 (item 104)
+#include "gl/web_wings.h"  // 1.0.1 (item 67)
+#include "gl/web_paint.h"  // 1.0.1 (item 87)
+#include "vr/people_bites.h"  // 1.0.1 (item 73)
+#include "gl/own_view.h"  // 1.0.1 (rule 88)
 
 namespace tvr::glx {
 
@@ -73,6 +86,45 @@ bool context_changed();  // the GL context is not the one the targets were made 
 // One frame of the game: begin_frame before its step, end_frame after it.
 // `corr[eye]`: the matrix for each eye's camera draws (stereo only).
 void begin_frame(Mode mode, const Mat4& corr_left, const Mat4& corr_right);
+// 1.0.1 (item 72, gl/day_look.h): the light of an hour in the game's own materials, from the next frame on; `part` 0: the game's
+// own, to the bit. And the near tone the game itself gives most of what it draws (another than the city's: a mission has a look
+// of its own); false: not known, or no hour is on.
+// 1.0.1 (item 72, gl/night_city.h): the share of the city's rooms with their light on, how much of the sun is out of its painted
+// light, how bright a lit room is; all 0: the game's own picture, nothing sent
+void set_night(float rooms, float no_sun, float bright);
+// 1.0.1 (item 67, gl/web_wings.h): the net of web between his arms and his sides, each frame; grown 0: none
+void set_web_wings(const wings::Look& look);
+// 1.0.1 (item 104, gl/cape.h): the character's own cape as cloth, each frame; `on` false: as his skin has it
+void set_cape(const cape::Look& look);
+struct CapeStatus {  // since the last call (the GL thread)
+    long frames = 0, held = 0, easy = 0, far = 0, bad = 0, no_body = 0, draws = 0, draws_sun = 0;
+    long points[3] = {0, 0, 0}, hidden = 0;  // its points worked out for near, far, the sun's map; draws that could not see it (none of it drawn, or worked out for them)
+    double cloth_ms = 0, points_ms = 0, points_most = 0;
+    float stretch = 0, near_eyes = 1e9f, fist = 0;  // times; cm from his head's middle of what is before his back's line; cm from fist to cloth
+};
+CapeStatus cape_status();
+// ... for SpaceWarp (the GL thread): kCapeLimbs capsules of it in the world as drawn this frame, as skin::warp_limbs; 0: none
+constexpr int kCapeLimbs = 6;
+int cape_limbs(float a[][3], float b[][3], float radius[], int max);
+// 1.0.1 (item 87, gl/web_paint.h): the webs the game itself draws, in this colour from now on (the GL thread); on false: its own
+void set_web_paint(const webs::Paint& paint);
+void set_day(const day::Look& look, float part);
+bool day_near_tone(float out[3]);
+// 1.0.1 (item 68, gl/picture_mods.h): the player's own pictures. The packs once, before the game's first picture; which of them
+// are off (their keys between commas, ",a,b,") at any time: shown from the next frames on. `seen`: told of every picture the game
+// hands over (its number, size and form; hd: Revived's came for it), on the thread that does it; null: nobody.
+using PictureSeen = void (*)(std::uint64_t key, int w, int h, unsigned form, bool hd);
+struct ModsStatus {
+    int packs = 0, on = 0;    // the packs there are, the ones on
+    int shown = 0, waits = 0;  // pictures in use; ones that change when the game loads them again
+    int refused = 0;          // the headset would not have them
+    long full = 0;            // left out: too much in use at once
+    std::size_t bytes = 0;
+};
+void set_mods(mods::Packs packs);
+void switch_mods(const std::string& off);
+void set_picture_seen(PictureSeen seen);
+ModsStatus mods_status();
 FrameResult end_frame();
 
 // The game's own GL state back, after the port's GL work between frames (swapchain copies, the headset's layers).
@@ -124,12 +176,48 @@ struct LensWholeStats {
     float farthest = 0;
 };
 LensWholeStats lens_whole_stats();
+// 1.0.1 (item 2, the owner's small white triangle that travels with him before buildings as he looks up): the next stereo
+// frame's small things right before the eyes, for the log: every camera draw of few indices whose place by its own vertices
+// and matrix is small and near the middle column of the view, above its middle. Only looked at (its vertices read on the
+// CPU): nothing is drawn, set or left out. The frame not asked for: one comparison a draw.
+#define TVR_SMALL_DRAWS 1
+struct SmallDraw {
+    unsigned program = 0, mode = 0;
+    int count = 0, order = 0;                    // its vertices or indices; the camera's draws before it in the frame
+    float x = 0, y = 0, wide = 0, high = 0;      // its box in the view: the middle (-1..1, y up) and the size (of 2)
+    float ahead = 0, size = 0, head = -1;        // game units (cm): before the eyes; across; from the game's head joint (-1: ?)
+    float at[3] = {0, 0, 0};                     // its middle in the world
+    bool reflective = false, outline = false, blend = false, depth_test = false, depth_write = false, cull = false;
+    unsigned src = 0, dst = 0, depth_func = 0, framebuffer = 0;
+    unsigned tex[3] = {0, 0, 0};                 // the textures it reads, with their sizes
+    int tex_w[3] = {0, 0, 0}, tex_h[3] = {0, 0, 0};
+};
+struct SmallDraws {
+    long frame = -1;                             // the frame they are of (a new one each time)
+    int draws = 0, read = 0, unread = 0, skinned = 0;  // the camera's draws; of few indices and read; not read; by bones
+    std::vector<SmallDraw> found;                // the nearest first
+};
+void small_draws_next();
+const SmallDraws& small_draws();
 // 0.6.8 the phone's selfie lens's own frame (held: hold_eyes; drawn with no eye's matrix), where his head is drawn and
 // skin_ik moved it (skin::head_move: the body's turn, the lean, his head turned to the player's look): the reflective
 // material's draws within `radius` of his head joint as the game has it (his mask's lenses: the game skins them itself,
 // at its own head) are drawn moved as his head was, the rest of them where they are. Nothing in any other frame.
 // Stays until set again. Off: false.
 void set_head_follow(bool on, float radius);
+// 1.0.1 (item 73): the bitten bodies as they are put in this step (vr/people_bites.h; world units, `per_metre` of them a metre): the
+// skin of a piece bitten off is drawn onto its stump, dark red, in every picture. None: 0. On the game's thread.
+void set_bites(const bites::Drawn* bodies, int n, float per_metre);
+int take_bitten_draws();
+// 1.0.1 (item 79, the camouflage): how see-through his own body is drawn for the eyes: 0 as ever .. 1 gone (`t`: seconds, a wave runs over
+// him). On the game's thread, until set again. take_veil_draws: his draws that had it since the last call.
+void set_veil(float share, double t);
+int take_veil_draws();
+// ... the comic look (vr/comic_play.inl): his body in a few flat tones, ink in its shadows; nothing while he is see-through.
+void set_comic(bool on);
+int take_comic_draws();
+// (above: how many draws carried a mark since the last call; 0 with somebody bitten: not found) How many shader builds of the game's can (rule 88):
+int bite_programs();
 // 0.6.9 (selfie_live; the owner's 0.6.8: the selfie view "starts running at like a low choppy frame rate ... make sure they
 // both run equally"): the phone's selfie lens drawn LIVE in the eyes' own frames. While on (stereo, a frame not held), each of
 // HIS camera draws (skin_ik lens_palette: his head drawn and turned to the player's look) and the reflective material's and
@@ -215,17 +303,44 @@ void set_corr_source(CorrSource fn);
 // Foveated rendering of the game's scene (0.4.0): level 0 off .. 4 highest; each eye's straight-ahead point in its
 // picture (NDC x, y). Put on the framebuffer the frame's camera draws go to, from the next frame.
 void set_foveation(int level, const float focal[2][2]);
+// 1.0.1 (perf87, vr/mask_fov.h): the worn mask's openings, `n` for each eye: x, y, gain x, gain y, area (nullptr: none, the
+// level's own foveation). The scene's own pictures take them in place of the level's where they ask for fewer dots, never the
+// eyes' targets. From the next eye's pass; on the GL thread, after set_foveation.
+MaskFoveation set_mask_foveation(const float (*open)[2][5], const int* n);
+// 1.0.1 (item 59, perf87): for the log. The driver's time in a step's calls that make shaders (0), textures (1), buffers (2), since
+// the last call; on the GL thread.
+struct StepCost {
+    double ms[3] = {};
+    long n[3] = {};
+};
+StepCost take_step_cost();
+// One 3D frame's passes (gl/frame_passes.h), looked at after the last call: MB read in and written out by the tiles, the depths
+// written out that nobody looks at again.
+struct PassesSeen {
+    int passes = 0, idle = 0;
+    double colour_in = 0, depth_in = 0, colour_out = 0, depth_out = 0, idle_mb = 0;
+    std::string text, idle_text;
+};
+PassesSeen passes_seen();
 // A pass that is the same for both eyes (the shadow map) drawn once: the right eye's replay leaves it out (0.4.0).
 void set_share_passes(bool on);
 // 1.0.0 (shad74; gl/sun_shadow.h): the sun's shadows on the city: 0 the game's own (a 1024 map, hard squares at their
 // edges), 1 its edges smooth, 2 sharper too (a map of 2048), 3 the finest (4096). From any thread; from the next frame.
 void set_shadow_quality(int quality);
+// 1.0.1 (item 54, the picture lines): the sun's shadow map as it is now, dots a side (0: none seen yet), and the game's own
+void sun_map_now(int& dots, int& own);
+// 1.0.1 (perf76, option program_cache): the game's programs kept as the driver's binaries in folder (made if missing) and
+// linked from them next time, a refused one from its source. From any thread; from the next link.
+void set_program_cache(bool on, const std::string& folder);
 
 // 0.6.8 (perf44; the owner: "not as crisp as I would prefer"): anisotropic filtering on the game's own mipmapped
 // textures (1 off .. 16, capped at the driver's most; a value the game sets itself kept where higher). From any thread;
 // in force from the next frame's start, on every such texture.
 #define TVR_ANISOTROPY 1
 void set_anisotropy(int level);
+// 1.0.1 (items 49, 50): the mip level bias on the game's mipmapped textures (Performance > Texture detail far away; 0 the
+// game's own; negative sharper), from any thread; at the next frame's start (GL_QCOM_texture_lod_bias where offered).
+void set_lod_bias(float bias);
 // 0.6.9 (item L): the Quest Touch prompts (tools/touch_glyphs.py) left-handed: A<->X, B<->Y, the sticks (as the controls
 // swap, motion.cpp). The signed prompt atlases are uploaded so and patched at once when it changes. From any thread.
 void set_left_handed_prompts(bool on);
@@ -248,6 +363,10 @@ struct PictureStatus {
     int aniso_textures = 0;             // the game's mipmapped textures (they get it)
     int aniso_on = 0;                   // textures filtered above 1x now
     long aniso_game_sets = 0;           // the game's own anisotropy calls
+    float lod_want = 0, lod_now = 0;    // 1.0.1: the mip bias: the option; in force
+    int lod_offered = 0;                // 1.0.1: GL_QCOM_texture_lod_bias: 1 offered, -1 not, 0 not asked yet
+    float lod_most = 0;                 // 1.0.1: the driver's MAX_TEXTURE_LOD_BIAS
+    int lod_on = 0;                     // 1.0.1: textures with the bias now
     int msaa_samples = 0;               // the scene's multisampled renderbuffers' samples (0: none made)
     bool msaa_renderbuffers = false;    // anti-aliased in multisampled renderbuffers, resolved by the game's blit
     int scene_foveated = 1;             // 0: the scene is in renderbuffers (not foveated)
@@ -259,6 +378,7 @@ struct PictureStatus {
     // 0.6.9 (scene_fov)
     bool scene_fov_option = true;       // the option
     char scene_fov_why[200] = "";       // "on", "off (the option)", "not possible: ...", "the scene not on the chip", ...
+    int fov_offered = -1;               // 1.0.1 (item 25): the chip's foveation: -1 not asked yet, 0 none (no GL_QCOM_*_foveated), 1
 };
 PictureStatus picture_status();
 
@@ -296,6 +416,24 @@ HisShadow his_shadow_take();
 // next frame's start.
 #define TVR_MULTIVIEW 1
 void set_multiview(bool on, int depth_way);
+// 1.0.1 (gl/twin_look.h; the scene drawn for both eyes at once): cut-out textures and his body's near fade by quarters of a
+// dot (option smooth_cuts; from the next frame), and each eye's place off the camera in the world (left x y z, right x y z;
+// nullptr or 0: the game's own middle) for the reflections and highlights (option eye_reflections; with the eyes' matrices).
+void set_smooth_cuts(bool on);
+void set_eye_places(const float off[6]);
+// 1.0.1 (perf87, option lean_gl "Fewer graphics calls"): what the driver need not be told is not sent: a uniform to a program whose
+// twin draws, the switches between the two, and the right eye's replay of state no draw of it uses. The same pictures. false:
+// 1.0.0's way. From the next frame.
+void set_lean_gl(bool on);
+struct LeanStatus {
+    bool option = true;
+    long frames = 0;      // 3D frames replayed
+    long kept = 0, sent_later = 0;   // the game's uniform calls kept from its own programs; those sent to them after all
+    long binds = 0, masks = 0;       // program switches, colour masks not sent
+    long cmds = 0, cmds_sent = 0;    // the frames' commands, those the replay gave the driver
+    double replay_ms = 0;            // the replays' time (the game's thread)
+};
+LeanStatus lean_status();  // (the counts start again from 0 after each call)
 struct MultiviewStatus {
     bool option = true;
     int depth_option = 0;
@@ -309,6 +447,9 @@ struct MultiviewStatus {
     long draws_one = 0;         //   the scene's draws drawn once for both eyes
     long draws_two = 0;         //   the scene's draws in two passes in frames begun at once
     int twins = 0, twins_failed = 0;  // programs with a multiview twin made, and refused one (the run)
+    int cuts = 0;               // 1.0.1 (gl/twin_look.h): cut-outs and fades by a dot's samples: 1 on, 0 not here, 2 off
+    int twins_cut = 0, twins_eye = 0;  //   programs with them, programs with each eye's own reflections (the run)
+    long draws_cut = 0;         //   since the last call: draws of programs that cut things out of textures
     long depth_right = 0, depth_wrong = 0;  // 0.6.10: the scene's depth checked in play (the run): this frame's, an old one
     // 0.6.10 (collide67): since the last call, the readers' asks for an eye's depth (target_depth) refused because the way in
     // use had not shown this frame's depth in play yet (its layers new, a check failed): no depth, never an old one; and
@@ -319,6 +460,53 @@ struct MultiviewStatus {
     char last_split[200] = "";  // the last reason a frame's scene went on in two passes
 };
 MultiviewStatus multiview_status();  // (the counts start again from 0 after each call)
+// 1.0.1 (pass82 A5): the multiview way in use now (MultiviewStatus::way), read only (no counts taken)
+int multiview_way_now();
+// 1.0.1 (item 54): the driver's most samples (GL_MAX_SAMPLES), on the GL thread, for the "1.0.1 picture chain" line
+int max_samples();
+
+// 1.0.1 (item 62, gl/roster_draw.inl): another character in his body's place, in every pass and view. `body`: the model's number
+// (roster/cNN.bin), -1 his own suit; `extra` an object of the character's own (roster/xNN.bin, a glider), -1 none. The files come
+// from a worker (vr/characters.cpp) by give_character; until all of them are on the graphics chip (one piece a frame) what was
+// drawn before stays. Any thread.
+#define TVR_ROSTER 1
+using CharacterFiles = roster::Files;
+void set_character(int body, int extra);
+void give_character(std::shared_ptr<const CharacterFiles> files, bool extra);
+// Item 84: the face under his mask, dressed for the suit he wears (gl/roster_face.h: its id is roster::face_id), -1 none, and its files; and whether the mask is off his head: then, wherever he is
+// seen, his model is drawn without it and that head in its place. Until it is on the graphics chip his mask stays on: never a hole.
+void set_character_face(int id);
+void give_character_face(std::shared_ptr<const CharacterFiles> files);
+void set_character_bare(bool off);
+// One of the game's own menus is up (no cutscene) and he is at `player` (world; nullptr: not known, where he was drawn last): a body
+// of his more than 3 m from there is the suit shop's, which shows the game's suits as they are.
+void set_character_menu(bool on, const float* player);
+// Where the object is: its own space (cm) to the world, column-major; nullptr: not there. Used from the next frame on.
+void set_extra_place(const float* world);
+// 1.0.1 (item 101, gl/after_images.h): so many after-images of him, so strong (0 to 1); asked for again every frame, gone 0.25 s after the last asking.
+void set_after_images(int most, float strong);
+struct CharacterStatus {
+    int shown = -1;  // the model drawn in his place now, -1 his own suit
+    int failed = 0;
+    long bodies = 0, bodies_sun = 0, draws = 0, left_out = 0, lenses_out = 0;
+    long far = 0;                 // of the bodies: the lighter model (from about 3 m)
+    long own_eyes = 0, lens = 0;  // of the bodies: with his head folded away (first person), and in a frame the selfie's picture is made; the rest is seen from outside
+    long shop = 0, old_rig = 0;   // draws of him left as they are for the shop; made from an older rig's pose (some cutscenes)
+    int face = -1;                // item 84: the model of the face under his mask, there; -1 none
+    bool bare = false;            //   his mask is off and that face shows
+    long faces = 0;               //   bodies drawn so
+    long triangles = 0, triangles_sun = 0;  // asked of the graphics chip for one eye, and in the sun's map
+    // for the log (vr/characters.cpp): why a body of his was left the game's own, what making and drawing cost, the lighter model
+    long vertex_array = 0, unknown_piece = 0;  // drawn with a vertex array object; a draw of his body not seen before
+    long switches = 0;                         // from the near model to the far one or back
+    float eye_cm = -1;                         // the game's camera to his head at the last body, cm of his size; -1 not known
+    long after_images = 0, after_frames = 0, after_asked = 0;  // 1.0.1 (item 101): drawn, in so many frames; frames that asked for some
+    double draw_seconds = 0;                   // the processor's time in the draws that became the character
+    int pieces = 0;                            // buffers and pictures made for the model shown (one a frame)
+    double making_ms = 0, longest_ms = 0;      // from the first of them to the last, and the longest single one
+};
+CharacterStatus character_status();  // (the game's drawing thread)
+own_view::Sum take_own_view();       // what of his head got into his own view since the last call, for the log (any thread)
 
 // Turns the right-eye replay off for good (it failed); flat from then on.
 void disable_stereo(const char* why);

@@ -424,8 +424,12 @@ void reinstall(int i) {
 }
 
 // The fault is fatal: the record, then Android's crash dump (or the default: the process ends).
+std::atomic<void (*)()> g_last_words{nullptr};  // 1.0.1 (item 88)
 void fatal(int i, int sig, siginfo_t* info, void* uc, const char* how) {
-    if (g_recorded.exchange(1) == 0) record(sig, info, uc, how);
+    if (g_recorded.exchange(1) == 0) {
+        record(sig, info, uc, how);
+        if (void (*last)() = g_last_words.exchange(nullptr)) last();
+    }
     Slot& s = g_slot[i];
     sigaction(sig, &s.original, nullptr);
     if ((s.original.sa_flags & SA_SIGINFO) != 0 && s.original.sa_sigaction != nullptr) {
@@ -575,39 +579,96 @@ void read_build_id() {
 }  // namespace
 
 static char g_last_phase[512] = "";
+static char g_off_note[256] = "";
 
-// The record a crash of the last run left (this version's only): where the port was.
-static void read_last_record() {
+// The record a crash of the last run left (this build's only): where the port was. 1.0.1: `id` is the record's own sum (its
+// head: the time to the millisecond, the frame, the thread, the fault), so one record is answered once.
+static bool read_last_record(char* where, size_t most, unsigned long long& id) {
+    where[0] = 0;
+    id = 1469598103934665603ull;
     FILE* f = std::fopen(g_path, "r");
-    if (f == nullptr) return;
+    if (f == nullptr) return false;
     char line[600];
     bool ours = false;
-    char want[96];
-    snprintf(want, sizeof want, "TASM2 Quest VR %s,", TASM2VR_VERSION);
+    char want[160];
+    // 1.0.1: this build's (0.6.0: the version alone; an update of the same number is another build: nothing off in it)
+    snprintf(want, sizeof want, "TASM2 Quest VR %s, libtasm2.so build %s", TASM2VR_VERSION, g_build_id);
     for (int n = 0; n < 12 && std::fgets(line, sizeof line, f) != nullptr; n++) {
+        for (const char* c = line; *c != 0; c++) id = (id ^ static_cast<unsigned char>(*c)) * 1099511628211ull;
         if (std::strncmp(line, want, std::strlen(want)) == 0) ours = true;
         static const char kWas[] = "the port was: ";
-        if (ours && std::strncmp(line, kWas, sizeof kWas - 1) == 0) {
-            snprintf(g_last_phase, sizeof g_last_phase, "%s", line + sizeof kWas - 1);
-            const size_t l = std::strlen(g_last_phase);
-            if (l > 0 && g_last_phase[l - 1] == '\n') g_last_phase[l - 1] = 0;
-            break;
+        if (ours && where[0] == 0 && std::strncmp(line, kWas, sizeof kWas - 1) == 0) {
+            snprintf(where, most, "%s", line + sizeof kWas - 1);
+            const size_t l = std::strlen(where);
+            if (l > 0 && where[l - 1] == '\n') where[l - 1] = 0;
         }
     }
     std::fclose(f);
+    return where[0] != 0;
+}
+
+// 1.0.1: the last run's crash is answered by one start, this one, and that is written down first (vr_crash_seen.txt). True:
+// this start is the one. False: another start has answered it, or it cannot be written down (then every start would be "the
+// one", and what it turns off would be off for good: nothing is turned off).
+static bool answer_record(unsigned long long id, bool& seen) {
+    char path[640];
+    snprintf(path, sizeof path, "%s", g_path);
+    char* name = std::strstr(path, "vr_native_crash.txt");
+    if (name == nullptr) return false;
+    snprintf(name, sizeof path - static_cast<size_t>(name - path), "vr_crash_seen.txt");
+    unsigned long long was = 0;
+    if (FILE* f = std::fopen(path, "r")) {
+        if (std::fscanf(f, "%llx", &was) != 1) was = 0;
+        std::fclose(f);
+    }
+    seen = was == id;
+    if (seen) return false;
+    FILE* f = std::fopen(path, "w");
+    if (f == nullptr) return false;
+    bool ok = std::fprintf(f, "%016llx\n", id) > 0 && std::fflush(f) == 0 && fsync(fileno(f)) == 0;
+    if (std::fclose(f) != 0) ok = false;
+    return ok;
+}
+
+static void take_last_record() {
+    char where[sizeof g_last_phase];
+    unsigned long long id = 0;
+    if (!read_last_record(where, sizeof where, id)) return;
+    const Guarded* off = nullptr;
+    for (const Guarded& g : kGuarded) {
+        if (std::strstr(where, g.phase) != nullptr) off = &g;
+    }
+    bool seen = false;
+    if (!answer_record(id, seen)) {
+        if (seen) {
+            LOGI("crash: 1.0.1 the last crash on record was where the port was: %s; a start has answered it: %s", where,
+                 off != nullptr ? "everything is on again" : "nothing is off");
+        } else {
+            LOGW("crash: 1.0.1 the last run crashed where the port was: %s; vr_crash_seen.txt cannot be written: nothing is "
+                 "turned off for it", where);
+        }
+        return;
+    }
+    snprintf(g_last_phase, sizeof g_last_phase, "%s", where);
+    LOGW("crash: this version's last run crashed where the port was: %s", g_last_phase);
+    if (off == nullptr) return;
+    snprintf(g_off_note, sizeof g_off_note,
+             "The last game crashed. Off this once: %s (%s). On again at the next start.", off->what, off->instead);  // (7 s to read it)
+    LOGW("crash: 1.0.1 off for this start only: %s (%s); the option is untouched and the next start has it on again",
+         off->what, off->instead);
 }
 
 const char* last_crash_phase() { return g_last_phase; }
 bool last_crash_in(const char* tag) { return tag != nullptr && tag[0] != 0 && std::strstr(g_last_phase, tag) != nullptr; }
+const char* off_note() { return g_off_note; }
 
 void install(const char* folder) {
     if (g_installed.load()) return;
     clock_gettime(CLOCK_MONOTONIC, &g_start);
     snprintf(g_path, sizeof g_path, "%s/vr_native_crash.txt", folder != nullptr ? folder : ".");
-    read_last_record();
-    if (g_last_phase[0] != 0) LOGW("crash: this version's last run crashed where the port was: %s", g_last_phase);
+    read_build_id();  // (1.0.1: before the record is read: it must be this build's)
+    take_last_record();
     snprintf(g_log, sizeof g_log, "%s/vr_log.txt", folder != nullptr ? folder : ".");
-    read_build_id();
     for (int i = 0; i < kNum; i++) {
         sigaction(kSignals[i], nullptr, &g_slot[i].original);
         reinstall(i);
@@ -677,6 +738,7 @@ void thread_init() {
     adopt();
 }
 
+void set_last_words(void (*fn)()) { g_last_words.store(fn); }
 void set_phase(const char* where) { g_phase.store(where, std::memory_order_relaxed); }
 const char* phase() { return g_phase.load(std::memory_order_relaxed); }
 void set_frame(long frame) { g_frame.store(frame, std::memory_order_relaxed); }

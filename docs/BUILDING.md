@@ -10,7 +10,7 @@ them is ever committed here.
 | --- | --- | --- |
 | Windows 10 or 11 | (the script calls `.exe`/`.bat` tools and the NDK's `windows-x86_64` prebuilt) | |
 | Python | 3.10 or newer | `python` on PATH (run everything with `python -I`) |
-| TASM2 Revived APK by RedMemories | **v1.10** (1,541,703,853 bytes) | `TASM2_BASE_APK` environment variable (or the `BASE_APK` default at the top of build.py) |
+| TASM2 Revived APK by RedMemories | **v1.12** (1,542,068,397 bytes) | `TASM2_BASE_APK` environment variable (or the `BASE_APK` default at the top of build.py) |
 | JDK | 17 | `JDK` at the top of build.py |
 | Android SDK | build-tools **36.0.0**, platform **android-37.0** | `SDK` at the top of build.py |
 | Android NDK | **29.0.14206865** | `SDK/ndk/29.0.14206865` |
@@ -23,7 +23,7 @@ The paths at the top of `tools/build.py` (JDK, SDK, OPENXR) are the author's mac
 toolchain folders only.
 
 Get the TASM2 Revived APK from [RedMemories' releases](https://github.com/RedMemories/TheAmazingSpiderman2Revived/releases).
-The port is made for **v1.10**: the wrapper finds the runtime's internals by name and checks their first bytes as the
+The port is made for **v1.12**: the wrapper finds the runtime's internals by name and checks their first bytes as the
 game starts (a different runtime build turns the matching features off and says so in the log), and the guest hooks
 are checked against that build's game binary at build time. A newer TASM2 Revived
 needs `tools/gen_host.py` run on its runtime and every hook checked again before it can be used.
@@ -114,3 +114,8 @@ tests/            PC tests (C++), run by tools/test_*.py
 Every option lives in `Options.java` (the launcher and the VR menu draw the same list) and is read by
 `src/native/vr/settings.cpp` under the same key. A changed default of an existing option needs a `DEFAULT_CHANGES` row
 and a higher `DEFAULTS_VERSION`, so players still at the old default move to the new one.
+
+## The extra characters
+
+The models and pictures of the extra characters (`assets/roster`, `assets/suit_icons`) are not in this repository: they are their makers' work, named in
+`assets/credits.txt`. A build without them runs, with Spider-Man in his own suits only; the tests that measure the models need them.

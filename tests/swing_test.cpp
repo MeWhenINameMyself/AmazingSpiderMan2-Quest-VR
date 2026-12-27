@@ -711,7 +711,8 @@ int main() {
         const float hard = look_throw({15, 0, 0}, ahead, up, 7, 1, most, NAN, false, {}).x;
         const float strong = look_throw({15, 0, 0}, ahead, up, 3, 1.5f, most, NAN, false, {}).x;
         CHECK(hard > soft + 2 && strong > soft + 2, "a harder yank, a stronger option: faster (%.1f, %.1f of %.1f)", hard, strong, soft);
-        CHECK(quest::length(look_throw({most, 0, 0}, ahead, up, 12, 2, most, NAN, false, {})) <= most + kZipOverMost + 0.01f, "capped as the zips");
+        CHECK(quest::length(look_throw({most, 0, 0}, ahead, up, 12, 1, most, NAN, false, {})) <= most + kZipOverMost + 0.01f, "capped as the zips");
+        CHECK(quest::length(look_throw({most, 0, 0}, ahead, up, 12, 2, most, NAN, false, {})) <= most + 2 * kZipOverMost + 0.01f, "1.0.1 (item 64): the cap grows with the option");
         // never into the street, nor into the wall he is at
         for (float h : {0.5f, 2.0f, 6.0f, 12.0f}) {
             const Vec3 to = look_throw({10, 0, -5}, {0, 0, -1}, up, 4, 1, most, h, false, {});
@@ -787,6 +788,31 @@ int main() {
             CHECK(yank(3.0f, 3.0f, 0.2f, true, true, false, 1, 1, -1e30, 0.03f, dt) == 1, "both hands as one: once (dt %.3f)", dt);
         }
         CHECK(yank(4.5f, 4.5f, 0.18f, true, true, true) == 1, "both hands on one web, yanked as one: once");
+        // 1.0.1 (the owner: "if u zip using just one hand, then just one web zips"): the hands its lines fly from
+        const auto by = [](float l, float r, float sec, bool wl, bool wr, float late = 0) {
+            LookYank y;
+            int n = 0, got = 0;
+            for (float u = 0; u < 0.8f; u += 1.0f / 72) {
+                YankMove m[2];
+                for (int h = 0; h < 2; h++) {
+                    const float w = u - 0.1f - (h == 1 ? late : 0.0f);
+                    const float v = w > 0 && w < sec ? (h == 0 ? l : r) * std::sin(3.14159f * w / sec) : 0.0f;
+                    m[h] = YankMove{v, std::fabs(v), v};
+                }
+                const bool with[2] = {wl && n == 0, wr && n == 0};
+                const double f[2] = {-1e30, -1e30};
+                if (y.step(m, with, false, f, 5.0 + u, 1.0f / 72) > 0) {
+                    n++;
+                    got = (y.by[0] ? 1 : 0) | (y.by[1] ? 2 : 0);
+                }
+            }
+            return n == 1 ? got : -1;
+        };
+        CHECK(by(4.5f, 0, 0.18f, true, false) == 1, "a zip by the left hand alone: its line alone (%d)", by(4.5f, 0, 0.18f, true, false));
+        CHECK(by(0, 4.5f, 0.18f, false, true) == 2, "a zip by the right hand alone: its line alone (%d)", by(0, 4.5f, 0.18f, false, true));
+        CHECK(by(4.5f, 1.0f, 0.18f, true, true) == 1, "both with trigger and grip, the left yanked: the left's line (%d)",
+              by(4.5f, 1.0f, 0.18f, true, true));
+        CHECK(by(3.0f, 3.0f, 0.2f, true, true, 0.03f) == 3, "both hands as one: both lines (%d)", by(3.0f, 3.0f, 0.2f, true, true, 0.03f));
         CHECK(yank(0, 5, 0.18f, true, false, false) == 0, "the other hand's, with no grip and trigger of its own: none");
         CHECK(yank(5, 5, 0.18f, false, false, false) == 0, "no hand with both: none");
         CHECK(yank(2.2f, 2.2f, 0.5f, true, true, false) == 0, "arms moved gently: none");
@@ -801,6 +827,216 @@ int main() {
         CHECK(swing_detail::dot(look_pull_way({0.2f, 1.3f, -0.5f}, chest, look), {0, 0, 1}) > 0.9f, "in to him, against his look");
         CHECK(look_pull_way({0.2f, 1.9f, -0.3f}, chest, look).y < -0.3f, "from over his head: down and in");
         CHECK(quest::length(look_pull_way({0, 1.3f, 0.3f}, chest, look)) < 0.01f, "a hand behind him: no pull");
+    }
+    // 1.0.1 (item 56, the owner: "if you are using two hands, you actually get a bigger speed boost than just one hand ... right
+    // now ... it'll be the exact same boost"): a web in each hand, a hard yank (boost_speed(8): 13.5 m/s) by one hand, by both
+    // together (zip_begin `together`, the two summed as take_boost gives them, or the second a few frames after the first),
+    // and by the second hand 0.3 s later (not together: as 1.0.0). One hand: 1.0.0's numbers exactly (j82/tree_joined).
+    {
+        const Vec3 up{0, 0, 1}, ahead{1, 0, 0};
+        auto two_webs = [&](float v0) {
+            Run r;
+            r.at = {0, 0, 0};
+            r.s.v = {v0, 0, 0};
+            r.in.hold[0] = {true, 1, Vec3{0.5f, 3, 20}, Vec3{0.3f, 0.2f, 1.2f}};
+            r.in.hold[1] = {true, 2, Vec3{0.5f, -3, 20}, Vec3{0.3f, -0.2f, 1.2f}};
+            r.step(1.0f / 72);
+            r.fast = 0;
+            return r;
+        };
+        auto zip_of = [&](const Run& r, int h, float size) {
+            return zip_boost(r.s.v, r.at + r.in.hold[h].hand, r.in.hold[h].anchor, up, ahead, size);
+        };
+        auto same = [](float a, float b) { return std::fabs(a - b) <= 1e-4f * std::max(1.0f, std::fabs(b)); };
+        const float hard = boost_speed(8.0f, 1);
+        const float speeds[3] = {10, 30, 45};
+        // 1.0.0 (tree_joined, the same build): first step, fastest, after 0.4 s, the extra past the top, the rope; and a second
+        // hand 0.3 s after the first: fastest, after, the extra
+        const float gold[3][5] = {{18.599890f, 23.335852f, 22.214018f, 10.944412f, 19.008419f},
+                                  {38.589203f, 43.097336f, 40.970413f, 10.944412f, 19.008419f},
+                                  {53.573547f, 56.996777f, 54.213760f, 10.944412f, 19.008419f}};
+        const float late[3][3] = {{35.353901f, 32.870075f, 10.999969f},
+                                  {53.903862f, 50.290085f, 10.999969f},
+                                  {56.996803f, 52.978245f, 10.999969f}};
+        for (int i = 0; i < 3; i++) {
+            const float v0 = speeds[i];
+            Run none = two_webs(v0);
+            none.run(0.4f);
+            // one hand: exactly as 1.0.0
+            Run one = two_webs(v0);
+            zip_begin(one.s, zip_of(one, 0, hard));
+            one.step(1.0f / 72);
+            const float first = quest::length(one.s.v);
+            one.run(0.4f);
+            CHECK(same(first, gold[i][0]) && same(one.fast, gold[i][1]) && same(quest::length(one.s.v), gold[i][2]) &&
+                  same(one.s.over, gold[i][3]) && same(one.s.length[0], gold[i][4]),
+                  "one hand at %.0f m/s: as 1.0.0 (%.6f %.6f %.6f %.6f %.6f)", v0, first, one.fast, quest::length(one.s.v),
+                  one.s.over, one.s.length[0]);
+            // the second hand 0.3 s later: not together, exactly as 1.0.0
+            Run slow = two_webs(v0);
+            zip_begin(slow.s, zip_of(slow, 0, hard));
+            slow.run(0.3f);
+            zip_begin(slow.s, zip_of(slow, 1, hard));
+            slow.run(0.4f);
+            CHECK(same(slow.fast, late[i][0]) && same(quest::length(slow.s.v), late[i][1]) && same(slow.s.over, late[i][2]),
+                  "a second hand 0.3 s later at %.0f m/s: as 1.0.0 (%.6f %.6f %.6f)", v0, slow.fast, quest::length(slow.s.v),
+                  slow.s.over);
+            // the biggest one-step jump a one-hand zip has (its hardest: zip_strength 2, 27 m/s, at 10 m/s: no cap clips it)
+            float jump_one = 0;
+            {
+                Run h = two_webs(10);
+                zip_begin(h.s, zip_of(h, 0, 2 * hard));
+                float was = quest::length(h.s.v);
+                for (int k = 0; k < 29; k++) {
+                    h.step(1.0f / 72);
+                    jump_one = std::max(jump_one, quest::length(h.s.v) - was), was = quest::length(h.s.v);
+                }
+            }
+            // both hands together: summed (one game step) and a few frames apart; each step watched
+            for (int apart : {0, 5}) {
+                Run two = two_webs(v0);
+                const float rope[2] = {two.s.length[0], two.s.length[1]};
+                if (apart == 0) zip_begin(two.s, zip_of(two, 0, hard) + zip_of(two, 1, hard), true);
+                else zip_begin(two.s, zip_of(two, 0, hard));
+                float was = quest::length(two.s.v), jump = 0, top = 0;
+                for (int k = 0; k < 29; k++) {  // (0.4 s)
+                    if (apart > 0 && k == apart) zip_begin(two.s, zip_of(two, 1, hard), true);
+                    two.step(1.0f / 72);
+                    const float now_v = quest::length(two.s.v);
+                    jump = std::max(jump, now_v - was), top = std::max(top, now_v), was = now_v;
+                }
+                const float extra_one = one.fast - none.fast, extra_two = top - none.fast;
+                CHECK(extra_two >= 1.5f * extra_one, "both hands together at %.0f m/s (%s): clearly bigger: +%.1f m/s, one hand +%.1f",
+                      v0, apart ? "5 frames apart" : "at once", extra_two, extra_one);
+                CHECK(top <= two.t.most + kZipOverTogether + 0.01f, "... and bounded: %.1f m/s (most %.0f + %.0f)", top, two.t.most,
+                      kZipOverTogether);
+                CHECK(jump <= std::max(jump_one, 1.0f) + 0.5f, "... never a jump in one step: %.1f m/s (one hand's hardest %.1f)", jump,
+                      jump_one);
+                CHECK(std::fabs(two.s.length[0] - rope[0]) < 0.3f && std::fabs(two.s.length[1] - rope[1]) < 0.3f && two.far < 0.15f,
+                      "... and no reel: the ropes %.2f/%.2f m (from %.2f/%.2f), never past them (%.3f)", two.s.length[0],
+                      two.s.length[1], rope[0], rope[1], two.far);
+                if (apart == 0) {
+                    printf("item 56 at %.0f m/s: one hand +%.1f m/s, both hands together +%.1f (top %.1f), the second 0.3 s later "
+                           "+%.1f (as 1.0.0)\n", v0, extra_one, extra_two, top, slow.fast - none.fast);
+                }
+            }
+        }
+        // the caps: two-hand zips piled up stay within kZipOverTogether past the top, twice that in all; nonsense ignored
+        {
+            SwingState s;
+            zip_begin(s, Vec3{30, 0, 0}, true);
+            zip_begin(s, Vec3{30, 0, 0}, true);
+            zip_begin(s, Vec3{0, 30, 0}, true);
+            CHECK(quest::length(s.zip) <= 2 * kZipOverTogether + 0.01f && s.over <= kZipOverTogether && s.kick <= quest::length(s.zip),
+                  "two hands kept within bounds: %.1f, %.1f", quest::length(s.zip), s.over);
+            zip_begin(s, Vec3{NAN, 0, 0}, true);
+            CHECK(swing_detail::finite(s.zip), "two hands: nonsense in: ignored");
+            // zip_strength 2: one hand's zip is the one-hand cap already (24); both together still clearly more, kick bounded
+            SwingState a, b;
+            zip_begin(a, Vec3{27, 0, 0});
+            zip_begin(b, Vec3{54, 0, 0}, true);
+            CHECK(quest::length(b.zip) >= 1.5f * quest::length(a.zip) && b.kick <= kZipKick * kZipKickTogether + 1e-3f,
+                  "zip_strength 2: both %.1f m/s (kick %.1f), one %.1f (kick %.1f)", quest::length(b.zip), b.kick,
+                  quest::length(a.zip), a.kick);
+        }
+        // same-hand growth (ZipGrow: zip_begin without `together`) is never a second hand: one hand's bounds, as 1.0.0 ...
+        {
+            SwingState s;
+            zip_begin(s, Vec3{13.5f, 0, 0});
+            zip_begin(s, Vec3{6.75f, 0, 0});
+            zip_begin(s, Vec3{6.75f, 0, 0});
+            CHECK(same(quest::length(s.zip), 24.0f) && same(s.over, 12.0f), "a zip growing with its pull: one hand's bounds (%.1f, %.1f)",
+                  quest::length(s.zip), s.over);
+            // ... and growing on a two-hand zip never cuts it back
+            SwingState t;
+            zip_begin(t, Vec3{13.5f, 0, 0});
+            zip_begin(t, Vec3{13.5f, 0, 0}, true);
+            const float had = quest::length(t.zip), over = t.over;
+            zip_begin(t, Vec3{3, 0, 0});
+            CHECK(t.over >= over && quest::length(t.zip) >= had && quest::length(t.zip) <= 2 * kZipOverTogether + 0.01f,
+                  "growth on a two-hand zip: kept (%.1f >= %.1f, %.1f >= %.1f)", t.over, over, quest::length(t.zip), had);
+        }
+        // the second hand's yank: the two-hand thresholds catch a slightly softer arm; its own never do; a gentle one neither
+        {
+            auto pull = [](float back, float least_travel, float least_peak) {
+                Yank y;
+                double now = 5;
+                float got = 0;
+                for (int i = 0; i < 12; i++, now += 1.0 / 72) {
+                    got = std::max(got, y.step(YankMove{back, back, back}, now, 1.0f / 72, 1, -1e30, least_travel, least_peak));
+                }
+                return got;
+            };
+            CHECK(pull(2.6f, kYankTravel, kYankSpeed) == 0 && pull(2.6f, kYankTogetherTravel, kYankTogetherSpeed) > 0,
+                  "a second arm at 2.6 m/s: caught with the other's zip, not alone");
+            CHECK(pull(2.0f, kYankTogetherTravel, kYankTogetherSpeed) == 0, "a gentle second arm (2.0 m/s): none");
+            CHECK(kYankTogetherSpeed == kLookBothSpeed && kYankTogetherTravel == kLookBothTravel,
+                  "the two-hand thresholds are the zip-where-he-looks' both-hands-as-one");
+        }
+        // the zip where he looks: one hand as 1.0.0; both hands as one bigger, bounded (and under swing_drive_look's 100 m/s)
+        {
+            const float had_of[3] = {0, 20, 45}, gold_look[3] = {18.0f, 31.069445f, 56.069443f}, gold_hard[3] = {36.0f, 47.0f, 72.0f};
+            for (int i = 0; i < 3; i++) {
+                const Vec3 v{had_of[i], 0, 0}, look{1, 0, 0};
+                const float one = quest::length(look_throw(v, look, up, 4.0f, 1, 45, 30, false, Vec3{0, 0, 0}));
+                const float one_hard = quest::length(look_throw(v, look, up, 8.0f, 2, 72, 30, false, Vec3{0, 0, 0}));
+                const float both = quest::length(look_throw(v, look, up, 4.0f, 1, 45, 30, false, Vec3{0, 0, 0}, true));
+                CHECK(same(one, gold_look[i]) && same(one_hard, gold_hard[i]), "the look zip by one hand at %.0f m/s: as 1.0.0 "
+                      "(%.6f, %.6f)", had_of[i], one, one_hard);
+                CHECK(both - had_of[i] >= 1.4f * (one - had_of[i]) && both <= 45 + kZipOverTogether + 0.01f,
+                      "the look zip by both hands at %.0f m/s: %.1f m/s, one hand %.1f", had_of[i], both, one);
+            }
+            const float top = quest::length(look_throw(Vec3{72, 0, 0}, Vec3{1, 0, 0}, up, 8.0f, 2, 72, 30, false, Vec3{0, 0, 0}, true));
+            CHECK(top <= kKeepMost + 0.01f, "both hands at the fastest swing speed, twice the yank: %.1f m/s, held to what the city bears", top);
+        }
+    }
+    {  // 1.0.1 (move87): the stick that steers a swing: the move stick, the right one for the left-handed, none of the phone's hand
+        quest::Controls c;
+        c.left_x = 0.6f, c.left_y = 0.8f, c.right_x = -1.0f, c.right_y = 0.1f;
+        float x = 9, y = 9;
+        swing_stick(c, false, -1, x, y);
+        CHECK(x == 0.6f && y == 0.8f, "right-handed: the left stick steers (%.1f %.1f)", x, y);
+        swing_stick(c, true, -1, x, y);
+        CHECK(x == -1.0f && y == 0.1f, "left-handed: the right stick steers (%.1f %.1f)", x, y);
+        swing_stick(c, false, 0, x, y);
+        CHECK(x == 0 && y == 0, "the phone in the hand of the move stick: none");
+        swing_stick(c, false, 1, x, y);
+        CHECK(x == 0.6f && y == 0.8f, "the phone in the other hand: as ever");
+        swing_stick(c, true, 1, x, y);
+        CHECK(x == 0 && y == 0, "left-handed, the phone in the right hand: none");
+    }
+    {  // 1.0.1 (rev_move, item 59): a snap turn or a flip on a web carries the hand round his head: no pull of his arm on the web
+        const auto about = [](const Vec3& v, float a) {
+            return Vec3{v.x * std::cos(a) - v.y * std::sin(a), v.x * std::sin(a) + v.y * std::cos(a), v.z};
+        };
+        const SwingTuning t = swing_tuning(true, 1, 1);
+        const float dt = 1.0f / 36.0f;
+        float arm = 0;  // how far the arm itself moves him, the most of these
+        for (const float deg : {30.0f, 45.0f, 90.0f, -45.0f, -90.0f}) {
+            for (const float off : {-24.0f, -14.0f, 0.0f, 18.0f, 28.0f}) {  // (a web ahead, off to the left and to the right)
+                Vec3 v[3], p[3];
+                for (int k = 0; k < 3; k++) {  // 0 no turn, 1 a turn told as one, 2 the same by the arm itself (his own pull stays)
+                    SwingState s;
+                    s.v = {0, 26, -6};
+                    p[k] = {0, 0, 30};
+                    SwingIn in;
+                    in.hold[0].on = true, in.hold[0].id = 1, in.hold[0].anchor = {off, 22, 40};
+                    const Vec3 was{0.25f, 0.42f, 1.55f}, is = about(was, deg / 57.29578f);
+                    for (int i = 0; i < 24; i++) {
+                        in.hold[0].hand = k > 0 && i >= 15 ? is : was;
+                        if (k == 1 && i >= 15) in.hold[0].turned = is - was;
+                        swing_step(s, p[k], in, t, dt);
+                        p[k] = p[k] + s.move * dt;
+                    }
+                    v[k] = s.v;
+                }
+                CHECK(quest::length(v[1] - v[0]) < 0.01f && quest::length(p[1] - p[0]) < 0.01f,
+                      "a %.0f degree snap turn on a web %.0f m aside: his speed off by %.2f m/s, his place by %.2f m", deg, off,
+                      quest::length(v[1] - v[0]), quest::length(p[1] - p[0]));
+                arm = std::max(arm, quest::length(p[2] - p[0]));
+            }
+        }
+        CHECK(arm > 0.25f, "the same way by the arm itself still pulls him: %.2f m at most", arm);
     }
     printf("swing_test: %d checks, %d failed\n", g_all, g_bad);
     return g_bad != 0;

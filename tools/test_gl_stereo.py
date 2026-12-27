@@ -3,6 +3,7 @@
 # Code (or any Electron app) has, on its software Vulkan device. Each case draws the same frames of a small fake game
 # through the layer and with plain GL calls, once for each eye, and compares the pictures dot by dot.
 # Usage: python -I tools/test_gl_stereo.py [--list] [--out FOLDER (pictures of what differs)] [--gl d3d11] [case ...]
+# Without arguments every case runs, in four parts at the same time.
 # ANGLE_DIR: the folder of the two DLLs. GL_LAYER_SRC: another src/native to take the layer from (an older one, to see
 # the cases that failed on it). Exit 0 when every case holds, or (said so) when there is no ANGLE here.
 import os
@@ -47,6 +48,45 @@ def import_library(dll, out):
     return lib
 
 
+def in_parts(exe, env, parts=4):
+    """Every case, in parts that run at the same time (each case makes its own GL and its own layer: none needs another).
+    It holds when every part ends well and every case of --list, and the early draws' and the eyes' own, has said ok."""
+    listed = subprocess.run([str(exe), "--list"], env=env, capture_output=True, text=True, timeout=120).stdout.splitlines()
+    names = [n for n in listed if re.fullmatch(r"[A-Za-z0-9_]+", n)]
+    if len(names) < 150:
+        print("test_gl_stereo: only %d cases listed: all of them in one run" % len(names), flush=True)
+        return subprocess.run([str(exe)], env=env, timeout=1200).returncode
+    runs = []
+    for k in range(parts):
+        log = open(exe.parent / ("gl_stereo_part%d.log" % k), "w+", encoding="utf-8", errors="replace")
+        args = names[k::parts] + (["--early"] if k == 0 else [])
+        runs.append((subprocess.Popen([str(exe), *args], env=env, stdout=log, stderr=subprocess.STDOUT), log))
+    bad, said = 0, {}
+    for run, log in runs:
+        try:
+            code = run.wait(timeout=1200)
+        except subprocess.TimeoutExpired:
+            run.kill()
+            code = "no end after 20 minutes"
+        log.seek(0)
+        text = log.read()
+        log.close()
+        print(text, end="")
+        for word, name in re.findall(r"^(ok|FAIL)\s+(\w+)", text, re.M):
+            said[name] = "FAIL" if "FAIL" in (word, said.get(name)) else "ok"
+        if code != 0:
+            bad += 1
+            print("test_gl_stereo: a part ended with %s" % code)
+    want = set(names) | {"the_eyes_not_swapped"}
+    if "EarlyLens" in (NATIVE / "vr/eye_frustum.h").read_text(encoding="utf-8"):
+        want |= {"early_draws_before", "early_draws_game_camera", "early_draws_still"}
+    missing, failed = sorted(want - set(said)), sorted(n for n in said if said[n] != "ok")
+    for n in missing:
+        print("FAIL  %s: never ran" % n)
+    print("test_gl_stereo: %d cases in %d parts, %d FAILED, %d never ran" % (len(said), parts, len(failed), len(missing)))
+    return 1 if bad or missing or failed else 0
+
+
 def main():
     if not (LLVM / "clang++.exe").is_file():
         sys.exit("test_gl_stereo: no clang++ at %s" % LLVM)
@@ -84,10 +124,14 @@ def main():
         cmd.insert(1, "-DTVR_NO_SELFIE_LIVE")
     if "kMvChipMs" in (NATIVE / "gl/gl_layer.cpp").read_text(encoding="utf-8"):  # (0.6.10: the depth's ways; 0.6.9's has none)
         cmd.insert(1, "-DTVR_MV_DEPTH")
+    if (NATIVE / "gl/obj_writes.h").is_file():  # (1.0.1 item 19: draws kept by their bytes; 1.0.0's layer: by buffer)
+        cmd.insert(1, "-DTVR_OBJ_BYTES")
     if subprocess.run(cmd).returncode != 0:
         sys.exit("test_gl_stereo: the build failed")
     env = dict(os.environ)
     env["PATH"] = str(angle) + os.pathsep + env.get("PATH", "")
+    if len(sys.argv) == 1:
+        sys.exit(in_parts(exe, env))
     try:
         r = subprocess.run([str(exe), *sys.argv[1:]], env=env, timeout=1200)
     except subprocess.TimeoutExpired:

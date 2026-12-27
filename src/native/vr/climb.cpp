@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "vr/climb.h"
+#include "vr/own_time.h"  // 1.0.1 (item 101)
+#include "vr/speed.h"
+#include "vr/sprint.h"
 
 #include <algorithm>
 #include <chrono>
@@ -36,6 +39,7 @@ constexpr std::uint32_t kFacing = 0x19c, kWallNormal = 0x428, kOnWallState = 0x4
 // 17 ReadySwing, 18 a swing that found no hold, 19 Swing, 20 SwingOut, 21 StraightUp
 constexpr int kOnWall = 26, kAirToWall = 31, kAir = 32, kReady = 17, kNoSwing = 18, kSwing = 19, kSwingOut = 20,
               kStraightUp = 21;
+constexpr int kIdle = 13;  // 1.0.1 (item 55 a): MCIdleState, the one state on his feet a hold lifts him from (FeetLift)
 constexpr float kFallAfter = 22.0f;     // m/s2 once let go (swing_drive.cpp's), where the game's own is not known
 constexpr float kJumpAsk = 0.10f;       // m: on his feet, a hold drawn down this far asks for a jump ...
 constexpr double kJumpPress = 0.25;     // ... R2 down this long at most ...
@@ -71,6 +75,10 @@ float g_drawn = 0;            // m he was drawn to the wall since he last touche
 bool g_weightless = false;    // a hand, a run or a clamber took his weight in the air
 float g_weight = 0;           // ... the game's own then (units/s2)
 double g_press_at = -10;
+// 1.0.1 (item 55 a, option climb_from_feet_direct): a hold on a wall lifts him straight off his feet (climb_physics.h FeetLift)
+FeetLift g_feet;
+bool g_feet_lift = false;     // ... it did at the last step
+float g_feet_weight = 0;      // ... and his weight on his feet before it (units/s2), given back if he stays on them
 int g_throw_id = 0, g_jump_id = 0;
 bool g_ids_known = false;
 // how he is moved this step: in the air at once, on the wall by its update
@@ -110,6 +118,8 @@ bool g_edge_open = false;
 // what the wall's update is told
 bool g_feed = false;
 Vec3 g_feed_way;
+// 1.0.1 (item 101) the Flash (climb_speed.inl)
+bool g_flash_wall = false;    // he may run up walls
 
 double clock_now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -211,6 +221,7 @@ ClimbIn holds_in(const ClimbAsk& a) {
     const float k = 1.0f / a.per_metre;
     ClimbIn in;
     in.up = up_of(a);
+    in.turned = a.turned;  // 1.0.1 (move87)
     for (int h = 0; h < 2; h++) {
         const ClimbAskHold& s = a.hold[h];
         ClimbHold& c = in.hold[h];
@@ -276,6 +287,15 @@ void let_fall(const Mover& m, const Vec3& v) {
     g_weightless = false;
 }
 
+// 1.0.1 (item 55 a) `v` (m/s) off his feet by his hands, as hold_in_air in the air; his own weight noted for when he lets
+// go (let_fall) or the game keeps him on his feet (given back at the next step that does not lift him)
+void lift_from_feet(const Mover& m, const Vec3& v) {
+    if (!g_feet_lift) g_feet_weight = m.down[5];
+    g_feet_lift = true;
+    hold_in_air(m, v);
+    g_weight = g_feet_weight;
+}
+
 void end_run() {
     if (!g_run.on && !g_run_on_wall && g_run_from < 0) return;
     g_run.on = false;
@@ -302,6 +322,9 @@ void carry(const Vec3& v) {
 
 void forget(const Mover* m) {
     if (g_weightless && m != nullptr && air_type(player_move_type())) let_fall(*m, m->total(g_sc));
+    if (g_feet_lift && m != nullptr && ground_type(player_move_type())) m->down[5] = g_feet_weight;  // (1.0.1)
+    g_feet_lift = false;
+    g_feet.off();
     g_weightless = false;
     end_run();
     g_cs = ClimbState{};
@@ -323,6 +346,10 @@ bool wall_normal(std::uint32_t player, Vec3& n) {
     n = n * (1.0f / l);
     return true;
 }
+
+float g_super_v = 0;       // (item 89b) his super speed so far, m/s
+long g_sprint_fast = 0;
+#include "vr/climb_speed.inl"  // 1.0.1 (item 101)
 
 // Told once a climb: the game (or the port) takes him over the top: the lead lets the hands go.
 void clamber_told(bool game) {
@@ -394,11 +421,13 @@ void climb_drive_step() {
     const bool found = pos != nullptr && m.find(player);
     const bool works = calls_allowed();
     g_active = found && works && (ask.climbing || ask.wall_run);
+    g_flash_wall = g_active && ask.wall_run && ask.super > 0;
     if (!g_active) {
         forget(found ? &m : nullptr);
         std::lock_guard<std::mutex> hold(g_lock);
         g_state.works = works;
         g_state.climbing = g_state.hanging = g_state.want_jump = g_state.clambering = g_state.running = false;
+        g_state.feet_lift = false;
         g_state.run_speed = g_state.slide = g_state.climb_speed = 0;
         g_state.stretch[0] = g_state.stretch[1] = 0;
         return;
@@ -437,6 +466,7 @@ void climb_drive_step() {
     g_touched = touch && (air || wall);
 
     bool want_jump = false, threw = false, jumped = false, refused[2] = {false, false}, slipped[2] = {false, false};
+    bool on_feet = false, lifted = false;  // (1.0.1: a hold had him on his feet; it lifted him straight off them)
     float climb_speed = 0;
     g_in = holds_in(ask);
 
@@ -457,10 +487,12 @@ void climb_drive_step() {
         g_weightless = false;
     }
 
-    // ---- let go with a throw; a jump off a hold or a run
+    // ---- let go with a throw; a jump off a hold or a run (@jasariisari's find: not in the moment before a climb over the edge
+    // begins either, or the leave starts all over and the climb is lost)
+    const bool clambering = g_clamber.on || g_clamber_next.on;
     if (ask.throw_id != g_throw_id) {
         g_throw_id = ask.throw_id;
-        if (!ask.web && !g_clamber.on && g_holds > 0) {
+        if (!ask.web && !clambering && g_holds > 0) {
             const Vec3 v = climb_throw(vec_at(ask.throw_v), g_held_n, up, ask.launch);
             if (quest::length(v) > 0) {
                 leave_at(v, now);
@@ -478,7 +510,7 @@ void climb_drive_step() {
         else if (air && touch && !g_run.on && !swing_type(type) && std::fabs(dot(n, up)) < kClimbWall) wn = n, on_it = true;
         // (move47: never in the game's swing; the lead sends no push with a web out or as he swings either)
         const bool no_hold = g_holds == 0 && !g_in.hold[0].on && !g_in.hold[1].on;
-        const bool may = ask.climbing && on_it && no_hold && !ask.web && !g_clamber.on && !g_leave.on && !threw;
+        const bool may = ask.climbing && on_it && no_hold && !ask.web && !clambering && !g_leave.on && !threw;
         const Vec3 arms[2] = {vec_at(ask.push_v[0]), vec_at(ask.push_v[1])};
         const Vec3 arm = g_push.step(ask.push_open, arms, wn, may, now);
         if (quest::length(arm) > 0) {
@@ -494,7 +526,7 @@ void climb_drive_step() {
         g_jump_id = ask.jump_id;
         Vec3 wn = g_run.on ? g_run.n : g_held_n;
         const bool known = g_run.on || g_holds > 0 || (wall && wall_normal(player, wn));
-        if (!ask.web && !g_clamber.on && known) {
+        if (!ask.web && !clambering && known) {
             // (off a hold or at rest the stick says where along it)
             const Vec3 along = g_run.on ? g_run.v : flat(steer, unit(wn)) * 3.0f;
             const Vec3 level = unit(flat(wn, up));
@@ -605,7 +637,21 @@ void climb_drive_step() {
             }
         } else if (ground) {
             // on his feet: a hold drawn down lifts him: a jump first (the lead presses R2), then the air's rule
-            if (dot(g_cs.off, up) > kJumpAsk) {
+            // 1.0.1 (item 55 a, option climb_from_feet_direct): a hold on a wall lifts him straight off his feet instead, as
+            // in the air (no jump, no wait of the game's: climb_physics.h FeetLift); the jump if the game keeps him on them
+            on_feet = true;
+            const FeetHold how = g_feet.step(ask.feet_direct, dot(g_cs.off, up) > kJumpAsk, wall_hold && type == kIdle, now);
+            if (how == FeetHold::kLift) {
+                Vec3 v = g_cs.move;
+                if (touch) g_drawn = 0;
+                if (wall_hold && !touch && g_drawn < kDrawMost) {  // (to the wall his hand holds, as in the air)
+                    v = v - unit(flat(g_held_n, up)) * kDraw;
+                    g_drawn += kDraw * dt;
+                }
+                lift_from_feet(m, v);
+                g_want_wall = wall_hold && touch && dot(n, g_held_n) > 0.5f;
+                lifted = true;
+            } else if (how == FeetHold::kJump) {
                 if (now - g_press_at > kJumpRest) {
                     g_press_at = now;
                     std::lock_guard<std::mutex> hold(g_lock);
@@ -644,18 +690,37 @@ void climb_drive_step() {
         if (g_holds > 0 && air && g_weightless && !g_clamber.on) let_fall(m, m.total(sc) * 0.5f);
     }
     g_holds = g_cs.holds;
+    if (!on_feet) g_feet.off();
+    if (g_feet_lift && !lifted) {  // (1.0.1: the lift is over: in the air the air's rules have his weight; on his feet his own)
+        if (ground) m.down[5] = g_feet_weight;
+        g_feet_lift = false;
+    }
 
     // ---- the wall run
     bool run_began = false;
     Vec3 run_v;
+    flash_hop(m, at, air, ground, now, dt);  // 1.0.1 (item 101)
     if (g_run.on) {
-        if (!ask.wall_run || ground) {
+        if (ask.wall_run && ground && g_run.super > 0 && now < g_flash.feet_until && !g_leave.on) {  // 1.0.1 (item 101: up a wall from his feet: the ground step's hook lifts him)
+            g_run.step(steer, up, dt);
+            g_run_touch_at = now;
+            flash_lift(m, g_run.v - g_run.n * speed::kDrawn, 0);
+            g_want_wall = true;
+        } else if (!ask.wall_run || ground) {
             end_run();
             if (air && g_weightless) let_fall(m, g_run.v);
         } else if (wall) {
             g_run_on_wall = true;
             g_canned_since = -1;
             g_mode = Mode::kRun;  // (stepped by the wall's update, with its own time)
+            g_flash.feet_until = -10;
+            Vec3 off;
+            const char* why = "";
+            if (g_run.super > 0 && !g_leave.on && flash_leaves(at, now, off, why)) {  // 1.0.1 (item 101)
+                leave_at(off, now);
+                std::lock_guard<std::mutex> hold(g_lock);
+                g_state.flash_left++, g_state.flash_why = why;
+            }
         } else if (canned) {  // over the top, round a corner, over an obstacle: the game's move, his speed kept for after it
             if (g_canned_since < 0) g_canned_since = now;
             if (now - g_canned_since > 1.6) end_run();
@@ -676,20 +741,26 @@ void climb_drive_step() {
             const bool lost = now - g_run_from > kRunAttach || now - g_run_touch_at > 0.2;
             if (lost || !g_run.step(steer, up, dt)) {
                 const Vec3 v = g_run.v;
+                const float went = g_run.metres;
+                const bool late = now - g_run_from > kRunAttach, off = now - g_run_touch_at > 0.2;
                 end_run();
                 let_fall(m, v);
                 carry(v);
                 std::lock_guard<std::mutex> hold(g_lock);
                 g_stats.run_lost++;
+                (off ? g_stats.run_lost_touch : late ? g_stats.run_lost_late : g_stats.run_lost_slow)++;  // 1.0.1 (move87)
+                g_stats.run_lost_metres = std::max(g_stats.run_lost_metres, went);
             } else {
-                hold_in_air(m, g_run.v - g_run.n * kRunDraw);
+                hold_in_air(m, g_run.v - g_run.n * (g_run.super > 0 && !touch ? speed::kDrawn : kRunDraw));
                 g_want_wall = touch;
             }
         }
+    } else if (ask.super > 0 && air && type != kAirToWall && hit && g_holds == 0 && !ask.web && !g_leave.on && !g_clamber.on && into > 5 && flash_over_low(m, at, n, came, now)) {  // 1.0.1 (item 101)
     } else if (ask.wall_run && !ask.web && g_holds == 0 && air && type != kAirToWall && touch && !g_leave.on &&
                !g_clamber.on && now >= g_no_wall_until && now - g_free_at < 0.12 &&
                wall_run_start(came, n, up, m.kind(), -dot(steer, n), run_v)) {
-        g_run.begin_at(run_v, n);
+        if (ask.super > 0) speed::onto(came, n, up, run_v);  // 1.0.1 (item 101: all of his speed)
+        g_run.begin_at(run_v, n), g_run.super = ask.super;
         run_began = true;
         g_run_on_wall = false;
         g_run_from = g_run_touch_at = now;
@@ -697,6 +768,11 @@ void climb_drive_step() {
         g_wall_result = 1;
         hold_in_air(m, g_run.v - g_run.n * kRunDraw);
         g_want_wall = true;
+    }
+    if (ask.super > 0 && ask.wall_run && !ask.web && g_holds == 0 && !g_run.on && wall && !g_leave.on && !g_clamber.on && !g_clamber_next.on && flash_from_rest(player, steer, now)) {  // 1.0.1 (item 101)
+        g_run.super = ask.super, g_run_on_wall = run_began = true;
+        g_run_from = g_run_touch_at = now, g_canned_since = -1;
+        g_mode = Mode::kRun;
     }
     if (!g_run.on && !g_run_on_wall) g_run_from = -10;
 
@@ -707,6 +783,9 @@ void climb_drive_step() {
     g_state.climbing = g_holds > 0;
     g_state.hanging = g_holds > 0 && air;
     g_state.want_jump = want_jump;
+    g_state.feet_lift = lifted;
+    g_state.feet_lifts = g_feet.lifts;
+    g_state.feet_jumps = g_feet.jumps;
     g_state.clambering = g_clamber.on || g_clamber_next.on;
     g_state.running = g_run.on;
     g_state.run_speed = g_run.on ? quest::length(g_run.v) : 0.0f;
@@ -716,6 +795,7 @@ void climb_drive_step() {
     for (int h = 0; h < 2; h++) {
         g_state.stretch[h] = g_holds > 0 && g_in.hold[h].on && std::isfinite(g_cs.stretch[h]) ? g_cs.stretch[h] : 0.0f;
         g_state.slips[h] += slipped[h] ? 1 : 0;
+        if (slipped[h]) g_state.slip_far[h] = g_cs.slip[h] && std::isfinite(g_cs.stretch[h]) ? g_cs.stretch[h] : 0.0f;
         g_state.refused[h] += refused[h] ? 1 : 0;
         g_stats.refused += refused[h] ? 1 : 0;
     }
@@ -816,6 +896,7 @@ bool on_wall_update_hook(Cpu& cpu) {
         way = unit(want);
         feed = true;
         held_ms = 5000;  // (a run)
+        if (g_run.super > 0) own_clip_say(std::clamp(quest::length(want) / 10.0f, 1.0f, 2.2f));  // 1.0.1 (item 101)
     } else {
         want = flat(g_leave.v, n);
     }
@@ -850,7 +931,7 @@ bool on_wall_update_hook(Cpu& cpu) {
     if (said == 1 && *own_move == 0) {
         const Vec3 game = m.total(sc);
         const float game_speed = quest::length(flat(game, n));
-        if (mode == Mode::kRun && g_run.t > 0.4f && quest::length(vec_at(ask.steer)) > 0.5f) {
+        if (mode == Mode::kRun && !(g_run.super > 0) && g_run.t > 0.4f && quest::length(vec_at(ask.steer)) > 0.5f) {
             // the stick along his way, and no faster than the game runs on a wall: its own run goes on from here
             const Vec3 stick_way = wall_up * -dot(vec_at(ask.steer), n) + flat(vec_at(ask.steer), n);
             handed = quest::length(want) <= game_speed + 0.2f && dot(unit(stick_way), way) > 0.7f;
@@ -878,7 +959,9 @@ bool fall_to_wall_hook(Cpu& cpu) {
     std::uint32_t* r = guest_regs(cpu);
     const std::uint32_t player = rd(kPlayer + kBias);
     if (r == nullptr || player == 0 || r[0] != player) return false;
-    const OntoWall answer = onto_wall(clock_now(), g_no_wall_until, g_clamber.on || g_leave.on, g_want_wall);
+    // (1.0.1: nor off the Goblin's glider, nor as he flies: those brake at a wall and slide along it)
+    const DriveState drive = swing_drive_state();
+    const OntoWall answer = drive.glider.where == glider::kRiding || drive.flight.id != 0 ? OntoWall::kNo : onto_wall(clock_now(), g_no_wall_until, g_clamber.on || g_leave.on, g_want_wall);
     if (answer == OntoWall::kNo) {  // just off it: not back at once
         r[0] = 0;
         std::lock_guard<std::mutex> hold(g_lock);
@@ -918,6 +1001,68 @@ bool distance_to_ground_hook(Cpu& cpu) {
     return true;
 }
 
+// 1.0.1 (item 98, sprint.h): his step on the ground (state, ms, player): how long the stick has been all the way is the port's to
+// say (the game's own count is lost at every slip), and a sprint gains speed and turns quicker: its ms is used for those two alone.
+SprintSay g_sprint_say;
+long g_sprint_steps = 0;
+bool g_inside_ground = false;
+constexpr std::uint32_t kGroundStep = 0x2c8880;
+long sprint_fast_steps() { return g_sprint_fast; }
+bool sprint_super() { return g_super_v > 0; }
+void sprint_say(const SprintSay& say) {
+    if (!say.on) g_super_v = 0;  // (the next one begins at the speed he has then)
+    if (!say.flash && g_sprint_say.flash) g_pace.stop(), own_clip_say(1);  // 1.0.1 (item 101)
+    else if (say.flash && !say.on && !g_run.on) own_clip_say(1);
+    g_sprint_say = say;
+}
+long sprint_steps() { return g_sprint_steps; }
+FlashTold flash_run_told() {
+    FlashRun& f = g_flash;
+    const FlashTold t{f.hops, f.ups, f.tops, f.loose, f.stuck, f.looks, f.blind, f.rounds, f.ledges, f.hop_high, f.top_speed};
+    f.hops = f.ups = f.tops = f.loose = f.stuck = f.looks = f.blind = f.rounds = f.ledges = 0, f.hop_high = f.top_speed = 0;
+    return t;
+}
+float flash_pace() { return g_pace.fresh(clock_now()) ? 0.0f : g_pace.v; }
+bool ground_step_hook(Cpu& cpu) {
+    if (g_inside_ground) return false;  // our own call: the game's code
+    std::uint32_t* r = guest_regs(cpu);
+    if (!g_sprint_say.own || r == nullptr || r[1] == 0 || r[1] > 250) return false;
+    const std::uint32_t player = rd(kPlayer + kBias);
+    if (player == 0 || r[2] != player || !calls_allowed()) return false;
+    const std::uint32_t kept[4] = {r[0], r[1], r[2], r[3]};
+    const std::uint32_t stick = game_call(kStickOf, &player, 1);
+    std::copy(kept, kept + 4, r);
+    auto* full_for = stick != 0 ? guest_ptr<std::int32_t>(stick + 0xf4) : nullptr;
+    if (full_for == nullptr) return false;
+    *full_for = g_sprint_say.on ? 60000 : 0;
+    const float dt = static_cast<float>(r[1]) * 0.001f;
+    if (g_sprint_say.on) r[1] = std::min<std::uint32_t>(120, static_cast<std::uint32_t>(static_cast<float>(r[1]) * g_sprint_say.quick));
+    g_sprint_steps++;
+    if (!g_sprint_say.on || (g_sprint_say.fast <= 0 && !g_sprint_say.flash)) return g_super_v = 0, false;
+    // 1.0.1 (item 89b) the super speed: the game's own step (his turn, his clip, what it does at a kerb), then its speed taken on from
+    // there; nothing of it while that step would not run him (he turns on the spot, a wall stopped him, a mission walks him: under 4 m/s)
+    const std::uint32_t args[3] = {r[0], r[1], player};
+    g_inside_ground = true;
+    game_call(kGroundStep, args, 3);
+    g_inside_ground = false;
+    Mover m;
+    if (!m.find(player) || !(g_sc > 1)) return true;
+    const float is = m.way[3] / g_sc;
+    const bool lifts = g_sprint_say.flash && (clock_now() < g_flash.feet_until || clock_now() < g_flash.hop_until);  // 1.0.1 (item 101)
+    if (!lifts && (!std::isfinite(is) || is < 4)) return g_super_v = 0, true;
+    if (g_sprint_say.flash) return flash_ground(m, g_sprint_say, is, clock_now(), dt), true;
+    g_super_v = std::min(g_sprint_say.fast, std::max(g_super_v, is) + kSuperPicks * dt);
+    if (Vec3 n; m.wall(n)) {  // (into a wall he runs no faster than the game has him; along it he goes on)
+        const float into = -dot(Vec3{m.way[0], m.way[1], m.way[2]}, n);
+        if (into > 0.3f) g_super_v = is;
+    }
+    if (g_super_v > is) {
+        m.way[3] = g_super_v * g_sc, g_sprint_fast++;
+        if (!(m.way[4] >= m.way[3])) m.way[4] = m.way[3];
+    }
+    return true;
+}
+
 // The stick's x and y, and its way on the wall, while on_wall_update_hook runs the game's update for the port.
 bool wall_stick_hook(Cpu& cpu) {
     if (!g_feed) return false;
@@ -938,5 +1083,7 @@ bool wall_way_hook(Cpu& cpu) {
     out[0] = g_feed_way.x, out[1] = g_feed_way.y, out[2] = g_feed_way.z;
     return true;
 }
+
+#include "vr/own_time.inl"  // 1.0.1 (item 101)
 
 }  // namespace tvr

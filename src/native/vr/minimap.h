@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // TASM2 Quest VR 0.6.1: the game's minimap as the owner wants it (option "minimap", settings.h):
-//   0 near objectives (the default): on the HUD only near the mission's objective (shown within 120 m, hidden beyond
+//   0 near objectives (the default until 1.0.0): on the HUD only near the mission's objective (shown within 120 m, hidden beyond
 //     160 m, fading 0.4 s) or in a fight; hidden while he swings around the city far from one
-//   1 on his wrist: never on the HUD; a small disc on the underside of his forearm, shown while he turns it to his
+//   1 on his wrist (the default, 1.0.1): never on the HUD (but while the game's map tutorial points at it); a small disc on the underside of his forearm, shown while he turns it to his
 //     eyes and looks at it (palm up, the disc within 25 degrees of the view's middle for 0.2 s; either hand)
 //   2 always on the HUD, the game's own (0.6.0)
 //
@@ -199,7 +199,9 @@ struct WristGlance {
     float held = 0, away = 0, alpha = 0;
     long glances = 0;  // times it came up (the log)
 
-    void update(float dt, const WristDisc disc[2], quest::Vec3 eye, quest::Vec3 forward) {
+    // `guard` (1.0.1, item 59 D): in a fight both arms are up as for the counter block (combat_moves.h guard_place): no glance
+    // begins; one that shows goes on as ever.
+    void update(float dt, const WristDisc disc[2], quest::Vec3 eye, quest::Vec3 forward, bool guard = false) {
         dt = std::clamp(std::isfinite(dt) ? dt : 0.0f, 0.0f, 0.1f);
         if (shown) {
             if (hand >= 0 && glanced(disc[hand], eye, forward, kLookStayDeg, kFacingStay)) away = 0;
@@ -209,7 +211,7 @@ struct WristGlance {
         if (!shown) {
             int best = -1;
             float best_deg = 1e9f;
-            for (int h = 0; h < 2; h++) {
+            for (int h = 0; h < 2 && !guard; h++) {
                 float deg = 0;
                 if (glanced(disc[h], eye, forward, kLookEnterDeg, kFacingEnter, &deg) && deg < best_deg) {
                     best = h;
@@ -254,7 +256,9 @@ bool read_map_frame(float out[9]);
 // `alpha` (0..1; 1 does nothing), unless something is drawn over the corner in `hud_tex` (the HUD's own picture).
 void fade_panel_disc(unsigned panel_tex, int pw, int ph, unsigned hud_tex, float alpha);
 // The disc out of `hud_tex` into `dst_tex` (w x h), round, times `alpha`, premultiplied: the wrist's picture.
-void draw_wrist_disc(unsigned dst_tex, int w, int h, unsigned hud_tex, float alpha);
+// `way` (1.0.1, item 23d): the way to the crime he chose, x right, y up, a unit (crime_waypoint.h way_on_disc): a red mark on
+// the rim; null none.
+void draw_wrist_disc(unsigned dst_tex, int w, int h, unsigned hud_tex, float alpha, const float* way = nullptr);
 // A new GL context: the old one's objects are gone.
 void gl_reset();
 

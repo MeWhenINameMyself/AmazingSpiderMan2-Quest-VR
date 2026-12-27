@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <string>
 
 #include "pad.h"
@@ -37,6 +38,8 @@ inline constexpr const char* kTaughtByTheGame[] = {
     "hint_skill_066",       // the skill card (Tutorial_19, A)
     "hint_photo_066",       // the photo card (UI_TUTO_CameraMission: hold the left stick clicked, Y)
     "hint_lift_066",        // the Web Lift skill's own cards (Skills_webleft_description_0x)
+    "hint_dialog_066",      // 1.0.1 (item 59 B): a talk's own panel shows A for the next line and Menu to skip it; the hint
+                            // lay across it (the owner's video ...-20261220-011542)
 };
 inline bool taught_by_the_game(const char* key) {
     for (const char* k : kTaughtByTheGame) {
@@ -55,21 +58,56 @@ public:
     // Each frame, with the controllers.
     QuickActions update(const quest::Controls& c, double now);
     // A note ahead of the eyes for `seconds`.
-    void note(const char* text, double seconds, double now);
+    // (1.0.1: `moment`, what it is about: moment_over(moment) ends it before its time)
+    void note(const char* text, double seconds, double now, const char* moment = "");
     // A note shown once ever (if hints are on): `key` remembers it.
-    void hint(const char* key, const char* text, double now);
+    // 1.0.1 (item 53, review86; the owner: what is told "stops when it no longer applies ... never shows when he is already
+    // doing it") `moment`: a hint about a prompt up now (the engage prompt, a car or a helicopter sign in reach, a fall):
+    // never waits behind another (not spent: it comes the next time), and goes, never kept for later, when a fight or a game
+    // card takes it away or its moment ends (moment_over).
+    // 1.0.1 (item 59 D, rev_world): a hint counts as told (and never comes again) once it was up kTold s in all, or began kTimes
+    // times; up to here it was as it was asked for: one a fight took after a blink, or that still waited its turn as he closed
+    // the game, never came again.
+    void hint(const char* key, const char* text, double now, bool moment = false);
+    // 1.0.1 (item 63): what the character he plays has of their own (assets/roster/characters.txt, "tip"): once for each text.
+    void tip(const std::string& text, double now);
+    void moment_over(const char* key);
+    // 1.0.1 (item 53, session 91; the owner: what is told "never shows when he is already doing it"): he did what this hint
+    // teaches: it waits no more, goes if it shows, and never comes.
+    void done(const char* key);
+    // 1.0.1 (item 53, session 91): between two hints that waited (up to six after a fight, till now one on the other's heels), s
+    static constexpr double kBreath = 1.5;
+    // 1.0.1 (item 59 E): something he must know (a feature off for this start after a crash), whatever the Hints option says:
+    // the next to show, a hint's time, never in a fight nor over a game card (it waits, as a hint does), and once more from
+    // the start if a note of the moment ("View recentred") took its place before its time was up.
+    void tell(const char* text);
     // 0.6.5: how long a hint stays: long enough to read while playing (some 15 letters a second, after 2 s to notice it)
+    // 1.0.1 (item 3, the owner: our cards "linger a little bit too long ... max ... 7 seconds ... then it'll go away"): at most
+    // kHintMost s (1.0.0: 7 to 16 s), at least kHintLeast for a short one; the Hints option still turns them all off.
+    static constexpr double kHintLeast = 5.0, kHintMost = 7.0;
+    static constexpr double kTold = 3.0;
+    static constexpr int kTimes = 3;
     static double hint_seconds(const char* text) {
         const double s = 2.0 + static_cast<double>(std::strlen(text)) / 15.0;
-        return s < 7.0 ? 7.0 : s > 16.0 ? 16.0 : s;
+        return s < kHintLeast ? kHintLeast : s > kHintMost ? kHintMost : s;
     }
     // 0.6.3 (the owner: "shit kept popping up during me trying to fight"): while on, no hint shows or is spent, and one
     // that was showing goes; they come after the fight.
     void quiet(bool on) { m_quiet = on; }
+    // 1.0.1 (item 103, no_webs.h): he has none: a hint that teaches a web move does not come (nor is it spent)
+    void no_webs(bool on) { m_no_webs = on; }
     // Session 62 (item T, the owner: "disregard any redundant/uneeded vr menu based tutorial pop ups"): while one of the
     // game's own tutorial cards is up (it teaches with the Quest prompts now: pad_asks.h game_card_up), no hint shows over
     // it or is spent; one that was showing waits, as in a fight. Logged when it changes.
     void card_up(bool on);
+    // 1.0.1 (item 59 D): while on (a cutscene, the game's menu over play), a hint that waited its turn goes on waiting, and one
+    // of play's that was showing goes and comes after it: a tip on swinging came up over the film's faces or the pause. One the
+    // film or the menu itself brings (hint_cine_3d_069) shows (session 91: of_theirs; one of play's first asked for while it is on
+    // came up over the VR options: it waits its turn now).
+    void wait_on(bool on) {
+        m_wait_on = on;
+        if (!on) m_cut.clear();
+    }
     // No hint now: a fight, or a game card up.
     bool held() const { return m_quiet || m_card_up; }
     // What shows now is a hint (for the PC test).
@@ -81,7 +119,16 @@ public:
     void set_card(Card card) { m_card = card; }
 
 private:
-    std::deque<std::string> m_waiting;
+    struct Hint { std::string key, text; };
+    struct Part { double up = 0; int begun = 0; };  // of a hint not told yet: how long it was up, how often it began
+    void begin(const Hint& hint, double now, bool moment);
+    void cut();
+    std::deque<Hint> m_waiting;
+    std::map<std::string, Part> m_part;
+    std::string m_key;       // 1.0.1: of the hint that shows
+    std::string m_cut;       // 1.0.1: one about a prompt up now that wait_on took away: not again while it is on
+    double m_last = 0;       // 1.0.1: the last show()
+    double m_gone = -10;     // 1.0.1: when the last card went (kBreath)
     Card m_card = nullptr;
     bool m_both_down = false;
     double m_both_since = 0;
@@ -91,8 +138,13 @@ private:
     bool m_shown = false;
     bool m_dirty = false;
     bool m_quiet = false;
+    bool m_no_webs = false;  // 1.0.1 (item 103)
     bool m_card_up = false;  // session 62: a game tutorial card is up
     bool m_is_hint = false;  // what shows is a hint (a note answers something the player did)
+    bool m_wait_on = false;  // 1.0.1: wait_on
+    bool m_of_this = false;  // 1.0.1: what shows came while it was on
+    std::string m_moment;    // 1.0.1: the key of the hint about a prompt up now that shows ("": none)
+    std::string m_tell;      // 1.0.1: what tell() was given last
 };
 
 }  // namespace tvr

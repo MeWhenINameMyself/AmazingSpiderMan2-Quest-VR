@@ -89,6 +89,8 @@ public final class GameHooks {
                     if ((event & CREATE) != 0 || !isSaveName(path)) return;
                     log("save: " + ((event & CLOSE_NOWRITE) != 0 ? "read " : "write ") + path
                             + " " + f.length() + " bytes");
+                    Context a = app;  // 1.0.1 item 24: every slot copied to Download 30 s after the last save
+                    if ((event & CLOSE_NOWRITE) == 0 && a != null && saveGuard != null) SaveAuto.changed(a);
                 } catch (RuntimeException ignored) { }
             }
         };
@@ -107,6 +109,7 @@ public final class GameHooks {
     private static java.nio.channels.FileLock saveGuard;
 
     public static void onCreate(Activity activity) {
+        Config.own = ".game";  // 1.0.1 (item 59 E): before any option is changed here
         if (saveGuard == null) {
             try {
                 saveGuard = new java.io.RandomAccessFile(new File(activity.getFilesDir(), "save.guard"), "rw")
@@ -115,11 +118,13 @@ public final class GameHooks {
                 Log.w("TASM2QuestVR", "Save guard unavailable", e);
             }
         }
+        RunLogcat.start(activity);  // 1.0.1 (item 88)
         try {
             checkData(activity);
         } catch (Throwable ignored) {
             // the game starts, as it did before this check
         }
+        if (saveGuard != null) SaveAuto.finishCut(activity.getApplicationContext());  // 1.0.1 (item 59 E): no save read yet
         try {
             final Context app = activity.getApplicationContext();
             GameHooks.app = app;
@@ -158,16 +163,28 @@ public final class GameHooks {
      * 0.5.0: the logs in Download/TASM2 Quest VR kept up to date from the game itself (option "Logs in your Downloads",
      * LogExport.auto: only when they changed): every minute of play, and whenever the game is paused or left (the
      * headset taken off, the Quest menu). 0.4.0 copied them only from the launcher or a button, so a test's copy could
-     * stop at the title screen.
+     * stop at the title screen. 1.0.1: the run's own file first 10 s after the start (so every run has one), then every
+     * minute only what is new; the file with everything at each pause. What was saved, or why not, is in the log.
      */
+    private static String logsLast = "";
+
+    private static synchronized void logsSaid(String said) {
+        if (said != null && !said.equals(logsLast)) {  // a failure that stays is said once
+            logsLast = said;
+            log("game: 1.0.1 the logs in " + LogExport.where() + ": " + said);
+        }
+    }
+
     private static void keepLogsCopied(Activity activity, final Context app) {
         Thread every = new Thread(new Runnable() {
             @Override
             public void run() {
+                long wait = 10000;
                 while (true) {
                     try {
-                        Thread.sleep(60000);
-                        LogExport.auto(app);
+                        Thread.sleep(wait);
+                        wait = 60000;
+                        logsSaid(LogExport.auto(app, false));
                     } catch (InterruptedException e) {
                         return;
                     } catch (Throwable ignored) {
@@ -184,11 +201,12 @@ public final class GameHooks {
             public void onActivityPaused(Activity a) {
                 resumed = false;
                 log("game: the activity paused (the headset off, the app left, or quitting)");
+                if (saveGuard != null) SaveAuto.now(app);  // 1.0.1: a saves copy waiting is made now
                 Thread once = new Thread(new Runnable() {
                     @Override
                     public void run() {
                         try {
-                            LogExport.auto(app);
+                            logsSaid(LogExport.auto(app, true));
                         } catch (Throwable ignored) {
                             // the minute's copy, then
                         }

@@ -73,6 +73,15 @@ def cut_source(s):
     return es1_source(s) and "locP" in s
 
 
+GL_LAYER = ROOT / "src/native/gl/gl_layer.cpp"
+
+
+def bites_text():
+    """1.0.1 (item 73): gl_layer.cpp kBitesVs, read from the file itself."""
+    part = GL_LAYER.read_text(encoding="utf8").split("const char* const kBitesVs =", 1)[1].split('"#endif\\n";', 1)[0]
+    return "".join(m.encode().decode("unicode_escape") for m in re.findall(r'"((?:[^"\\]|\\.)*)"', part)) + "#endif\n"
+
+
 def inject_vertex(src):
     if "gl_Position" not in src or "vr_eye_corr" in src:
         return src
@@ -84,9 +93,13 @@ def inject_vertex(src):
     if cut and skin in out:
         at = out.index(skin) + len(skin)
         out = out[:at] + "\n#define VR_SKIN 1\n" + out[at:]
+    bite = cut and "HIGHP vec3 locP;" in src
+    by = "viewprojection" if "viewprojection*vec4(locP" in src else "wvp"
     return (out + "\n"
             "uniform highp mat4 vr_eye_corr;\n"
             + ("varying highp vec4 vr_cp;\n" if cut else "")
+            + ("varying highp float vr_red;\n" if cut else "")
+            + (bites_text() if bite else "")
             + (
             "varying highp vec3 vr_sk;\n"
             "#ifdef VR_SKIN\n"
@@ -100,6 +113,11 @@ def inject_vertex(src):
             "void main()\n"
             "{\n"
             "    vr_main_();\n"
+            + ("    vr_red = 0.0;\n" if cut else "")
+            + ("#ifdef VR_SKIN\n"
+               "    highp vec4 vr_h = vr_row(0);\n"
+               "    if (vr_h.w > 1.5) gl_Position += " + by + " * vec4(vr_bitten(locP, vr_h) - locP, 0.0);\n"
+               "#endif\n" if bite else "") +
             "    highp vec4 vr_p = gl_Position;\n"
             "    highp vec4 vr_q = vr_eye_corr * vr_p;\n"
             "    if (vr_p.w > 0.0 && vr_p.z >= vr_p.w * 0.9999) vr_q.z = vr_q.w * (vr_p.z / vr_p.w);\n"
@@ -110,6 +128,7 @@ def inject_vertex(src):
             "    highp vec4 vr_w = SkinWeights * WeightMask;\n"
             "    vr_sk = vr_w.x * vr_mark(SkinIndices.x) + vr_w.y * vr_mark(SkinIndices.y) + vr_w.z * vr_mark(SkinIndices.z) +\n"
             "            vr_w.w * vr_mark(SkinIndices.w);\n"
+            + ("    if (vr_h.w > 1.5) vr_sk = vec3(0.0);\n" if bite else "") +
             "#else\n"
             "    vr_sk = vec3(0.0);\n"
             "#endif\n"
@@ -133,6 +152,7 @@ def inject_fragment(src):
             "#endif\n"
             "varying VR_P vec4 vr_cp;\n"
             "varying VR_P vec3 vr_sk;\n"
+            "varying VR_P float vr_red;\n"
             "uniform VR_P mat4 vr_cut;\n"
             "uniform VR_P mat4 vr_low;\n"
             "uniform VR_P mat4 vr_low2;\n"
@@ -160,6 +180,13 @@ def inject_fragment(src):
             "void main()\n"
             "{\n"
             "    VR_P vec4 vr_d = vr_cut * vec4(vr_cp.xyz, 1.0);\n"
+            "    if (vr_sk.y < -0.01) {\n"
+            "        VR_P vec2 vr_vo = mod(floor(gl_FragCoord.xy), 4.0);\n"
+            "        VR_P vec2 vr_vl = mod(vr_vo, 2.0);\n"
+            "        VR_P vec2 vr_vh = floor(vr_vo * 0.5);\n"
+            "        if (1.0 + vr_sk.y < (4.0 * mod(3.0 * vr_vl.y + 2.0 * vr_vl.x, 4.0) + mod(3.0 * vr_vh.y + 2.0 * vr_vh.x, 4.0) + 0.5) / 16.0) "
+            "discard;\n"
+            "    }\n"
             "    if (vr_cut[1].w > 0.0) {\n"
             "        VR_P float vr_r = length(vr_d.xyz);\n"
             "        VR_P float vr_R = sqrt(max(vr_cut[3].w, 0.0));\n"
@@ -211,6 +238,15 @@ def inject_fragment(src):
             "    }\n"
             "    }\n"
             "    vr_main_();\n"
+            "    if (vr_red > 0.004) gl_FragColor.rgb = mix(gl_FragColor.rgb, vec3(0.42, 0.012, 0.02) * (0.4 + 0.6 * dot(gl_FragColor.rgb, "
+            "vec3(0.334))), clamp(vr_red * 1.6, 0.0, 1.0));\n"
+            "    if (vr_sk.y > 0.12 && vr_sk.y < 0.30) {\n"
+            "        VR_P float vr_cl = clamp(dot(gl_FragColor.rgb, vec3(0.299, 0.587, 0.114)), 0.0, 1.0);\n"
+            "        VR_P float vr_cs = 5.0 * sqrt(vr_cl);\n"
+            "        VR_P float vr_cq = 0.2 * (floor(vr_cs) + smoothstep(0.35, 0.65, fract(vr_cs)));\n"
+            "        vr_cq = max(vr_cq * vr_cq, 0.4 * vr_cl);\n"
+            "        gl_FragColor.rgb = clamp(mix(vec3(vr_cq), gl_FragColor.rgb * (vr_cq / max(vr_cl, 0.004)), 1.25), 0.0, 1.0);\n"
+            "    }\n"
             "}\n")
 
 
@@ -290,13 +326,23 @@ def main():
     if not GLSLANG.is_file():
         sys.exit(f"no glslangValidator at {GLSLANG}")
     WORK.mkdir(parents=True, exist_ok=True)
-    tested = broken = skipped = unchanged = 0
+    tested = broken = skipped = unchanged = bitten = 0
     for f in sorted(EFFECTS.glob("*.glsl")):
         stage = stage_of(f.name)
         if stage is None:
             skipped += 1
             continue
         src = read_shader(f)
+        if stage == "vert" and "locP" in src:  # 1.0.1 (item 73): skinned on the GPU as on Android, a bitten body's skin moved
+            hard = "#define USE_HW_SKINNING\n#define Shader_Android_GPUSkinning 1\n" + src
+            if compiles(hard, stage, f.stem + ".skin.orig")[0]:
+                out = inject_vertex(hard)
+                ok2, log = compiles(out, stage, f.stem + ".skin.vr")
+                tested += 1
+                bitten += ok2 and "vr_bitten(locP, vr_h)" in out
+                if not ok2:
+                    broken += 1
+                    print(f"BROKEN by the injection (skinned): {f.name}\n{log}\n")
         ok, _ = compiles(src, stage, f.stem + ".orig")
         if not ok:
             skipped += 1  # needs the engine's own defines to compile at all
@@ -312,6 +358,8 @@ def main():
             print(f"BROKEN by the injection: {f.name}\n{log}\n")
     print(f"{tested} shaders compiled before and after the injection, {broken} broken by it, {unchanged} left as they "
           f"are, {skipped} not compilable alone or not a stage")
+    print(f"{bitten} of the 4 shaders that skin by locP take a bite out of a body")
+    broken += bitten != 4
     pairs_bad = pair_check() + sun_check()
     sys.exit(1 if broken or pairs_bad else 0)
 

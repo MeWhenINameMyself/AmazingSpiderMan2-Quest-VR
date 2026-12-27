@@ -13,6 +13,7 @@ The hints the port shows in the headset (each once, when it first matters; Optio
 - The pause did not open: while you swing, climb, fly or fight, tap Menu with an open left hand, held still (a squeezed grip or a moving hand is no tap).
 - In a fight a quick tap of Menu does not pause (a brush of it mid-fight): hold Menu a moment, or tap it twice.
 - First person: the right stick turns. Click both sticks to recentre; the view is in the menu.
+- Your map is on your wrist: turn your palm up and look at the underside of your forearm, either arm. (VR options, View: Minimap)
 - First person: his arms are always your arms and he is always there, even as you lean or swing. What comes up to your eyes fades out softly instead of cutting into the picture (VR options, View).
 - The VR menu has every control (All controls) and these hints (Hints) as pages of their own.
 - The game's own tutorial cards and the buttons it marks show the Quest buttons and the VR way: no hint pops up over a card, and the hints that would repeat one stay on this page only. What only VR has still pops up, once each, never in a fight.
@@ -30,25 +31,46 @@ The hints the port shows in the headset (each once, when it first matters; Optio
 ## Swinging and moving
 
 - Pull a trigger with that hand open to shoot a web. Once it holds, pull that hand toward you to swing on it. A jumps.
+- Your grapple gun: pull a trigger with that hand open and it is in that hand; the hook flies where the hand points. In the air it bears you at once; on your feet pull that hand toward you to swing on it. Let go of the trigger and the hook runs home.
+- The grapple's pull: point both hands at a roof and pull both triggers together. The motors haul you up the cables for as long as you hold them, and over the edge.
+- Your cape: as you fall, hold both arms out wide and shut both fists. You have it in your hands and glide. Lower one fist to turn, both forward to dive, both back to slow. Open a fist to let go.
 - The web's sound plays as it leaves your wrist.
 - Hold on and let the swing carry you, then let go of the trigger on the way up. For a web zip, yank the web hand hard and fast toward you: a burst of speed along your swing.
 - A web zip where you look: in the air, hold the trigger (your web), then squeeze that hand's grip too, and yank it toward you. The trigger alone and a yank zips along your swing, as before.
+- A bigger web zip: with a web in each hand, yank both hands back together. Two hands zip you clearly faster than one.
 - That web met nothing to hold: aim at a building within 100 m. Webs attach (VR options, Swinging) on Anywhere holds in the air too.
 - Your web holds on the building. On your feet, pull that hand gently to swing on it, or fast to launch yourself up and over. In the air, just hold on and swing.
 - Your Web Fluid Upgrade (the game's Web Lift skill): a web above you pulls you up faster when you yank it in the air, more with each level.
 - A launch point: hold both fists out in front of you, close together, pull them back to your chest fast and open them, like a slingshot. A does the same.
-- A car to ride: look at it, point an open hand at it and pull that trigger, your web takes you there. Your hands tick when one is in reach. In a chase from car to car A does it too: stay off the street. In third person: click the right stick.
+- A car to ride: look at it, point an open hand at it and pull that trigger, your web takes you there. Your hands tick when one is in reach. In a car chase any pull does it, a fist's, a punch or A too. In third person: click the right stick.
+- The sign on a helicopter: point an open hand at it and pull that trigger, your web zips you onto it. The right stick's click does it too (in third person the click).
 - Falling! Look at them and pull a trigger with that hand open: your web takes you there in time. A does the same.
 - With Swing style on The game's own (VR options, Swinging), a trigger jumps and swings at once, as the game does:
 - Swing: hold a trigger with that hand open (the web comes from it) and point the hand the way to go. Tap a trigger to jump.
 - Let go of the trigger to fly off the web. Tap it again to jump.
-- Climb your web: close your other hand round it (the grip) and pull, hand over hand. Either hand keeps hold when the other lets go.
+- Climb your web: put your other hand on it, take hold with its grip, or its trigger once you feel the tick, and pull, hand over hand. Either hand keeps hold when the other lets go.
 - In the air, hold A and flick the stick: forward a front flip, back a back flip, left or right a side flip, a diagonal a twirl. Keep A held and flick again to chain them.
+- Want to glide? Switch on Glide with your arms (VR options, Swinging). In the air: hands down at your sides, then both arms out wide.
+- Gliding: lower one hand to turn, both forward to dive, both back to slow down. Your web wings are an option of their own: Web wings.
+- Tap A twice quickly in the air to flip at once; the left stick picks the way.
+- Swing by the wrist alone: switch on Wrist swing (VR options, Swinging), then flick an open hand up at a building.
 
 ## Fighting
 
-- Your hands are his. Grip is a fist: just punch, at who you want to hit (outside a fight, a hand on or near a wall holds on instead). In a fight, pull a trigger with that hand open to web who you point at.
-- In a fight, tap a trigger with that hand open, as fast as you like: each tap is a web at the one you point at, from either hand. Right after a punch lands it is a web combo; held, it webs up the stunned.
+- Your hands are his. Grip is a fist: just punch, at who you want to hit (outside a fight, a hand on or near a wall holds on instead). In a fight, tap a trigger with that hand open to web who you point at.
+- Enemies near (the game's B prompt): throw a punch, or point an open hand at them and pull its trigger, and the fight begins. B does it too.
+- In a fight, tap a trigger with that hand open, as fast as you like: each tap is a web at the one you point at. Right after a punch lands it is a web combo. Held: a stunned one is webbed up; at a roof or wall well past them all, you swing out of the fight.
+- Whoever you are now has no webs: run, climb the walls by hand and fight hand to hand. Webs for those without (VR options, Powers) gives them some.
+- Without webs you fight hand to hand: punch, or tap a trigger with that hand open and you strike the one you point at; far off, you go there. Keep it held and that hand takes hold of whoever it reaches: swing him and let go to throw him. B strikes too.
+- Your hands are his. Grip is a fist: just punch, at who you want to hit (outside a fight, a hand on or near a wall holds on instead).
+- Only what flies reaches Electro: for this fight you have webs, whoever you are. Tap a trigger for each one.
+- This has to be pulled by a line: you have a web for it, whoever you are.
+- A car chase: you have webs for it, whoever you are. Any trigger takes you to the next car.
+- Somebody falls: you have a web for this, whoever you are. Look at them and pull a trigger.
+- The game teaches the swing here: you have webs for this lesson, whoever you are.
+- A ring of short lines over an attacker: punch toward him, or raise both forearms before your face. A broken circle: lean the way its arrow points, or duck.
+- A finisher: raise both fists and slam them down, or throw a hard punch, an uppercut or a hammer blow. A light jab does it once the prompt has waited a second.
+- In a fight the arrow on your target shows the next blow: a hook from the left or right, straight in, an uppercut. Three its way light a circle: hit it for more damage.
 - Spider-Sense: click the left stick, short, and everything slows down. It works while you run or swing too.
 - Spider-Sense (left-handed): click the right stick, short, and everything slows down. It works while you run or swing too.
 - What you use the Spider-Sense with, how long it lasts and how long it rests between uses are yours to set (VR options, Controls), and you can turn it off there. With Spider-Sense with on one of the other two:
@@ -57,11 +79,28 @@ The hints the port shows in the headset (each once, when it first matters; Optio
 - Spider-Sense: use it again while it runs to end it at once. The seconds you did not use are kept for the next time.
 - Feel where it comes from (VR options, Hands and haptics): a buzz in one hand is a blow coming from that side; two quick pulses in both, from behind.
 - Hit-stop (VR options, Controls): punch hard and the world freezes for a split second as the blow lands.
+- Hit reactions (VR options, Controls): hit an enemy and he staggers the way your fist went; uppercuts keep the game's own.
+- Hit sparks (VR options, Controls): the game's own hit sparks burst on the side your fist met him, a hard blow adds a flash.
+- Impact by weight (VR options, Controls): the harder you hit, the longer the world stops and the harder the jolt in your hand.
+- Fists stop on bodies (VR options, Controls): your fist stops on the body it meets, then eases back to your hand.
+- Takedown mash: when the tap-fast X shows, punch fast or pull either trigger fast.
+- A circle over a fallen enemy: hold the trigger of an open hand before it runs out, and he is wrapped up.
+- Three chevrons point down at one who lies near you: look at him and bring your fists down.
+- Heavy punch: in a fight hold a fist back at your shoulder till it buzzes, then punch. It counts twice and knocks him down.
+- A fist in a ring on a shield or a thick bat: strike until the ring is full, or counter him. Before that he takes no harm.
+- Small short lines before an electric baton: counter him, or wait till its current is gone. Before that no blow hurts him.
+- Air attack: fall or swing, look at an enemy till a ring with a dot stands on him, and throw a fist: you fly at him.
+- In a fight a thin ring lies at the feet of the enemy your punch or web goes to, while a fist is shut or a trigger half down.
+- Lights on the back of your forearms: whole and lit means that move is ready. The number on your left hand is your combo.
+- The button beside a sign goes once you can do the move. To see them again: Show hints again (VR options, Comfort).
+- Low health heartbeat (VR options, Hands): your heartbeat in both hands when your health is low.
 - A big arrow means swipe: sweep a hand the way it points, quickly. Leaning or ducking that way works too, and so does pushing the right stick there.
 - Circles to tap: punch toward the circle with the hand on its side, or pull that hand's trigger. Your hand buzzes when it is time; a tap a bit early is kept for that moment. Two at once: both hands.
 - Two bars to fill: yank each hand back toward you, again and again, or pull its trigger again and again. Both bars full and it gives.
 - Pull a trigger (or press A) as the marker runs through the blue. Both hands buzz as it comes in.
 - Nothing pops up in a fight: the hints wait until it is over.
+- Electro: keep running, lean away from his lightning, and tap a trigger for each web. At the sign on him: pull a trigger or punch.
+- Aleksei: point a hand at him and pull its trigger to hold him off. Your other pulls are webs at his men.
 
 ## Climbing and wall runs
 
@@ -69,19 +108,69 @@ The hints the port shows in the headset (each once, when it first matters; Optio
 - Climbing: fling your arm as you let go and you throw yourself off the wall, or press A to jump off. At the top you clamber over on your own.
 - On a wall: thrust your open hands at it and you push off and fly. Close a grip with a hand on it or near it and you hold on and climb.
 - Wall run: you keep your speed along the wall, and the stick steers it. A jumps off, a web pulled takes you off; slow down and you cling to the wall.
+- Wall run: you keep your speed along the wall, and the stick steers it. A jumps off; slow down and you cling to the wall.
+- A web catapult: it takes webs, so it is not for you. A jumps as ever.
+
+## Your mask
+
+- Immersive mask: hold the grip at the bottom of your chin and pull up to take the mask off. It stays in that hand while you hold the grip.
+- Put the mask back on: bring it to your face and pull down, with one hand or both. Let go and it falls and fades.
+- No mask in your hand? Hold the grip at the top of your head and pull down: it is on again.
+- Every suit has a mask of its own, and so have Miles, Spider-Gwen, Spider-Man 2099 and the other masked characters. Choose another and its mask is on your face.
 
 ## The phone
 
 - Your phone is behind your hip: reach back and hold the grip to take it out. The game's menu, your music and more are on it.
 - Your phone: raise it and look at it, or tap it. Tap its apps with your other hand's finger. Let go of the grip to put it away.
 - Your own songs: add them on the launcher's Music page, straight from your files (Add songs, several at once). Or put them in the headset's Music folder, in a folder named TASM2 Quest VR, and press Allow access in the phone's Music app once. The phone's Music app plays them, shuffled if you like, with the phone away too.
+- In the phone's Music app, slide your finger along the song's bar to move through the song; let go to play on from there.
 - Your phone works while you swing: the web you hold stays, and its trigger is still the web's. Use the stick and A of the hand that holds the phone.
+- Walk with the phone in your hand: click the stick of the hand that holds it, and that stick walks (or turns) again. Click it once more for the phone's pages.
 - Game events (VR options, Hands and haptics): a trill in the hand you take your phone with is a pay phone ringing for you; a quick-time event, the alarm and blasts near you are felt too.
 - The phone's Camera: the round button takes a photo for the headset's gallery (Pictures/TASM2 VR), and Photos shows them. Tap the flip button beside it (two arrows) for the selfie lens: you see yourself live.
+- The phone's Map: drag it with your other hand's finger; the slider on its right side zooms (up is closer; the holding hand's stick too). Me centres it on you. A crime alert's card opens it on the crime; a red mark on your wrist map is the way.
+- A soft double buzz in your phone hand is a crime alert: the game started a crime near you. Your phone's Home shows it: tap it.
+- Your achievements are on your phone: open Achievements there to see each one, how far you are and which are nearest.
+- Photos: the trash can on a picture shown large deletes it from the headset's gallery, after Delete.
 
 ## The city and its people
 
+- Point an open hand at somebody and pull its trigger: your web is on them. Pull that hand back and they come flying, swing them round on the line, let go and they are thrown. In a fight, hold the trigger on, then pull.
+- Put a hand on somebody and close its grip slowly: you have them. Swing your arm and open the hand, and they are thrown.
+- Put a hand on somebody and close its grip slowly: you have them. Open it and they are thrown. Bring them to your mouth and you take a bite (Venom's power).
+- Your pistol hangs on your thigh. Reach down to it, a little in front of the hip, and close the grip.
+- The Green Goblin: click the left stick and your glider comes. Push the left stick to fly where you look, the right one up for more. Click it again and it is gone.
+- The Green Goblin (left-handed): click the right stick and your glider comes. Push the right stick to fly where you look, the left one up for more. Click it again and it is gone.
+- The Green Goblin has no webs: pull the trigger of an open hand and a pumpkin bomb flies where it points. One from the bag at your hip, thrown with your arm, hits harder.
+- The Flash: click the left stick, short, and you run faster than anybody. Click it again and you run as the others do.
+- The Flash (left-handed): click the right stick, short, and you run faster than anybody. Click it again and you run as the others do.
+- The Flash: click the right stick, short: the world slows down and you do not. Click it again and it is back.
+- The Flash (left-handed): click the left stick, short: the world slows down and you do not. Click it again and it is back.
+- A pumpkin bomb: swing your arm and let go of the grip. It goes off on an enemy, or a second after it lands.
+- The trigger fires it, where the hand points. Empty: flick your wrist, or wait. Let go of the grip and it goes back to your thigh.
+- A closed hand's trigger uses that hand's power, where the hand points. An open hand still shoots webs.
+- A hand's trigger uses that hand's power, where the hand points, the hand open or closed.
 - Raise an open hand to people in front of you and they greet you. When one waves, touch their raised hand for a high five.
+
+## Powers and special moves
+
+- In a fight: hold a web on an enemy, then the other hand's on the same one, both kept held: he is tied up and out of it.
+- In a fight: both open hands together, straight out, and both triggers at once: your web covers a whole group for a moment.
+- Zip strike: zip at an enemy with your web and throw a punch as you fly in.
+- Super jump: bend your knees, both open hands low, then throw both arms up. Seated, your arms alone do it.
+- Miles: in a fight, hold a fist back by your shoulder till it crackles, then punch: the shock jumps to three more. Cross your wrists on your chest, hands open, and for 6 seconds no enemy sees you, until you strike.
+- Venom: hit a car with your fist. It gives way, and the enemies right beside it are thrown over.
+- Spider-Gwen: in the air, throw one fist and you dash that way, twice in one flight. Into an enemy it is a kick.
+- Spider-Man 2099, in a fight: rake an open hand across somebody close: your talons slash him.
+- The Symbiote: hit hard. A hard blow of yours knocks them off their feet.
+- Six Arms: in a fight, each web you shoot goes at three enemies at once.
+- The Flash: a short click of the left stick and you run faster than anybody (left-handed: the right stick). No webs: your fists do the fighting.
+- Batman: pull a trigger with that hand open and your grapple gun is in it. The hook flies where the hand points. In a fall, arms wide and both fists shut, you glide on your cape.
+- Captain America: close a hand and hold its trigger for the shield, swing and let go to throw it. A forearm across your chest, fist shut, blocks from the front. No webs.
+- Doctor Strange: a closed hand's trigger sends magic rings. A forearm across your chest is a shield. In the air, hold both fists out and you fly. No webs.
+- You fly: both fists out, and you go where they point, the farther out the faster. Or let your hands be and push the left stick: you go where you look. A, or both open hands low, and you drop.
+- Any power for anybody: Options, Powers. Fire, ice, lightning, rockets, flight, a shield: turn on what you like, for whoever you play.
+- Like it to look like a comic? Options, Powers: Comic effects, for Miles or for everyone.
 
 ## Cutscenes
 
@@ -91,4 +180,14 @@ The hints the port shows in the headset (each once, when it first matters; Optio
 ## Pausing and the Quest menu
 
 - Opening the Quest menu pauses the game where it is; close it and it goes on. Meta's screen recording works while you play.
+- Something wrong just now? Hold Menu and press A: the log marks the moment and keeps what both eyes saw. (VR options, Support: Recorder)
+- Logs: open the launcher after you play and one zip, "send this", is in Download/TASM2 Quest VR: the logs, the recordings and your marked moments.
 - Logs: the launcher's Logs page keeps the last run and the three before it; Save the logs (VR menu, Support) puts them all in Downloads.
+- Save slots: the launcher's Play page keeps several stories (Play, New slot, Copy, Delete). Every slot is copied to Download/TASM2 Quest VR by itself, so your saves survive an uninstall: after a fresh install, Find my saves puts them back.
+- An edge of the picture came in late: Edge margin now stays at 6 degrees for this run (Performance > Edge margin).
+- The headset refused its smoothing of the picture: Headset smoothing is off for this run (Performance > Headset smoothing).
+- You can wear any suit at once, bought or not: VR menu, Characters and suits, Suit. It goes on when you stand free.
+- Too tall or too small? VR menu, Height and view: stand up straight and press This is my height.
+- Morning, noon, sunset or night: VR menu, City, Time of day. A day in 24 minutes is there too.
+- Pass the phone from hand to hand: your free palm on it, then the grip. A click of the holding hand's stick alone, and you walk with the phone out.
+- Become somebody else from the phone: its Characters app has everybody, group by group.

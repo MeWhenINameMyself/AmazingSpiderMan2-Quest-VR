@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "vr/phone.h"
+#include "vr/phone_map.h"  // 1.0.1 (item 23)
 
 #ifndef TVR_PHONE_NO_GL  // (tests/phone_test.cpp builds the mesh and the hold on the PC without GL)
 #include <EGL/egl.h>
@@ -626,6 +627,14 @@ uniform vec4 u_rows;    // p22, p23, p32, p33
 uniform vec4 u_view;    // forward, scale, 1 / width, 1 / height
 uniform vec2 u_turn;
 uniform vec3 u_light;
+// 1.0.1 (item 23, phone_map.h; the numbers are its own and PhoneMap.java's) the Map app: the city map in its box, under the
+// screen's picture, every frame; his place and way, the game's target, a crime's place, the zoom slider
+uniform sampler2D u_map;
+uniform int u_map_on;       // 0 none, 1 the map, 2 its box without the map yet (the sea's blue)
+uniform vec4 u_map_view;    // the box's centre in map px, picture px a map px, the slider (0..1)
+uniform vec4 u_map_me;      // his place, his way (map px; the way 0, 0: none)
+uniform vec4 u_map_mark;    // the game's target, a crime's place (map px)
+uniform vec3 u_map_flags;   // him known, the target known, the crime's age in seconds (< 0: none)
 in vec3 v_n;
 in vec4 v_col;
 in vec2 v_uv;
@@ -633,7 +642,75 @@ in float v_kind;
 in vec3 v_to_eye;
 in float v_ahead;
 out vec4 o;
+const vec2 kPic = vec2(720.0, 1520.0);
+const vec4 kBox = vec4(24.0, 214.0, 696.0, 1290.0);
+const float kRound = 36.0;
+const vec2 kMap = vec2(1234.0, 2000.0);
+const vec3 kSlide = vec3(640.0, 296.0, 1208.0);
+float box_d(vec2 p, vec4 b, float r) {  // signed distance to a round-cornered box (< 0 inside)
+    vec2 q = abs(p - (b.xy + b.zw) * 0.5) - ((b.zw - b.xy) * 0.5 - r);
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+float cover(float d, float aa) { return clamp(0.5 - d / aa, 0.0, 1.0); }  // a signed distance's coverage
+vec3 map_under(vec2 p, vec2 dx, vec2 dy) {
+    float aa = max(max(length(dx), length(dy)), 0.6);  // picture px an eye's pixel
+    float inside = cover(box_d(p, kBox, kRound), aa);
+    if (inside <= 0.0) return vec3(0.0);
+    vec2 mid = (kBox.xy + kBox.zw) * 0.5;
+    float z = max(u_map_view.z, 1e-3);
+    vec2 m = u_map_view.xy + (p - mid) / z;
+    vec3 col = vec3(0.05, 0.07, 0.11);  // beyond the city
+    if (u_map_on == 1) {
+        vec2 t = m / kMap;
+        vec3 city = textureGrad(u_map, t, dx / z / kMap, dy / z / kMap).rgb;
+        vec2 e = min(t, 1.0 - t) * kMap * z;
+        col = mix(col, city, clamp(min(e.x, e.y) / aa + 0.5, 0.0, 1.0));
+    }
+    vec2 lo = kBox.xy + 34.0, hi = kBox.zw - 34.0;  // (a place beyond the box: at its rim, the way to it)
+    // the game's target: an amber ring round a dot
+    if (u_map_flags.y > 0.5) {
+        float d = length(p - clamp(mid + (u_map_mark.xy - u_map_view.xy) * z, lo, hi));
+        col = mix(col, vec3(0.08), 0.6 * cover(d - 22.0, aa));
+        col = mix(col, vec3(0.96, 0.75, 0.30), cover(abs(d - 15.0) - 3.5, aa) + cover(d - 6.0, aa));
+    }
+    // a crime: a red ring and dot; while new, a ring going out from it
+    if (u_map_flags.z >= 0.0) {
+        float d = length(p - clamp(mid + (u_map_mark.zw - u_map_view.xy) * z, lo, hi));
+        if (u_map_flags.z < 90.0) {
+            float k = fract(u_map_flags.z * 0.7);
+            col = mix(col, vec3(0.92, 0.18, 0.22), (1.0 - k) * 0.8 * cover(abs(d - 22.0 - 34.0 * k) - 2.5, aa));
+        }
+        col = mix(col, vec3(0.08), 0.6 * cover(d - 27.0, aa));
+        col = mix(col, vec3(0.92, 0.18, 0.22), cover(abs(d - 19.0) - 4.0, aa) + cover(d - 8.0, aa));
+    }
+    // him: his way a soft wedge, a blue dot with a white rim
+    if (u_map_flags.x > 0.5) {
+        vec2 q = clamp(mid + (u_map_me.xy - u_map_view.xy) * z, lo, hi);
+        vec2 r = p - q;
+        float d = length(r);
+        if (dot(u_map_me.zw, u_map_me.zw) > 0.25 && d > 1.0) {
+            float c = dot(r / d, normalize(u_map_me.zw));
+            col = mix(col, vec3(0.29, 0.56, 1.0), 0.45 * smoothstep(0.80, 0.86, c) * (1.0 - smoothstep(30.0, 64.0, d)));
+        }
+        col = mix(col, vec3(0.06), 0.5 * cover(d - 21.0, aa));
+        col = mix(col, vec3(0.96), cover(d - 17.0, aa));
+        col = mix(col, vec3(0.29, 0.56, 1.0), cover(d - 11.5, aa));
+    }
+    // the zoom slider: its track (lit below the knob), the knob
+    {
+        float y = mix(kSlide.z, kSlide.y, clamp(u_map_view.w, 0.0, 1.0));
+        float track = box_d(p, vec4(kSlide.x - 9.0, kSlide.y, kSlide.x + 9.0, kSlide.z), 9.0);
+        col = mix(col, vec3(0.05, 0.06, 0.09), 0.75 * cover(track - 2.0, aa));
+        col = mix(col, vec3(0.29, 0.56, 1.0), cover(track + 3.0, aa) * step(y, p.y));
+        float d = length(p - vec2(kSlide.x, y));
+        col = mix(col, vec3(0.0), 0.35 * cover(d - 31.0, aa * 3.0));
+        col = mix(col, vec3(0.96), cover(d - 26.0, aa));
+        col = mix(col, vec3(0.29, 0.56, 1.0), cover(d - 9.0, aa));
+    }
+    return col * inside;
+}
 void main() {
+    vec2 map_dx = dFdx(v_uv) * kPic, map_dy = dFdy(v_uv) * kPic;  // (here: no branch round the derivatives)
     if (u_hide != 0) {  // behind what the game drew nearer (his fingers round it): as the web strands
         bool behind = false;
         vec2 uv = gl_FragCoord.xy * u_view.zw;
@@ -657,6 +734,8 @@ void main() {
             vec2 at = (v_uv - u_cam_at.xy) / vec2(abs(u_cam_at.z), u_cam_at.w);
             bool seen = u_cam_on != 0 && at.y >= 0.0 && at.y <= 1.0;
             vec3 under = seen ? texture(u_cam, vec2(u_cam_at.z < 0.0 ? 1.0 - at.x : at.x, 1.0 - at.y)).rgb : vec3(0.0);
+            if (u_map_on != 0) under = map_under(v_uv * kPic, map_dx, map_dy);  // 1.0.1 (item 23)
+
             c = (under * (1.0 - ui.a) + ui.rgb) * u_glow;
         }
         float sheen = pow(max(dot(n, h), 0.0), 90.0) * 0.10;
@@ -958,6 +1037,16 @@ bool PhoneRenderer::draw_eye(const Draw& d, unsigned texture, int w, int h, cons
     glUniform4f(loc(m_prog, "u_cam_at"), 0.0f, static_cast<float>(kPhoneCamTop) / kPhoneScreenH, d.mirror ? -1.0f : 1.0f,
                 static_cast<float>(kPhoneCamHeight) / kPhoneScreenH);
     glUniform1f(loc(m_prog, "u_glow"), std::clamp(d.glow, 0.0f, 1.5f));
+    // 1.0.1 (item 23) the Map app: the city map under the picture (its box the sea's blue until the map is here)
+    const bool map = picture && d.map;
+    glUniform1i(loc(m_prog, "u_map_on"), !map ? 0 : m_map_tex != 0 ? 1 : 2);
+    glUniform4f(loc(m_prog, "u_map_view"), d.map_view[0], d.map_view[1], d.map_view[2], d.map_view[3]);
+    glUniform4f(loc(m_prog, "u_map_me"), d.map_me_at[0], d.map_me_at[1], d.map_me_at[2], d.map_me_at[3]);
+    glUniform4f(loc(m_prog, "u_map_mark"), d.map_target_at[0], d.map_target_at[1], d.map_crime[0], d.map_crime[1]);
+    glUniform3f(loc(m_prog, "u_map_flags"), d.map_me ? 1.0f : 0.0f, d.map_target ? 1.0f : 0.0f, d.map_crime[2]);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D, map ? m_map_tex : 0);
+    glUniform1i(loc(m_prog, "u_map"), 3);
     const bool hide = d.hide && d.depth != 0;
     glActiveTexture(GL_TEXTURE2);
     glBindTexture(GL_TEXTURE_2D, camera ? m_cam_tex : 0);
@@ -993,6 +1082,8 @@ bool PhoneRenderer::draw_eye(const Draw& d, unsigned texture, int w, int h, cons
         m_asked[e] = true;
     }
     glBindVertexArray(0);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D, 0);
     glActiveTexture(GL_TEXTURE2);
     glBindTexture(GL_TEXTURE_2D, 0);
     glActiveTexture(GL_TEXTURE1);
@@ -1018,6 +1109,47 @@ void PhoneRenderer::hidden_answers(int e) {
     m_hidden.part_hidden[e] += behind != 0 ? 1 : 0;
     m_hidden.all_hidden[e] += behind != 0 && shown == 0 ? 1 : 0;
 }
+
+// 1.0.1 (item 23) the city map: RGB, its mips (the whole city on a glass a few hundred eye pixels across), sampled at the
+// glass's slant (anisotropic where the headset has it): clear, never shimmering. Once; again after a new context.
+bool PhoneRenderer::set_map(const unsigned char* rgb, int w, int h) {
+    if (rgb == nullptr || w <= 0 || h <= 0 || !ensure()) return false;
+    GLint align = 4, unpack = 0, row = 0;
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &align);
+    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row);
+    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    glActiveTexture(GL_TEXTURE0);
+    if (m_map_tex == 0) {
+        GLuint t = 0;
+        glGenTextures(1, &t);
+        m_map_tex = t;
+    }
+    glBindTexture(GL_TEXTURE_2D, m_map_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, rgb);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    const char* ext = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    if (ext != nullptr && std::strstr(ext, "GL_EXT_texture_filter_anisotropic") != nullptr) {
+        constexpr GLenum kMaxAniso = 0x84FE, kAniso = 0x84FF;  // (GL_EXT_texture_filter_anisotropic)
+        GLfloat most = 1.0f;
+        glGetFloatv(kMaxAniso, &most);
+        glTexParameterf(GL_TEXTURE_2D, kAniso, std::min(8.0f, std::max(1.0f, most)));
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, align);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, row);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(unpack));
+    return true;
+}
+
 
 bool PhoneRenderer::set_screen(const unsigned char* rgba, int w, int h) {
     if (rgba == nullptr || w <= 0 || h <= 0 || !ensure()) return false;
@@ -1251,7 +1383,9 @@ void PhoneRenderer::reset() {
     m_prog = m_vao = m_vbo = m_fbo = 0;
     m_world_prog = m_world_vao = 0;
     m_screen_tex = m_cam_tex = m_cam_fbo = m_photo_tex = m_photo_fbo = 0;
+    m_map_tex = 0;  // 1.0.1 (item 23: set_map again)
     m_compose_prog = m_back_tex = m_back_fbo = 0;  // 0.6.9 (selfie_live)
+
     m_back_valid = m_compose_failed = false;
     m_screen_w = m_screen_h = 0;
     m_cam_valid = false;

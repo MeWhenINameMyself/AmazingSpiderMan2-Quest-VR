@@ -242,6 +242,38 @@ final class SaveBackup {
         return info(into);
     }
 
+    /** 1.0.1 (item 106b): a file at the top of a zip that TASM2 Revived 1.12 exports on a phone. */
+    static boolean isPhoneSave(String name) {
+        return name.matches("ud_[A-Za-z0-9]{1,32}\\.sav") || name.equals("revived_costumes_bought") || name.equals("revived_costumes_off");
+    }
+
+    /**
+     * 1.0.1 (item 106b): a phone's saves, just unpacked into `into`/`root`: each looked at as Revived does (its size, both
+     * halves, its first letter), then given the list a copy of ours has. Anything wrong: nothing is taken.
+     */
+    static void phone(String root, File into, long now) throws IOException {
+        StringBuilder list = new StringBuilder();
+        List<File> all = saves(new File(into, root));
+        for (File f : all) {
+            byte[] d = Files.readAllBytes(f.toPath());
+            if (f.getName().endsWith(".sav") ? !whole(d) : d.length > 4096) throw new IOException("Damaged save in this copy: " + f.getName());
+            list.append(root).append('/').append(f.getName()).append(' ').append(digest(f)).append('\n');
+        }
+        if (!new File(new File(into, root), "ud_OObjects.sav").isFile()) throw new IOException("No progress in this copy");
+        write(new File(into, MANIFEST), "made " + now + "\nfiles " + all.size() + "\n" + list);
+    }
+
+    // The game's save file: its length (guarded), the text twice, the second time turned by its place; it begins with '{'
+    private static boolean whole(byte[] d) {
+        if (d.length < 6) return false;
+        int n = ((d[0] & 255) | (d[1] & 255) << 8 | (d[2] & 255) << 16 | (d[3] & 255) << 24) ^ 0x2a;
+        if (n <= 0 || n > 4 << 20 || d.length != 2 * n + 4) return false;
+        for (int i = 0; i < n; i++) {
+            if ((d[4 + i] ^ d[4 + n + i]) != i * 7L % 23) return false;
+        }
+        return (d[4] ^ 0x2a) == '{';
+    }
+
     private static void recover(File slot) throws IOException {
         File old = new File(slot.getParentFile(), slot.getName() + ".old");
         if (!slot.exists() && old.exists() && !old.renameTo(slot))
@@ -261,7 +293,7 @@ final class SaveBackup {
         }
     }
 
-    private static void verify(List<Root> roots, File from) throws IOException {
+    static void verify(List<Root> roots, File from) throws IOException {  // 1.0.1: SaveSlots checks its slots
         Info meta = info(from);
         if (meta.time <= 0 || meta.files <= 0) throw new IOException("No complete backup in this slot");
         StringBuilder list = new StringBuilder("made " + meta.time + "\nfiles " + meta.files + "\n");

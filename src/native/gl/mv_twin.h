@@ -209,8 +209,10 @@ inline std::string twin_pack_depth(const std::string& twin) {
          "    highp vec3 vr_z = (1.0 - gl_FragCoord.z) * vec3(1.0, 255.0, 65025.0);\n"
          "    vr_z.yz = fract(vr_z.yz);\n"
          "    vr_z.xy -= vr_z.yz / 255.0;\n"
-         "    vr_zpack = vec4(vr_z, 1.0);\n"
-         "}\n";
+         "    vr_zpack = vec4(vr_z, 1.0);\n";
+    // 1.0.1 (gl/twin_look.h: a dot his body's fade covers in part: gl_layer mv_digits_state leaves the digits behind it)
+    if (twin.find("if (vr_fade_by(") != std::string::npos) t += "    vr_zpack.a = vr_whole;\n";
+    t += "}\n";
     return t;
 }
 

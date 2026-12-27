@@ -79,7 +79,7 @@ TEXTS = {
     'PUB/Controller_Press_Fast': 'Punch or press repeatedly',
     'PUB/Controller_Connect': 'Quest controllers ready!',
     'PUB/Controller_Disconnect': 'The Quest controllers were disconnected!',
-    'MAIN_QUEST/Main_Quest_Alexsei_waves_tutorial01': 'Open hand: pull its trigger at Aleksei (or press B) to keep him in place with your web!',
+    'MAIN_QUEST/Main_Quest_Alexsei_waves_tutorial01': 'Aim an open hand at Aleksei: pull its trigger (or click the right stick) to hold him!',
     'TROPHY/Trophy_battle_description_11': "Defeat %s enemies by sealing them in Spidey's web (open hand: HOLD its trigger, or "
                                            "hold B, to seal).",
 }

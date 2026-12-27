@@ -80,8 +80,8 @@ def wiring():
     for where, text, want in (
             ("tasm2vr.cpp", cpp, "g_menu_card.step(card_menu, card_play, res.flat_ui_draws, now);"),
             ("tasm2vr.cpp", cpp, "const bool card_play = card_menu && seen.valid && (!cam.valid || seen.frame != cam.frame) &&"),
-            ("tasm2vr.cpp", cpp, "const bool card_hide = card == kCardHide && (eyes || stage);"),
-            ("tasm2vr.cpp", cpp, "const bool card_keep = !card_hide && card != kCardShow;"),
+            ("tasm2vr.cpp", cpp, "const bool card_hide = card == kCardHide && (eyes || stage) && !load_hold;"),
+            ("tasm2vr.cpp", cpp, "const bool card_keep = load_hold || (!card_hide && card != kCardShow);"),
             ("tasm2vr.cpp", cpp, "panel.keep = card_keep;"),
             ("tasm2vr.cpp", cpp, "panel.visible = !cine.black && !cine_wait && !card_hide;"),
             ("xr_openxr.cpp", (ROOT / "src/native/xr/xr_openxr.cpp").read_text(encoding="utf8"),

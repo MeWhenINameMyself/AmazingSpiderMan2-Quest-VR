@@ -370,4 +370,14 @@ bool player_model_up(float out[3]) {
     return true;
 }
 
+bool player_wall_normal(float out[3]) {
+    constexpr std::uint32_t kWallNormal = 0x428;  // (vr/climb.cpp kWallNormal)
+    std::uint32_t player = 0;
+    if (!read_u32(kPlayerGlobal + kGameLoadBias, player) || player == 0 || !read_vec3(player + kWallNormal, out)) return false;
+    const float len = std::sqrt(out[0] * out[0] + out[1] * out[1] + out[2] * out[2]);
+    if (!(len > 0.5f && len < 1.5f)) return false;
+    for (int i = 0; i < 3; i++) out[i] /= len;
+    return true;
+}
+
 }  // namespace tvr

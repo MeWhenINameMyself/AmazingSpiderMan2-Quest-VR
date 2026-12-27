@@ -632,6 +632,15 @@ float g_w_air = 0, g_w_wall = 0;        // 0.6.1: in the air or a swing; on a wa
 float g_yaw = 0, g_twist = 0;           // radians, eased
 float g_yaw_v = 0, g_twist_v = 0;       // their speeds (radians a second)
 float g_own = 0, g_own_v = 0;           // 0.6.1: on a wall, the spine's twist about his own long axis, and its speed
+// 1.0.1 (item 55 b, Targets::wall_natural): on a wall his chest twists this much at most toward the player's (0.6.1: 50
+// degrees), and how much of the natural wall body is on (eased: on a wall with the option on); the wall's normal as last
+// told (kept while that ease lasts: off the wall nothing jumps)
+constexpr float kWallTwistNatural = 20.0f * kDeg, kWallTwistOld = 50.0f * kDeg;
+float g_w_natural = 0;
+float g_w_ride = 0;  // 1.0.1 (item 80)
+constexpr float kRideEase = 0.22f;  // s
+V g_wall_n;
+float g_wall_out = 0, g_wall_out_v = 0;  // his trunk moved out of the wall (units) as followed, and its speed
 V g_heading;                            // 0.6.1: the way he faced last (level, unit), kept while he is upside down
 // 0.6.5: the turn that keeps his trunk near upright in the air, kept from frame to frame (the world's axes), and g_w_air as
 // it was last frame. 0.6.2 made it anew each frame, the least way: as a somersault took his trunk through upside down the
@@ -686,7 +695,7 @@ constexpr float kHandPull = 1.5f, kThumbPull = 0.8f;
 float g_reach_k = kStretchFirst;
 float g_reach_cal = 0;                  // 0.6.9 (menus F): the calibrated stretch this frame (Targets.span_m; 0: learned)
 bool g_reach_ok = false;                // his shoulders are where the player's are this frame: the reach may be learned
-constexpr int kLayers = 4;              // the blends: the whole body, the legs, his left arm, his right arm
+constexpr int kLayers = 5;              // the blends: the whole body, the legs, his left arm, his right arm, 1.0.1 the glider's stance
 Lift g_lift[kLayers][kJoints_n];
 double g_clock_override = -1;           // the PC tests: the time to use instead of the clock
 struct Held {                           // a hand's last target, kept against the head while it eases out
@@ -739,6 +748,10 @@ bool g_snap = false;
 // Every ease back to the game's pose (a new context, or a frame with no body posed before this one).
 void clear_eases() {
     g_w_body = g_w_leg = g_w_air = g_w_wall = 0;
+    g_w_natural = 0;
+    g_w_ride = 0;
+    g_wall_n = V{};
+    g_wall_out = g_wall_out_v = 0;
     g_w_run = g_w_behind = g_back = 0;
     g_upright = Q{};
     g_w_air_last = 0;
@@ -835,30 +848,83 @@ void fk_blend(const Fr* A, const Fr* B, float w, int root, Fr* out, int layer) {
 long g_seen_frame = -100;
 V g_seen_head, g_seen_vel;
 bool g_by_speed = false;  // the palette just checked was known by its speed alone (his_palette)
+// 1.0.1 (items 15 and 16; log (12): his body not found in 27-74 frames of a window in long fast falls and swings, 40-54 m/s,
+// his collar "not posed yet" and the game's arms there; his first draw of a frame, in the sun's map before any camera's, with
+// the targets a step behind: his shadow drawn in the game's pose, 1-5 frames in 10 s): the meshes of his own posed draws (the
+// eyes' and the sun's map's), each with the frame it was last posed in. A palette of his bones' lengths in one of them whose
+// head slot neither the targets' head nor his head's speed places (but within kMeshKnownM of the targets' head) is his too,
+// its targets moved along with his head as by_speed's (arms_always, as by_speed).
+constexpr int kKnownMeshes = 8;
+constexpr long kMeshKnownFrames = 216;  // (3 s at 72 frames a second without a pose of his in it)
+constexpr float kMeshKnownM = 3.0f;     // (two steps of his fastest fall, 54 m/s, at 36 a second)
+MeshKey g_mesh_known[kKnownMeshes];
+long g_mesh_known_frame[kKnownMeshes] = {-1000, -1000, -1000, -1000, -1000, -1000, -1000, -1000};
+bool g_by_mesh = false;  // the palette just checked was known by its mesh (his_palette)
+// 1.0.1 (item 37): why his_palette refused the draw just checked; the nearest refused draw of his rig's size this frame
+// and its why; begin_frame counts a frame of first person that ended with no palette of his posed by it (the 10 s line)
+enum Why { kWhyScale, kWhyHead, kWhyBones };
+int g_why = -1;
+int g_miss_why = -1;
+float g_miss_off = 1e30f;
+bool mesh_known(const MeshKey& k) {
+    if (k.count <= 0) return false;  // (no draw's)
+    for (int i = 0; i < kKnownMeshes; i++) {
+        const long age = g_frame - g_mesh_known_frame[i];
+        if (g_mesh_known[i] == k && age >= 0 && age <= kMeshKnownFrames) return true;
+    }
+    return false;
+}
+void mesh_posed(const MeshKey& k) {
+    if (k.count <= 0) return;
+    int at = 0;
+    for (int i = 0; i < kKnownMeshes; i++) {
+        if (g_mesh_known[i] == k) {
+            at = i;
+            break;
+        }
+        if (g_mesh_known_frame[i] < g_mesh_known_frame[at]) at = i;
+    }
+    g_mesh_known[at] = k;
+    g_mesh_known_frame[at] = g_frame;
+}
+
+// 1.0.1: his bones as long as the table's (upper arms, forearms, thighs, calves), at the scale the palette is drawn at
+bool bones_his(const Fr* G, float sc) {
+    const Rig& r = g_rig;
+    for (const Side& s : r.side) {
+        const int pair[4][2] = {{s.upper, s.ft}, {s.ft, s.hand}, {s.thigh, s.calf}, {s.calf, s.foot}};
+        const float want[4] = {s.l_upper, s.l_fore, s.l_thigh, s.l_calf};
+        for (int i = 0; i < 4; i++) {
+            const float l = len(G[pair[i][1]].p - G[pair[i][0]].p), w = want[i] * sc;
+            if (!(std::fabs(l - w) < 0.05f * w + 0.5f)) return false;
+        }
+    }
+    return true;
+}
 
 // Is this palette his? His head slot at his head node, his bones as long as the table's.
-bool his_palette(const Fr* G, float sc, float& head_off, const char*& why) {
+bool his_palette(const Fr* G, float sc, float& head_off, const char*& why, const MeshKey& key) {
     const Rig& r = g_rig;
     head_off = len(G[r.head].p - vec(g_t.head));
     g_by_speed = false;
+    g_by_mesh = false;
+    g_why = kWhyScale;
     if (!(sc > 0.3f && sc < 3.0f) || !std::isfinite(head_off)) return (why = "a palette not at his scale"), false;
+    g_why = kWhyHead;
     if (head_off > 0.4f * scale()) {
         // 0.6.10 (body64: his body and the game's arms in a fast move: the targets a step behind it by more than 40 cm):
         // his head slot where his head was drawn in one of the last 3 frames, moved on by its speed, is his too
         const long gap = g_frame - g_seen_frame;
         const bool by_speed = g_t.arms_always && gap >= 1 && gap <= 3 &&
                               len(G[r.head].p - (g_seen_head + g_seen_vel * static_cast<float>(gap))) < 0.4f * scale();
-        if (!by_speed) return (why = "the head slot is not at his head node"), false;
-        g_by_speed = true;
+        // 1.0.1: or by its mesh (his own; his bones' lengths below)
+        const bool by_mesh = !by_speed && g_t.arms_always && head_off < kMeshKnownM * scale() && mesh_known(key);
+        if (!by_speed && !by_mesh) return (why = "the head slot is not at his head node"), false;
+        g_by_speed = by_speed;
+        g_by_mesh = by_mesh;
     }
-    for (const Side& s : r.side) {
-        const int pair[4][2] = {{s.upper, s.ft}, {s.ft, s.hand}, {s.thigh, s.calf}, {s.calf, s.foot}};
-        const float want[4] = {s.l_upper, s.l_fore, s.l_thigh, s.l_calf};
-        for (int i = 0; i < 4; i++) {
-            const float l = len(G[pair[i][1]].p - G[pair[i][0]].p), w = want[i] * sc;
-            if (!(std::fabs(l - w) < 0.05f * w + 0.5f)) return (why = "its bones are not his lengths"), false;
-        }
-    }
+    g_why = kWhyBones;
+    if (!bones_his(G, sc)) return (why = "its bones are not his lengths"), false;
     return true;
 }
 
@@ -1050,6 +1116,8 @@ struct Chest {
     float wall = 0;
 };
 
+// 1.0.1 (M5, Targets::loose_shoulders): how far each clavicle is turned, eased (0.12 s): below -1: not known yet
+float g_loose[2] = {-2, -2};
 // His arm `side` (0 his left) to the hand `hd`: clavicle, upper arm, Forearm, ForeTwist, ForeTwist1, hand, fingers.
 void solve_arm(Fr* N, const Fr* G, float sc, float dt, int side, const Hand& hd, const Chest& ch) {
     const Side& s = g_rig.side[side];
@@ -1063,13 +1131,20 @@ void solve_arm(Fr* N, const Fr* G, float sc, float dt, int side, const Hand& hd,
     // degrees off the clavicle's way): the least turn's axis flips there, and with it the shoulder, in a frame.
     {
         const V c = N[s.clav].p, sh = N[s.upper].p;
-        const float far = std::clamp((len(tw - sh) / reach_seen - 0.6f) / 0.4f, 0.0f, 1.0f);
+        const bool loose = g_t.loose_shoulders && g_t.body_state != 3;
+        const float far = std::clamp((len(tw - sh) / reach_seen - (loose ? 0.35f : 0.6f)) / (loose ? 0.5f : 0.4f), 0.0f, 1.0f);
         const V a = unit(sh - c), b = unit(tw - c);
-        if (far > 0 && len(a) > 0.5f && len(b) > 0.5f) {
+        if ((far > 0 || g_t.loose_shoulders) && len(a) > 0.5f && len(b) > 0.5f) {
             const float round = smooth((dot(a, b) + 0.82f) / (0.82f - 0.17f));
             const M3 R = between(a, b);
             const float ang = angle_of(R);
-            const float want = std::min(0.3f * ang, 20.0f * kDeg) * far * round;
+            float want = (loose ? std::min(0.5f * ang, 30.0f * kDeg) : std::min(0.3f * ang, 20.0f * kDeg)) * far * round;
+            if (g_t.loose_shoulders) {
+                if (g_loose[side] < -1 || !std::isfinite(g_loose[side])) g_loose[side] = want;
+                want = g_loose[side] += (want - g_loose[side]) * (1.0f - std::exp(-dt / 0.12f));
+            } else {
+                g_loose[side] = -2;
+            }
             if (ang > 1e-4f && want > 1e-5f) turn(N, s.clav, partial(R, want / ang), c);
         }
     }
@@ -1313,19 +1388,147 @@ void steps_back(Fr* Y, float yaw, float w, V travel, V up, float sc) {
     }
 }
 
-// The whole body for this frame (G the game's frames): the final frames in F.
+// 1.0.1 (session 76; GitHub known issue "looking up in a swing, his boots can rise into view": the owner's 0.6.10 video at
+// 307 s, both shins rose to the middle of the view for 0.3 s as he looked up in a swing). In the air his trunk is stood up
+// (solve_body 1b) but his legs keep the game's pose against it, and the game's swings and flips lie him back with his hips
+// bent and his legs raised: stood up, those legs can point up past his head. His legs coming up in a swing (the owner: "I
+// love ... the legs coming up") stay exactly the game's: only a knee, ankle or toe in front of his trunk that would rise
+// past kLegsFrom of his legs' length under his head joint (the eyes' height; 17 cm: his shoulders, 9 cm or more over his
+// chest joint) is held, softly and ever less (continuous: a leg rising goes on rising, ever slower, never past kLegsTop
+// under the eyes, 9 cm: his chin), by turning that whole leg down about its hip (its knee's bend kept) by the least that
+// does it. Legs that hang, stride or kick back, and all of them on the ground, stay the game's. `w` how much (in the
+// air). The most turn (radians).
+constexpr float kLegsFrom = 0.20f, kLegsTop = 0.10f;
+float lower_legs(Fr* N, float sc, V up, V view, float w) {
+    const Rig& r = g_rig;
+    V fw = facing(N[r.pelvis], r.face_pelvis, up);
+    if (len(fw) < 0.5f) fw = view;
+    const V trunk = unit(N[r.neck].p - N[r.pelvis].p);
+    if (!(w > 0) || len(fw) < 0.5f || len(trunk) < 0.5f) return 0;
+    const V k = unit(cross(up, fw));  // his left to right, level: a turn about it by +a takes what is ahead down
+    const V front = unit(cross(k, trunk));  // square to his trunk, ahead
+    if (len(k) < 0.5f || len(front) < 0.5f) return 0;
+    const V head = N[r.head].p;
+    float most = 0;
+    for (const Side& s : r.side) {
+        const float legs = (s.l_thigh + s.l_calf) * sc;
+        const V hip = N[s.thigh].p;
+        const float eyes = dot(head - hip, up);  // the eyes' height over this hip
+        const float soft = (kLegsFrom - kLegsTop) * legs, y0 = eyes - kLegsFrom * legs, top = eyes - kLegsTop * legs;
+        float a = 0;
+        const int pts[3] = {s.calf, s.foot, s.toe};
+        for (int j : pts) {
+            if (j < 0) continue;
+            const V d = N[j].p - hip;
+            const float x = dot(d, fw), y = dot(d, up), ahead = dot(d, front);
+            if (ahead <= 0 || !(y > y0)) continue;
+            const float R = std::sqrt(x * x + y * y);
+            if (R < 1e-3f) continue;
+            const float yt = top - soft * std::exp(-(y - y0) / soft);
+            const float need = std::atan2(y, x) - std::asin(std::clamp(yt / R, -1.0f, 1.0f));
+            a = std::max(a, need * smooth(ahead / (0.1f * legs)));
+        }
+        a *= w;
+        if (a > 1e-5f && std::isfinite(a)) {
+            turn(N, s.thigh, axis_angle(k, a), hip);
+            most = std::max(most, a);
+        }
+    }
+    return most;
+}
+
 constexpr float kHipsAhead = 0.02f;  // metres (his bind: his hips 1 cm behind his head joint)
 constexpr float kSquatLeast = 0.30f;  // 1.0.0: his hips over his standing foot at the least, of his legs' length
 constexpr float kSquatBack = 0.20f;   // metres his hips go back in a deep squat (from 15 cm down, all of it from 65)
+// 1.0.1 (item 80): how he stands on the glider (Targets::ride): his own rest pose, trunk over the board (half its bank and nose), his
+// head joint where the game has it (the view hangs on it), his feet in the wells with the board's own axes, his knees ahead.
+constexpr float kWellSide = 0.225f, kWellBack = 0.06f;  // m from the board's middle to his ankle: aside, behind
+constexpr float kRideKnees = 0.955f;  // his legs' length as he stands on it, of all of it
+void ride_ways(V nose, V bu, V up, M3& board, M3& trunk) {  // (model axes: his left, his back, up)
+    bu = unit(bu), nose = unit(perp(nose, bu));
+    const V tu = unit(up + bu), tn = unit(perp(nose, tu));
+    board = cols(cross(bu, nose), -nose, bu), trunk = cols(cross(tu, tn), -tn, tu);
+}
+V ride_ankle(const M3& board, int k, float sc) {  // from the middle between the wells
+    return mul(board, V{(k == 0 ? kWellSide : -kWellSide) * 100.0f, kWellBack * 100.0f, g_rig.bind[g_rig.side[k].foot].p.z} * sc);
+}
+float ride_height(V nose, V bu, V up, float sc, float& folds) {  // his head joint over the wells' middle; how far he can go down
+    const Rig& r = g_rig;
+    M3 board, trunk;
+    ride_ways(nose, bu, up, board, trunk);
+    float least = 1e9f, hips = -1e9f;
+    for (int k = 0; k < 2; k++) {
+        const Side& s = r.side[k];
+        const float legs = (len(r.bind[s.calf].p - r.bind[s.thigh].p) + len(r.bind[s.foot].p - r.bind[s.calf].p)) * sc, reach = kRideKnees * legs;
+        const V v = mul(trunk, (r.bind[s.thigh].p - r.bind[r.head].p) * sc) - ride_ankle(board, k, sc);
+        const float aside2 = dot(perp(v, up), perp(v, up));
+        least = std::min(least, std::sqrt(std::max(0.0f, reach * reach - aside2)) - dot(v, up));
+        hips = std::max(hips, dot(v, up) - kSquatLeast * legs);
+    }
+    folds = std::max(0.0f, hips + least);
+    return least;
+}
+void ride_stance(const Fr* G, float sc, Fr* R) {
+    const Rig& r = g_rig;
+    const V up = up_dir();
+    M3 board, trunk;
+    ride_ways(vec(g_t.ride_nose), vec(g_t.ride_up), up, board, trunk);
+    const V nose = -col(board, 1);
+    const V at = vec(g_t.ride_at);
+    float folds = 0;
+    const V H = perp(G[r.head].p, up) + up * (dot(at, up) + ride_height(nose, col(board, 2), up, sc, folds));  // (his height over it)
+    for (int j = 0; j < kJoints_n; j++) R[j] = {mul(trunk, r.bind[j].r), H + mul(trunk, (r.bind[j].p - r.bind[r.head].p) * sc)};
+    V ankle[2];
+    float drop = 0;
+    for (int k = 0; k < 2; k++) {
+        const Side& s = r.side[k];
+        ankle[k] = at + ride_ankle(board, k, sc);
+        const float reach = 0.995f * (len(r.bind[s.calf].p - r.bind[s.thigh].p) + len(r.bind[s.foot].p - r.bind[s.calf].p)) * sc;
+        const V v = R[s.thigh].p - ankle[k];
+        const float vv = dot(v, up), h2 = dot(perp(v, up), perp(v, up));
+        if (vv > 0) drop = std::max(drop, vv - std::sqrt(std::max(0.0f, reach * reach - h2)));
+    }
+    if (drop > 0) for (int j = 0; j < kJoints_n; j++) R[j].p = R[j].p - up * drop;
+    for (int k = 0; k < 2; k++) {
+        const Side& s = r.side[k];
+        const V hip = R[s.thigh].p, u = unit(ankle[k] - hip);
+        const float l1 = len(r.bind[s.calf].p - r.bind[s.thigh].p) * sc, l2 = len(r.bind[s.foot].p - r.bind[s.calf].p) * sc;
+        V K, F, hinge;
+        two_bone(hip, l1, l2, ankle[k], perp(nose + col(board, 0) * (k == 0 ? 0.30f : -0.30f), u), 0.0f, K, F, hinge);
+        const M3 foot = mul(board, r.bind[s.foot].r);
+        for (int j = 0; j < kJoints_n; j++) {
+            if (j != s.foot && r.desc[s.foot][j]) {
+                const Fr rel = fmul(finv(r.bind[s.foot]), r.bind[j]);
+                R[j] = {mul(foot, rel.r), F + mul(foot, rel.p * sc)};
+            }
+        }
+        R[s.thigh] = {mul(basis(unit(K - hip), -hinge), s.c_thigh), hip};
+        R[s.calf] = {mul(basis(unit(F - K), -hinge), s.c_calf), K};
+        R[s.foot] = {foot, F};
+    }
+}
+
+// The whole body for this frame (G the game's frames): the final frames in F.
 void solve_body(const Fr* G, float sc, float dt, Fr* F) {
     const Rig& r = g_rig;
     const V up = up_dir();
-    const V H = G[r.head].p;
+    V H = G[r.head].p;
     const bool follow = g_t.body_follow;
+    const float held = follow && std::isfinite(g_t.steady) ? std::clamp(g_t.steady, 0.0f, 1.0f) : 0.0f;  // 1.0.1 (item 96)
     // ---- the eases (with body_follow off everything eases back to the game's)
-    const int state = g_t.body_state;
+    const bool ride = follow && g_t.ride && finite(vec(g_t.ride_at)) && len(vec(g_t.ride_nose)) > 0.5f && len(vec(g_t.ride_up)) > 0.5f;
+    const int state = ride ? 1 : g_t.body_state;  // (on the glider as running: his legs as given, his spine turns to his chest)
     const bool snap = g_snap;
     g_snap = false;
+    Fr S[kJoints_n];
+    g_w_ride = snap ? (ride ? 1.0f : 0.0f) : std::clamp(g_w_ride + (ride ? dt : -dt) / kRideEase, 0.0f, 1.0f);
+    if (g_w_ride > 0 && (ride || len(vec(g_t.ride_up)) > 0.5f)) {
+        Fr R[kJoints_n];
+        ride_stance(G, sc, R);
+        fk_blend(G, R, smooth(g_w_ride), r.root, S, 4);
+        G = S;
+    }
+
     const auto ramp = [&](float& w, bool on) {
         w = snap ? (on ? 1.0f : 0.0f) : on ? std::min(1.0f, w + dt / kEase) : std::max(0.0f, w - dt / kEase);
     };
@@ -1336,6 +1539,12 @@ void solve_body(const Fr* G, float sc, float dt, Fr* F) {
     ramp(g_w_behind, follow && (state == 0 || state == 1) && g_t.trunk_behind);
     ramp(g_w_air, follow && air);
     ramp(g_w_wall, follow && wall);
+    ramp(g_w_natural, follow && wall && g_t.wall_natural);
+    {
+        const V n = vec(g_t.wall_n);
+        if (wall && g_t.wall_valid && finite(n) && len(n) > 0.5f) g_wall_n = unit(n);
+        else if (g_w_natural <= 0 && std::fabs(g_wall_out) < 1e-3f) g_wall_n = V{};
+    }
     ramp(g_w_head, g_t.look_valid);  // 0.6.8 (turn_head: applied in pose_main where his head is drawn)
     Hand hands[2];
     bool have[2];
@@ -1412,6 +1621,7 @@ void solve_body(const Fr* G, float sc, float dt, Fr* F) {
             const float off = std::fabs(delta), most = 50.0f * kDeg;
             twist_t = std::copysign(off <= most ? off : most * (kPi - off) / (kPi - most), delta);
             yaw_t = wrap(delta - twist_t);
+            if (ride) yaw_t = 0;  // (his feet stand in the board: it turns under him, glider.h)
         } else if (air) {
             const float d = same_side(delta, g_yaw + g_twist);
             yaw_t = std::clamp(0.6f * d, -70.0f * kDeg, 70.0f * kDeg);
@@ -1421,12 +1631,15 @@ void solve_body(const Fr* G, float sc, float dt, Fr* F) {
     // on a wall his own up is his body's (he lies along the wall, out of it or hangs): the whole of him stays as the
     // game has him, and his chest turns toward the player's about his own long axis, 50 degrees at most (less as the
     // view comes to lie along that axis, where there is no such turn)
+    // 1.0.1 (item 55 b): with wall_natural 20 degrees at most (his head turns on his neck for the rest)
     float own_t = 0;
+    const float wn = smooth(g_w_natural);
     if (follow && wall && len(view) > 0.5f) {
         const V axis = unit(G[r.neck].p - G[r.pelvis].p);
         const V front = unit(perp(mul(G[r.spine2].r, r.face_spine2), axis)), v = perp(view, axis);
+        const float own_most = kWallTwistOld + (kWallTwistNatural - kWallTwistOld) * wn;
         if (len(axis) > 0.5f && len(front) > 0.5f && len(v) > 0.3f) {
-            own_t = std::clamp(same_side(angle_about(front, unit(v), axis), g_own), -50.0f * kDeg, 50.0f * kDeg) *
+            own_t = std::clamp(same_side(angle_about(front, unit(v), axis), g_own), -own_most, own_most) *
                     smooth((len(v) - 0.3f) / 0.4f);
         }
     }
@@ -1478,10 +1691,16 @@ void solve_body(const Fr* G, float sc, float dt, Fr* F) {
     g_lean_src = src;
     g_lean = lean_t + g_lean_e;
     // 0.6.5: and the eyes' own place over his head joint (the bob steadied): no jump to ease, the eyes are there
-    if (follow) g_lean = g_lean + up * std::clamp(dot(bob, up), -0.9f * scale(), 0.4f * scale());
+    // (review98: held, up to 1.6 m: knocked down flat his head is a hand over the ground, and 1.2 m left the eyes 20 cm over his neck)
+    if (follow) g_lean = g_lean + up * std::clamp(dot(bob, up), -(0.9f + 0.6f * held) * scale(), (0.4f + 1.2f * held) * scale());
     // ---- 1. the whole body turned about the vertical through his head
     Fr N[kJoints_n];
     for (int j = 0; j < kJoints_n; j++) N[j] = G[j];
+    if (held > 0) {  // 1.0.1 (item 96): the eyes held over his place: the whole of him level under them, however he lunges
+        V way = perp(bob, up);
+        if (len(way) > 2.0f * scale()) way = unit(way) * (2.0f * scale());
+        if (finite(way) && len(way) > 1e-4f) shift(N, r.root, way), H = H + way;
+    }
     if (std::fabs(g_yaw) > 1e-5f) turn(N, r.root, axis_angle(up, g_yaw), H);
     // ---- 1b. 0.6.2 (the owner's 0.6.1 video: in dives and flips his body tumbled under the eyes and was seen from
     // above, half of it in the fade): in the air his trunk is kept within 30 degrees of upright under his head, the
@@ -1489,18 +1708,21 @@ void solve_body(const Fr* G, float sc, float dt, Fr* F) {
     // 0.6.5: the turn is kept from frame to frame: last frame's, let go a little toward none (a fifth of a second, 240
     // degrees a second at most), then turned on by only what keeps his trunk inside the 30 degrees. So a somersault
     // slides his trunk along the edge of them instead of swapping sides as he passes upside down.
-    if (g_w_air > 0) {
+    const float lies = follow && g_w_ride <= 0 && std::isfinite(g_t.fly) ? std::clamp(g_t.fly, 0.0f, 1.4f) : 0.0f;  // 1.0.1 (item 89b) he flies
+    const float w_upright = std::max(g_w_air, smooth(held) * (1.0f - smooth(g_w_wall)));  // 1.0.1 (item 96: a flip or a dodge in a fight)
+    if (w_upright > 0) {
         const V axis = unit(N[r.neck].p - N[r.pelvis].p);
         if (len(axis) > 0.5f) {
             const float tilt = std::acos(std::clamp(dot(axis, up), -1.0f, 1.0f));
-            constexpr float kUprightTilt = 30.0f * kDeg;
+            // (review98: 42 on the ground, not 55: a flip forward brought his chest 8 cm under the eyes)
+            const float kUprightTilt = (g_w_air >= w_upright ? 30.0f : 42.0f - 12.0f * g_w_air) * kDeg * (1.0f - 0.8f * std::min(1.0f, lies));
             Q c = g_upright;
             if (c.w < 0) c = {-c.x, -c.y, -c.z, -c.w};
-            if (g_w_air_last > g_w_air) c = qpow(c, g_w_air / g_w_air_last);  // out of the air: gone as the ease is
+            if (g_w_air_last > w_upright) c = qpow(c, w_upright / g_w_air_last);  // out of the air: gone as the ease is
             const float has = 2.0f * std::acos(std::clamp(c.w, -1.0f, 1.0f));
             if (has > 1e-4f) c = qpow(c, 1.0f - std::min(1.0f - std::exp(-dt / 0.2f), 240.0f * kDeg * dt / has));
             const V now = mul(from_quat(c), axis);
-            const float most = kUprightTilt + std::max(0.0f, tilt - kUprightTilt) * (1.0f - g_w_air);
+            const float most = kUprightTilt + std::max(0.0f, tilt - kUprightTilt) * (1.0f - w_upright);
             const float out = std::acos(std::clamp(dot(now, up), -1.0f, 1.0f)) - most;
             if (out > 1e-5f) {
                 V about = cross(now, up);
@@ -1524,10 +1746,14 @@ void solve_body(const Fr* G, float sc, float dt, Fr* F) {
     } else {
         g_upright = Q{};
     }
-    g_w_air_last = g_w_air;
+    g_w_air_last = w_upright;
+    if (lies > 0.005f) {
+        const V ahead = unit(perp(vec(g_t.forward), up));  // the whole of him forward about his head, his feet back
+        if (len(ahead) > 0.5f) turn(N, r.root, axis_angle(cross(up, ahead), lies), H);
+    }
     Fr Y[kJoints_n];  // as turned: the legs' targets (the game's own feet)
     for (int j = 0; j < kJoints_n; j++) Y[j] = N[j];
-    if (g_w_run > 0) steps_back(Y, g_yaw, smooth(g_w_run), face_game, up, sc);
+    if (g_w_run > 0 && g_w_ride <= 0) steps_back(Y, g_yaw, smooth(g_w_run), face_game, up, sc);
     const int thl = r.side[0].thigh, thr = r.side[1].thigh;
     // ---- 2. the running twist on the spine (the thighs hang from Spine: kept)
     if (std::fabs(g_twist) > 1e-5f) {
@@ -1583,12 +1809,13 @@ void solve_body(const Fr* G, float sc, float dt, Fr* F) {
         const float legs = (r.side[0].l_thigh + r.side[0].l_calf) * sc;
         float stand = 0;
         for (const Side& s : r.side) stand = std::max(stand, dot(N[s.thigh].p - Y[s.foot].p, up));
-        const float lo = std::min(0.0f, kSquatLeast * legs - stand), hi = 0.05f * scale();
+        // (1.0.1, item 96: held over a man in a fighter's crouch: his knees straighten, his feet stay where they are)
+        const float lo = std::min(0.0f, kSquatLeast * legs - stand), hi = std::max(0.05f * scale(), held * (0.97f * legs - stand));
         const V left_over = g_lean - moved;  // all of it on the ground
         V hz = perp(left_over, up) * 0.35f;
         if (len(hz) > 0.15f * scale()) hz = unit(hz) * (0.15f * scale());
         hz = hz + behind;
-        float pv = dot(left_over, up);
+        float pv = dot(left_over, up) + (g_w_ride > 0 ? dot(H - N[r.head].p, up) : 0.0f);  // (on the glider: it came part of the way with him)
         hz = hz - facing(N[r.pelvis], r.face_pelvis, up) *
                       (kSquatBack * scale() * smooth((-pv / scale() - 0.15f) / 0.5f));
         V d = pelvis_move(N, Y, up * std::clamp(pv, lo, hi) + hz, up);
@@ -1633,13 +1860,63 @@ void solve_body(const Fr* G, float sc, float dt, Fr* F) {
             if (std::isfinite(ev)) shift(N, r.root, up * ev), shift(Y, r.root, up * (ev * (1.0f - wl)));
         }
     }
+    // 1.0.1 (item 55 b, wall_natural): on a wall, how deep into it the game's own pose has his trunk (along the wall's
+    // normal: the least of his spine, neck, head and clavicles); and the lean's part into the wall is not bent to
+    const bool natural = len(g_wall_n) > 0.5f;  // (kept while its ease and the move out of the wall last)
+    const int deep_j[7] = {r.spine, r.spine1, r.spine2, r.neck, r.head, r.side[0].clav, r.side[1].clav};
+    const auto deepest = [&](const Fr* B) {
+        float d = 1e30f;
+        for (int j : deep_j) d = std::min(d, dot(B[j].p, g_wall_n));
+        return d;
+    };
+    const float game_deep = natural ? deepest(G) : 0.0f;
     {
         // off the ground the part of the lean along the spine cannot be bent to (it would fold him over): left out
         V rest = g_lean - moved;
         const V axis = unit(N[r.head].p - N[r.spine].p);
         rest = rest - axis * (dot(rest, axis) * (1.0f - wl));
+        if (natural) {
+            const float in = std::min(0.0f, dot(rest, g_wall_n)) * wn;
+            rest = rest - g_wall_n * in;
+            g_status.wall_in = -in;
+        }
         bend_spine(N, H + moved + rest);
     }
+    if (natural) {
+        // ... and what of his trunk is still deeper than the game's (the twist's clavicle, his lean up a tilted trunk, the
+        // air's lean as he comes onto the wall) is moved out: the whole of him, as the wall's lean moves him, followed on the
+        // same spring as his turns (its speed never jumps)
+        float want = std::max(0.0f, game_deep - deepest(N)) * wn;
+        if (!std::isfinite(want)) want = 0;
+        if (snap) {
+            g_wall_out = want, g_wall_out_v = 0;
+        } else {
+            const float x0 = g_wall_out - want;
+            const float x = (x0 + (g_wall_out_v + kW * x0) * dt) * e;
+            g_wall_out_v = (g_wall_out_v - kW * (g_wall_out_v + kW * x0) * dt) * e;
+            g_wall_out = std::max(0.0f, want + x);
+            if (!std::isfinite(g_wall_out) || !std::isfinite(g_wall_out_v)) g_wall_out = want, g_wall_out_v = 0;
+        }
+        const float out = g_wall_out;
+        if (out > 1e-4f) shift(N, r.root, g_wall_n * out), shift(Y, r.root, g_wall_n * out);
+        g_status.wall_out = out;
+        g_status.wall_deep = std::max(0.0f, game_deep - deepest(N));
+        if (wall && g_t.wall_valid) {
+            g_status.wall_axis_n = std::fabs(dot(unit(G[r.neck].p - G[r.pelvis].p), g_wall_n));
+            g_status.wall_face_n = dot(unit(mul(G[r.spine2].r, r.face_spine2)), g_wall_n);
+        }
+        if (wall && g_t.wall_natural) {
+            g_status.wall_natural_frames++;
+            if (g_status.wall_in > 0.01f * scale() || g_status.wall_out > 0.005f * scale()) g_status.wall_held++;
+            g_status.wall_twist_most = std::max(g_status.wall_twist_most, std::fabs(g_own) / kDeg);
+            g_status.wall_in_most = std::max(g_status.wall_in_most, g_status.wall_in);
+            g_status.wall_out_most = std::max(g_status.wall_out_most, g_status.wall_out);
+            g_status.wall_deep_most = std::max(g_status.wall_deep_most, g_status.wall_deep);
+        }
+    } else {
+        g_wall_out = g_wall_out_v = 0;
+    }
+    if (follow && wall) g_status.wall_frames++, g_status.wall_twist = g_own / kDeg;
     // ---- 4. the legs: two bones to the game's own feet, planted when standing, the game's otherwise
     if (wl > 0) {
         Fr L[kJoints_n];
@@ -1658,6 +1935,14 @@ void solve_body(const Fr* G, float sc, float dt, Fr* F) {
             for (int j = 0; j < kJoints_n; j++) {
                 if (g_rig.desc[r.side[k].thigh][j]) g_lift[1][j].on = false;
             }
+        }
+    }
+    // ---- 4b. 1.0.1 (session 76) in the air his legs never rise up to the eyes (lower_legs)
+    if (wa_body > 0) {
+        const float low = lower_legs(N, sc, up, view, wa_body);
+        if (low > 1e-3f) {
+            g_status.legs_lowered_deg = low / kDeg, g_status.legs_lowered++;
+            g_status.legs_lowered_most = std::max(g_status.legs_lowered_most, low / kDeg);
         }
     }
     // ---- 5. the arms to the player's hands (a mirrored world: the player's left hand is his right)
@@ -2072,6 +2357,15 @@ void pose_main(const float* bones, int count, const Fr* G, float sc, float* out)
 
 }  // namespace
 
+float ride_under(const float nose[3], const float up[3], float scale, float rise) {
+    if (!build_rig()) return 155.0f;
+    float folds = 0;
+    const float h = ride_height(vec(nose), vec(up), V{0, 0, 1}, 1.0f, folds);  // (his bones are cm, whatever the player's scale)
+    const float gives = (0.995f - kRideKnees) * 87.44f, down = folds - 9.0f;  // (a little before his knees are at their end)
+    rise = std::clamp(rise, -1.2f, 0.4f) * scale;  // (solve_body takes no more)
+    const float with = std::max(0.0f, rise - gives) + std::min(0.0f, rise + down);
+    return std::isfinite(h) && std::isfinite(with) ? h - with : 155.0f;
+}
 void set_targets(const Targets& t) { g_t = t; }
 void set_targets_source(TargetsSource fn) { g_source = fn; }
 // 1.0.0 (skin_ik.h TVR_ARM_RINGS)
@@ -2173,6 +2467,15 @@ bool lens_palette(float* out, int count) {
 Status status() { return g_status; }
 
 void begin_frame(long frame) {
+    // 1.0.1 (item 37): the frame before ended in first person (the eyes' targets) with no palette of his posed: why
+    if (g_t.on && g_t.hide_head && g_status.state == kFollowing && !g_main && frame != g_frame) {
+        if (g_miss_why < 0) g_status.miss_none++;
+        else if (g_miss_why == kWhyHead) g_status.miss_head++, g_status.miss_off = g_miss_off;
+        else if (g_miss_why == kWhyBones) g_status.miss_bones++;
+        else g_status.miss_scale++;
+    }
+    g_miss_why = -1;
+    g_miss_off = 1e30f;
     g_frame = frame;
     g_main = false;
     g_map_n = 0;
@@ -2183,11 +2486,13 @@ void begin_frame(long frame) {
     g_status.turned = 0;
     g_status.head_off = 0;
     g_status.upright_deg = 0;
+    g_status.legs_lowered_deg = 0;
     g_status.fresh = Fresh::kStale;
     g_status.moved = 0;
     g_status.game_turn = 0;
     g_status.twist[0] = g_status.twist[1] = g_status.twist_step[0] = g_status.twist_step[1] = 0;
     g_status.head_turn = 0;
+    g_status.wall_twist = g_status.wall_in = g_status.wall_out = g_status.wall_deep = 0;  // 1.0.1 (item 55 b)
     // while he is looked for in first person, now and then: why not
     if (g_status.state == kLooking && g_t.on) {
         if (g_look_since < 0) g_look_since = frame;
@@ -2202,7 +2507,9 @@ void begin_frame(long frame) {
     }
 }
 
+static void his_forget();
 void reset() {
+    his_forget();  // 1.0.1 (item 62)
     g_main = false;
     g_map_n = 0;
     g_last_frame = -100;
@@ -2213,11 +2520,144 @@ void reset() {
     g_head_drawn_frame = -100;
     g_lens_pal_n = 0;  // (0.6.9)
     g_seen_frame = -100;  // (0.6.10)
+    for (long& f : g_mesh_known_frame) f = -1000;  // (1.0.1: a new context's buffers are new)
 }
 
 void forget_buffer(unsigned) {}
 
-bool pose(const MeshKey&, const float* bones, int count, const float*, Reader, void*, float* out) {
+// 1.0.1 (item 62) his_draw's own memory: his palettes seen this frame (his body's, and a second where a pass has another), and
+// the meshes that were his lately. Apart from the pose's: it must know him with first person, or his body's follow, off.
+namespace {
+#include "gl/old_rig.inl"
+constexpr int kHisPalettes = 2, kHisMeshes = 16;
+float g_his_pal[kHisPalettes][kMaxPalette * 16];
+int g_his_pal_n[kHisPalettes] = {}, g_his_pals = 0;
+bool g_his_pal_old[kHisPalettes] = {};                  // it is of the older rig (gl/old_rig.inl) ...
+float g_his_pal_fixed[kHisPalettes][kMaxPalette * 16];  // ... and this is the same pose on his
+V g_his_pal_head[kHisPalettes];
+const float* g_his_fixed = nullptr;
+bool g_his_mesh_old[kHisMeshes] = {};
+long g_his_frame = -1;
+MeshKey g_his_mesh[kHisMeshes];
+long g_his_mesh_frame[kHisMeshes] = {};
+int g_his_meshes = 0;
+V g_his_head{};
+long g_his_head_frame = -1000;
+void his_mesh(const MeshKey& k, bool old_rig) {
+    int at = 0;
+    for (int i = 0; i < g_his_meshes; i++) {
+        if (g_his_mesh[i] == k) {
+            g_his_mesh_frame[i] = g_frame, g_his_mesh_old[i] = old_rig;
+            return;
+        }
+        if (g_his_mesh_frame[i] < g_his_mesh_frame[at]) at = i;
+    }
+    if (g_his_meshes < kHisMeshes) at = g_his_meshes++;
+    g_his_mesh[at] = k, g_his_mesh_frame[at] = g_frame, g_his_mesh_old[at] = old_rig;
+}
+// How far this palette's arms and legs are from the lengths they must have, in parts of what is let pass (bones_his): under 1 it
+// is of that rig. A bone's ends are carried by two of the palette's matrices, so in any pose but the rest one the wrong rig is off.
+float rig_off(const Fr* G, float sc, bool old_rig) {
+    const Rig& r = g_rig;
+    float most = 0;
+    const auto at_rest = [&](int j) {
+        const V p = r.bind[j].p;
+        if (!old_rig) return p;
+        const float* m = kOldRig[r.slot[j]];
+        return V{m[0] * p.x + m[3] * p.y + m[6] * p.z + m[9], m[1] * p.x + m[4] * p.y + m[7] * p.z + m[10], m[2] * p.x + m[5] * p.y + m[8] * p.z + m[11]};
+    };
+    for (const Side& s : r.side) {
+        const int pair[4][2] = {{s.upper, s.ft}, {s.ft, s.hand}, {s.thigh, s.calf}, {s.calf, s.foot}};
+        for (const auto& p : pair) {
+            const float l = len(G[p[1]].p - G[p[0]].p), w = len(at_rest(p[1]) - at_rest(p[0])) * sc;
+            const float off = std::fabs(l - w) / (0.05f * w + 0.5f);
+            if (!(off <= most)) most = off;  // (not a number: never his)
+        }
+    }
+    return most;
+}
+void fix_palette(const float* in, float* out, int count) {  // the older rig's pose for his: each matrix times its slot's
+    std::memcpy(out, in, static_cast<std::size_t>(count) * 64);
+    for (int s = 0; s < std::min(count, 54); s++) {
+        const float *P = in + s * 16, *m = kOldRig[s];
+        for (int c = 0; c < 4; c++) {
+            for (int i = 0; i < 3; i++) out[s * 16 + c * 4 + i] = P[i] * m[c * 3] + P[4 + i] * m[c * 3 + 1] + P[8 + i] * m[c * 3 + 2] + (c == 3 ? P[12 + i] : 0.0f);
+        }
+    }
+}
+}  // namespace
+
+const float* his_fixed() { return g_his_fixed; }
+
+static void his_forget() {  // (a new context's buffers are new)
+    g_his_meshes = g_his_pals = 0;
+    g_his_frame = -1, g_his_head_frame = -1000;
+}
+
+bool his_draw(const MeshKey& key, const float* bones, int count) {
+    g_his_fixed = nullptr;
+    if (bones == nullptr || count <= 0) return false;
+    if (!g_rig.ready) build_rig();
+    if (!g_rig.ok) return false;
+    count = std::min(count, kMaxPalette);
+    if (g_his_frame != g_frame) g_his_frame = g_frame, g_his_pals = 0;
+    for (int p = 0; p < g_his_pals; p++) {
+        int his = 0;
+        for (int s = 0; s < count; s++) {
+            for (int k = 0; k < g_his_pal_n[p]; k++) {
+                const float *a = g_his_pal[p] + k * 16, *b = bones + s * 16;
+                if (a[12] == b[12] && a[13] == b[13] && std::memcmp(a, b, 64) == 0) {
+                    his++;
+                    break;
+                }
+            }
+        }
+        if (2 * his >= count) {
+            if (count >= kSlots_n) g_his_head = g_his_pal_head[p], g_his_fixed = g_his_pal_old[p] ? g_his_pal_fixed[p] : nullptr;
+            return his_mesh(key, g_his_pal_old[p]), true;
+        }
+    }
+    if (count < kSlots_n) {  // (before his body in this frame)
+        for (int i = 0; i < g_his_meshes; i++) {
+            if (g_his_mesh[i] == key && g_frame - g_his_mesh_frame[i] <= 2 && g_frame >= g_his_mesh_frame[i]) return true;
+        }
+        return false;
+    }
+    static Fr G[kJoints_n], G_old[kJoints_n];
+    static float fixed[kMaxPalette * 16];
+    float sc = 1, sc_old = 1;
+    game_frames(bones, G, sc);
+    if (!(sc > 0.3f && sc < 3.0f) || !finite(G[g_rig.head].p)) return false;
+    // his rig, or the older one of his actors in some cutscenes: whichever fits; near the rest pose both do: what the mesh was before
+    const float off = rig_off(G, sc, false);
+    bool old_rig = false;
+    if (!(off < 0.1f)) {
+        fix_palette(bones, fixed, count);
+        game_frames(fixed, G_old, sc_old);
+        const float off_old = rig_off(G_old, sc_old, true);
+        old_rig = off_old < 1 && off_old < off;
+        if (!(off < 1) && !old_rig) return false;
+    } else {
+        for (int i = 0; i < g_his_meshes; i++) old_rig = old_rig || (g_his_mesh[i] == key && g_his_mesh_old[i] && g_frame - g_his_mesh_frame[i] <= 2 && g_frame >= g_his_mesh_frame[i]);
+        if (old_rig) fix_palette(bones, fixed, count);
+    }
+    const int at = g_his_pals < kHisPalettes ? g_his_pals++ : kHisPalettes - 1;
+    std::memcpy(g_his_pal[at], bones, static_cast<std::size_t>(count) * 64);
+    if (old_rig) std::memcpy(g_his_pal_fixed[at], fixed, static_cast<std::size_t>(count) * 64);
+    g_his_pal_n[at] = count, g_his_pal_old[at] = old_rig, g_his_pal_head[at] = G[g_rig.head].p;
+    g_his_fixed = old_rig ? g_his_pal_fixed[at] : nullptr;
+    g_his_head = G[g_rig.head].p, g_his_head_frame = g_frame;
+    his_mesh(key, old_rig);
+    return true;
+}
+
+bool his_head(float out[3]) {
+    if (g_frame - g_his_head_frame > 3 || g_frame < g_his_head_frame) return false;
+    out[0] = g_his_head.x, out[1] = g_his_head.y, out[2] = g_his_head.z;
+    return true;
+}
+
+bool pose(const MeshKey& key, const float* bones, int count, const float*, Reader, void*, float* out) {
     g_lens_pal_n = 0;  // (0.6.9: lens_palette's, for this draw: none until it is known as his)
     if (!g_t.on || count <= 0 || bones == nullptr || out == nullptr) return false;
     if (g_asked_frame != g_frame) {  // 0.6.5: the frame's first skinned draw (TargetsSource)
@@ -2240,6 +2680,7 @@ bool pose(const MeshKey&, const float* bones, int count, const float*, Reader, v
             head_for_shadow(out, count);
             std::memcpy(g_lens_pal, g_out_lens, static_cast<size_t>(count) * 64);  // (0.6.9: lens_palette)
             g_lens_pal_n = count;
+            mesh_posed(key);  // (1.0.1)
             return true;
         }
         bool any = false;
@@ -2275,6 +2716,7 @@ bool pose(const MeshKey&, const float* bones, int count, const float*, Reader, v
             if (his > 0 && 2 * his >= count) g_lens_pal_n = count;
         }
         if (any) head_for_shadow(out, count);
+        if (any) mesh_posed(key);  // (1.0.1)
         return any;
     }
     // 0.6.3 the owner's white leaf floating before the eyes: his mask's lens, a small piece on his head joint alone
@@ -2309,7 +2751,11 @@ bool pose(const MeshKey&, const float* bones, int count, const float*, Reader, v
     const char* why = "";
     game_frames(bones, G, sc);
     g_look_draws++;
-    if (!his_palette(G, sc, head_off, why)) {
+    if (!his_palette(G, sc, head_off, why, key)) {
+        if (g_miss_why < 0 || (std::isfinite(head_off) && head_off < g_miss_off)) {  // (1.0.1: the nearest's why)
+            g_miss_why = g_why;
+            g_miss_off = std::isfinite(head_off) ? head_off : 1e30f;
+        }
         if (std::isfinite(head_off) && head_off < g_look_best_head) {
             g_look_best_head = head_off;
             g_look_why = why;
@@ -2331,6 +2777,7 @@ bool pose(const MeshKey&, const float* bones, int count, const float*, Reader, v
         g_seen_head = hp;
         g_seen_frame = g_frame;
         if (g_by_speed) g_status.fast_known++;
+        if (g_by_mesh) g_status.mesh_known++;  // (1.0.1)
     }
     if (g_status.fresh != Fresh::kSeen) targets_along(G[g_rig.head].p);
     pose_main(bones, count, G, sc, out);
@@ -2356,6 +2803,7 @@ bool pose(const MeshKey&, const float* bones, int count, const float*, Reader, v
         std::memcpy(g_map[g_map_n].after, out + s * 16, 64);
         g_map_n++;
     }
+    mesh_posed(key);  // (1.0.1)
     return true;
 }
 
@@ -2396,6 +2844,7 @@ int warp_limbs(float a[][3], float b[][3], float radius[], int max) {
     return n;
 }
 
+bool head_away() { return g_t.on && g_t.hide_head; }
 bool head_drawn(float off[3]) {
     if (!g_t.on || !g_t.hide_head || g_head_drawn_frame < 0 || g_frame - g_head_drawn_frame > 2 ||
         g_frame < g_head_drawn_frame) {

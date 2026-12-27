@@ -63,13 +63,18 @@ HOOK_ORDER = (
     ("if (s_blocked) {", "a crash in it last run does not leave the search to the game's code"),
     ("if (g_ui_busy.exchange(true, std::memory_order_acquire)) {", "two searches at once are not refused"),
     ("crash::Phase phase(crash::kPhaseUiSearch);", "the search does not name its crash phase"),
-    ("ui_search::search(m, self, 0, g_ui_scratch, false);", "the search is not a dry run first (nothing written)"),
+    ("if (name < 0) g_ui_shared.clear();", "1.0.1 (perf87): an ask that is not the runtime's does not end the shared walk"),
+    ("ui_search::search(m, self, 0, g_ui_scratch, false, name >= 0 ? &g_ui_shared : nullptr);",
+     "the search is not a dry run first (nothing written)"),
     ("if (res.outcome != ui_search::kDone) {", "a search it could not finish is not left to the game's code"),
-    ("if ((ui_search::check_now(g_ui_answered++) || g_ui_scratch.n_unproven > 0) && g_host.cpu_call != nullptr) {",
-     "no live check against the game's code (the first, every 64th, and a learned is() answer not proven yet: 0.6.11)"),
+    ("if ((ui_search::check_due(g_ui_answered++, t1, g_ui_last_check_ns) || g_ui_scratch.n_unproven > 0) && "
+     "g_host.cpu_call != nullptr) {",
+     "no live check against the game's code (the first, every 64th at most once a second (1.0.1), and a learned is() answer "
+     "not proven yet: 0.6.11)"),
     ("t_ui_checking = true;", "the check's run is not marked"),
     ("call(0xf3d8c4 + kBias, args, 2);", "the check does not run the game's own 0xf3d8c4"),
     ("t_ui_checking = false;", "the check's mark is not taken off"),
+    ("g_ui_last_check_ns = t2;", "1.0.1: the check's time is not kept (check_due would check every 64th again)"),
     ("if (!ui_search::same_as_game(m, self, g_ui_scratch, res, game)) {", "the check does not compare"),
     ("g_ui_bad.store(true, std::memory_order_relaxed);", "a check that differs does not turn the port's search off"),
     ("g_ui_scratch.prove();", "a check that held does not prove the learned answers it used (0.6.11)"),
@@ -114,6 +119,19 @@ def hook_checks(ev):
         bad.append("guest.cpp install_ours: the is() answers are not learned after the hooks go in (ui_search_learn)")
     if "void ui_search_learn() {" not in ev or "ui_search::learn(m, ui_search::kGameData + kBias" not in ev:
         bad.append("game_events.cpp: no ui_search_learn learning from the game's data")
+    # 1.0.1 (fight, item 45): each way out after the search counts its time into the step (the storm's line); the step closed before
+    # each game step; the 10 s "1.0.1 the fights' UI search" line
+    if body.count("ui_step_time(t0);") != 3:
+        bad.append("game_events.cpp ui_search_hook: not every way out after the search counts its time (ui_step_time)")
+    if "ui_step_note(m, r, self, res.outcome == ui_search::kDone);" not in body:
+        bad.append("game_events.cpp ui_search_hook: the asks are not counted into the step (ui_step_note)")
+    sg = ev.find("void set_game_code_fast(bool on) {")
+    if sg < 0 or "g_storm.steps.fetch_add(1" not in ev[sg:sg + 1500].replace("\r\n", "\n"):
+        bad.append("game_events.cpp set_game_code_fast: the game step is not closed for the storm's count")
+    if sg >= 0 and "g_ui_shared.clear();" not in ev[sg:sg + 1500]:
+        bad.append("game_events.cpp set_game_code_fast: the runtime's shared walk outlives its game step (perf87)")
+    if '"1.0.1 the fights\' UI search over 10 s (item 45)' not in ev:
+        bad.append("game_events.cpp: no 10 s line of the storm's cost a step (1.0.1)")
     # the commit only after the check's way out (a checked search is the game's own run; nothing written twice)
     if body.find("ui_search::commit(") < body.find("r[0] = game;"):
         bad.append("game_events.cpp ui_search_hook: the port's arrays written before or in the check")

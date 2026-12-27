@@ -82,6 +82,7 @@ final class PhoneMusic {
     static volatile boolean shuffle;
     static volatile int repeat = MusicQueue.REPEAT_ALL;
     static volatile int positionMs, durationMs;
+    static volatile int seeks;  // 1.0.1 (item 52): songs moved by the finger on the bar
     static volatile boolean scanned;
     static volatile String error = "";
     static volatile float volume = 0.6f;
@@ -184,6 +185,23 @@ final class PhoneMusic {
                     return;
                 }
                 playTrack(queue.previous());
+            }
+        });
+    }
+
+    // 1.0.1 (item 52): a place in the song, from the Music app's seek bar (the finger slid along it, or a tap on it)
+    static void seek(final int ms) {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                if (player != null && prepared) {
+                    int t = PhoneHitTest.seekMs(durationMs > 0 ? ms / (float) durationMs : 0f, durationMs);
+                    player.seekTo(t);
+                    positionMs = t;
+                    seeks++;
+                    Log.i(TAG, "vr: 1.0.1 the Music app's song moved to " + (t / 1000) + " s of " + (durationMs / 1000)
+                        + " s by the finger on its bar (" + seeks + " so far)");
+                }
             }
         });
     }

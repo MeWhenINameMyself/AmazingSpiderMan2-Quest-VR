@@ -620,7 +620,30 @@ void after_a_punch() {
 
 }  // namespace
 
+// 1.0.1 (item 99): the moment a web shot would be a web combo, for the sign that shows it
+void combo_window() {
+    ComboWindow w;
+    const double t = 50;
+    w.step(63, false, t);
+    check(!w.open(t), "his blow on its way: no");
+    w.step(63, true, t + 0.02);
+    check(!w.open(t + 0.02), "landed, that clip never asked for one: not known yet");
+    w.asked(63, t + 0.10), w.step(63, true, t + 0.10);
+    check(w.open(t + 0.12), "the game asks its web button: open");
+    w.step(63, false, t + 0.14);
+    check(w.open(t + 0.14) && !w.open(t + 0.17), "it asks no more: shut 60 ms after");
+    w.step(63, false, t + 1), w.step(63, true, t + 1.02);
+    check(w.open(t + 1.02), "the same blow lands again: open from the landing on");
+    w.step(64, true, t + 1.1);
+    check(!w.open(t + 1.1), "another blow, never asked: no");
+    w.step(63, true, t + 2);
+    check(!w.open(t + 2.4), "the game stands still: no");
+    w.step(-1, true, t + 3), w.asked(-1, t + 3);
+    check(!w.open(t + 3), "no attack runs: no");
+}
+
 int main() {
+    combo_window();
     taps_in_a_fight();
     holds();
     kept();

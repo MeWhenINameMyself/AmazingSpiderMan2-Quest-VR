@@ -97,7 +97,9 @@ public final class LauncherActivity extends Activity {
     private ScrollView scroll;
     private LinearLayout page;
     private int tab = PLAY;
-    private String optionsPage = Options.VIEW;
+    private String optionsPage = Options.CHARACTERS;
+    /** 1.0.1 (item 82): the LIST option whose entries are open (its key), or none. */
+    private String listOpen = "";
     private Config config;
     private String note = "";
     private String version;
@@ -117,6 +119,9 @@ public final class LauncherActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         config = new Config(this);
+        if (config.recovered) {  // 1.0.1 (item 59 E)
+            note = "The options file was cut short (the headset's power?): the options as they were last kept are back.";
+        }
         version = Updater.version(this);
         if (state == null && getIntent() != null && getIntent().getBooleanExtra(DATA_NOT_READY, false)) {
             playProblem = "The game's data has to be made ready first. Press Play in VR.";
@@ -158,6 +163,7 @@ public final class LauncherActivity extends Activity {
         filesReady = null;
         showTab(tab);
         lookForCrash();
+        openSaves(false);  // 1.0.1 items 46 + 24: the save slots set up, the automatic copy, an earlier install's copy
     }
 
     // ---- The crash report: looked for on a background thread each time the launcher comes up
@@ -169,10 +175,19 @@ public final class LauncherActivity extends Activity {
         final android.content.Context app = getApplicationContext();
         Thread t = new Thread(() -> {
             boolean found = CrashReport.collect(app);
+            String logs = null;
             try {
-                LogExport.auto(app);  // the logs in Download/TASM2 Quest VR when they changed (option)
-            } catch (Throwable ignored) {
-                // the Logs page's buttons still save them
+                logs = LogExport.auto(app, true, true);  // the logs in Download/TASM2 Quest VR when they changed (option)
+            } catch (Throwable e) {
+                logs = "FAILED: " + LogCopies.why(e);  // the Logs page's buttons still save them
+            }
+            if (logs != null && logs.contains("FAILED")) {  // 1.0.1 (item 47): never silent: said, and on the Logs page
+                final String said = logs;
+                handler.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    Toast.makeText(getApplicationContext(), "The logs: " + said, Toast.LENGTH_LONG).show();
+                    if (tab == LOGS) showTab(LOGS);
+                });
             }
             crashCheck.set(false);
             if (found) {
@@ -404,7 +419,7 @@ public final class LauncherActivity extends Activity {
         based.setPadding(0, dp(6), 0, 0);
         titles.addView(based);
         head.addView(titles);
-        TextView chip = text("v" + version, 14, INK, true);
+        TextView chip = text("v" + Updater.shown(version), 14, INK, true);
         chip.setBackground(plate(0x33ffffff, 0x66ffffff, 20));
         chip.setPadding(dp(14), dp(5), dp(14), dp(5));
         FrameLayout.LayoutParams chipAt = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -499,6 +514,9 @@ public final class LauncherActivity extends Activity {
             scroll.scrollTo(0, 0);
         }
         tab = index;
+        if (index != PLAY) {
+            choosing = playOnceChosen = false;
+        }
         if (index == LOGS) {
             CrashReport.dismiss(this);  // looked at: the banner and the rail's dot go
         }
@@ -514,6 +532,52 @@ public final class LauncherActivity extends Activity {
             case LOGS: showLogs(); break;
             default: showAbout(); break;
         }
+    }
+
+    // ---- 1.0.1 (item 62): whom to play: asked once, at the first Play; later by the button on the Play page
+    private boolean choosing, playOnceChosen;
+
+    private android.content.SharedPreferences launcherNotes() {
+        return getSharedPreferences("tasm2vr_launcher", MODE_PRIVATE);
+    }
+
+    /** The chooser instead of the game, the first time (never when this build has nobody to choose from). */
+    private boolean askCharacterFirst() {
+        if (launcherNotes().getBoolean("character_chosen", false) || Tables.of(this, Options.CHARACTER.table).isEmpty()) {
+            return false;
+        }
+        choosing = playOnceChosen = true;
+        tab = -1;  // (from its top)
+        showTab(PLAY);
+        return true;
+    }
+
+    private void showChooser() {
+        LinearLayout c = card(PANEL, EDGE_HI);
+        c.addView(text("Choose your character", 24, INK, true));
+        c.addView(body("You are this character in the game: your body, your hands and what everybody sees. Change it any time here "
+            + "or in the headset's VR menu, under Characters and suits."));
+        addEntries(c, Options.CHARACTER, () -> {
+            boolean play = playOnceChosen;
+            launcherNotes().edit().putBoolean("character_chosen", true).apply();
+            leaveChooser();
+            if (play) play();
+        });
+        LinearLayout back = row();
+        back.setPadding(0, dp(14), 0, 0);
+        addWeighted(back, button("Back", v -> leaveChooser()), 1);
+        c.addView(back);
+        page.addView(c);
+    }
+
+    private void leaveChooser() {
+        choosing = playOnceChosen = false;
+        tab = -1;
+        showTab(PLAY);
+    }
+
+    private String characterLine() {
+        return listName(Options.CHARACTER) + (config.get(Options.OUTFIT).isEmpty() ? "" : ", " + listName(Options.OUTFIT));
     }
 
     // ---- Play
@@ -553,6 +617,10 @@ public final class LauncherActivity extends Activity {
     }
 
     private void showPlay() {
+        if (choosing) {
+            showChooser();
+            return;
+        }
         String crash = CrashReport.pending(this);
         if (crash != null) {
             LinearLayout banner = card(0xff2b0d15, RED);
@@ -603,9 +671,19 @@ public final class LauncherActivity extends Activity {
         playAt.topMargin = dp(14);
         playAt.bottomMargin = dp(8);
         hero.addView(play, playAt);
+        if (!Tables.of(this, Options.CHARACTER.table).isEmpty()) {
+            hero.addView(button(characterLine() + "   \u00b7   Change character", v -> {
+                choosing = true;
+                playOnceChosen = false;
+                tab = -1;
+                showTab(PLAY);
+            }));
+        }
         hero.addView(text("Put the headset on: the game opens around you. Before play its menus are on a big screen: "
             + "point with either controller and pull the trigger.", 13, FAINT, false));
         page.addView(hero);
+        LinearLayout earlier = earlierCard();  // 1.0.1 (item 59 E): a new install, an earlier one's saves
+        if (earlier != null) page.addView(earlier);
 
         LinearLayout quick = card();
         quick.addView(title("Quick choices"));
@@ -623,7 +701,7 @@ public final class LauncherActivity extends Activity {
         tiles.setGravity(Gravity.TOP);
         String[][] how = {
             {"Swing", "Hand open, pull a trigger: a web flies where you point. Pull that hand toward you to swing, let go to fly."},
-            {"Fight", "Grip to make a fist and punch. Pull a trigger with an open hand to web them. Lean or duck to dodge."},
+            {"Fight", "Grip to make a fist and punch. Pull a trigger with an open hand to web them. Either one starts the fight, too. Lean or duck to dodge."},
             {"Phone", "Reach behind your hip and hold the grip: the phone comes out. Tap it with your other hand."},
         };
         for (String[] t : how) {
@@ -656,12 +734,125 @@ public final class LauncherActivity extends Activity {
         return info.time <= 0 ? "Empty" : java.text.DateFormat.getDateTimeInstance().format(new java.util.Date(info.time));
     }
 
+    /** 1.0.1 items 46 + 24: what the launcher found when it last opened (the slots, the automatic copy, an earlier copy). */
+    private volatile SaveAuto.Opened opened;
+
+    private static String when(long time) {
+        return time <= 0 ? "no date" : java.text.DateFormat.getDateTimeInstance().format(new java.util.Date(time));
+    }
+
+    private static String holds(SaveSlots.Found f) {
+        return when(f.time) + ", " + f.files + " files" + (f.slots > 0 ? " in " + (f.slots + 1) + " slots" : "");
+    }
+
+    /** The slots, when they are set up (by openSaves, the game closed). */
+    private SaveSlots slotsHere() {
+        try {
+            SaveSlots s = SaveAuto.slots(this);
+            return s.active() > 0 ? s : null;
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    /**
+     * 1.0.1 item 24: on a new install, an earlier install's copy in Download. Item 59 E: until he has it back or says no (a
+     * first Play does not end it: what he played here then stays, in a slot of its own). Null: nothing to say.
+     */
+    private LinearLayout earlierCard() {
+        final boolean busy = starting || saving.get();
+        SaveAuto.Opened o = opened;
+        if (o == null || !o.looking) return null;
+        LinearLayout r = row();
+        r.setPadding(0, dp(10), 0, 0);
+        Button no = button("Start fresh", v -> declineOffer());
+        no.setEnabled(!busy);
+        if (o.offer != null) {
+            LinearLayout offer = card(0xff0d2b1c, GOOD);
+            offer.addView(text("Saves from an earlier install", 17, GOOD, true));
+            offer.addView(text("Found in " + LogExport.where() + ": " + holds(o.offer) + ". Put your progress and suits back?"
+                    + (o.fuller != null ? " An older copy holds more of the story: " + holds(o.fuller) + "." : "")
+                    + (o.played ? " What you played here stays, in its own slot." : ""), 14, INK, false));
+            Button yes = button(o.fuller != null ? "Restore the newest" : "Restore my saves",
+                    v -> putBack(SaveAuto.found(getApplicationContext())));
+            yes.setEnabled(!busy);
+            addWeighted(r, yes, 1);
+            if (o.fuller != null) {
+                Button more = button("Restore the fuller one", v -> putBack(SaveAuto.fuller(getApplicationContext())));
+                more.setEnabled(!busy);
+                addWeighted(r, more, 1);
+            }
+            addWeighted(r, no, 1);
+            offer.addView(r);
+            return offer;
+        }
+        LinearLayout ask = card();
+        ask.addView(text("Played before?", 17, INK, true));
+        ask.addView(text("A copy of your saves and suits may be in " + LogExport.where() + ", from an earlier install."
+                + (o.played ? " What you played here stays, in its own slot." : ""), 14, WARN, false));
+        Button find = button("Find my saves", v -> findSaves());
+        find.setEnabled(!busy);
+        addWeighted(r, find, 1);
+        addWeighted(r, no, 1);
+        ask.addView(r);
+        return ask;
+    }
+
+    /** An earlier install's copy back and in use, so Play goes on with it; what was played here keeps a slot of its own. */
+    private void putBack(File from) {
+        slotJob((x, now) -> {
+            int here = x.active();
+            boolean played = !x.fresh();
+            int n = x.restore(from, slot("restore-undo"), now);
+            if (x.active() != n) x.use(n, now);
+            return "Your saves are back: slot " + n + " is in use. Press Play."
+                    + (played ? " What you played here is slot " + here + "." : "");
+        }, false);
+    }
+
     private LinearLayout savesCard() {
         LinearLayout panel = card();
         panel.addView(title("Game saves"));
-        panel.addView(text("Quit the game first. Back up keeps a copy on this headset (removed if you uninstall). Copy to Downloads "
-                + "keeps your saves and suits in " + LogExport.where() + ", which stays after an uninstall: Restore from Downloads "
-                + "puts them back after a fresh install.", 14, MUTED, false));
+        final boolean busy = starting || saving.get();
+        SaveAuto.Opened o = opened;
+        // 1.0.1 item 46: the save slots (the one in use is the game's own files)
+        panel.addView(text("Save slots: each holds its own story, suits and progress. Play starts the game in that slot. Every "
+                + "slot is also copied to " + LogExport.where() + " by itself, so it stays after an uninstall.", 14, MUTED, false));
+        SaveSlots slots = slotsHere();
+        for (final SaveSlots.Slot s : slots == null ? new ArrayList<SaveSlots.Slot>() : slots.list()) {
+            LinearLayout r = row();
+            r.setPadding(0, dp(8), 0, 0);
+            String what = s.files == 0 ? "New: no saves yet" : when(s.time) + ", " + s.files + " files";
+            addWeighted(r, text("Slot " + s.n + (s.active ? "  (in use)" : "") + "\n" + what, 14, s.active ? INK : MUTED,
+                    s.active), 2);
+            Button play = button("Play", v -> playSlot(s.n));
+            Button copy = button("Copy", v -> slotJob((x, now) -> "Slot " + s.n + " copied to slot " + x.copy(s.n, now) + ".",
+                    false));
+            Button delete = button("Delete", v -> askDelete(s));
+            play.setEnabled(!busy);
+            copy.setEnabled(!busy);
+            delete.setEnabled(!busy && !s.active);
+            addWeighted(r, play, 1);
+            addWeighted(r, copy, 1);
+            addWeighted(r, delete, 1);
+            panel.addView(r);
+        }
+        LinearLayout more = row();
+        more.setPadding(0, dp(8), 0, dp(6));
+        Button make = button("New slot", v -> slotJob((x, now) -> "Made slot " + x.make() + ": its Play starts a new story.",
+                false));
+        make.setEnabled(!busy && slots != null);
+        addWeighted(more, make, 1);
+        panel.addView(more);
+        if (o != null && o.problem != null) panel.addView(text("The save slots: " + o.problem, 14, RED_LIGHT, false));
+        if (o != null && o.copied != null) {
+            panel.addView(text("Automatic copy: " + o.copied, 13, o.copied.contains("FAILED") ? RED_LIGHT : FAINT, false));
+        }
+        panel.addView(text("Quit the game first. Back up keeps a copy of the slot in use on this headset (removed if you "
+                + "uninstall). Copy to Downloads keeps every slot in " + LogExport.where() + ", which stays after an uninstall: "
+                + "Restore from Downloads puts a copy back (as new slots when you have progress here: nothing is replaced). "
+                + "It also takes a saved game that TASM2 Revived exported on a phone (its Settings, Export).",
+                14, MUTED, false));
         panel.addView(text("Backup   " + slotLabel(slot("manual")) + "     Before restore   " + slotLabel(previousSaves()),
                 14, FAINT, false));
         LinearLayout actions = row();
@@ -709,10 +900,11 @@ public final class LauncherActivity extends Activity {
                 long now = System.currentTimeMillis();
                 File previous = previousSaves();
                 File undo = previous.equals(slot("before-a")) ? slot("before-b") : slot("before-a");
-                int n = action == 0 ? SaveBackup.backup(roots, source, now) : action == 3 ? exportSaves(roots, now)
+                final String[] copied = {null};
+                int n = action == 0 ? SaveBackup.backup(roots, source, now) : action == 3 ? exportSaves(roots, now, copied)
                         : SaveBackup.restore(roots, source, undo, Math.max(now, SaveBackup.info(previous).time + 1));
-                result = n == 0 ? "No saves found. Backup unchanged." : action == 3 ? "Copied " + n + " files to "
-                        + LogExport.where() + ". They stay after an uninstall." : (action == 0 ? "Backed up " : "Restored ") + n + " files.";
+                result = n == 0 ? "No saves found. Backup unchanged." : action == 3 ? copied[0]
+                        : (action == 0 ? "Backed up " : "Restored ") + n + " files.";
             } catch (IOException | RuntimeException error) {
                 result = "Save operation failed. " + error.getMessage();
             }
@@ -727,25 +919,194 @@ public final class LauncherActivity extends Activity {
 
     /** The four folders the game keeps saves in (SaveBackup.Root names). */
     private List<SaveBackup.Root> saveRoots() throws IOException {
-        File inside = getFilesDir(), outside = getExternalFilesDir(null);
-        if (outside == null || !outside.isDirectory()) throw new IOException("Save storage unavailable");
-        return java.util.Arrays.asList(
-                new SaveBackup.Root("internal", inside), new SaveBackup.Root("external", outside),
-                new SaveBackup.Root("internal-fresh", new File(inside, "freshsave")),
-                new SaveBackup.Root("external-fresh", new File(outside, "freshsave")));
+        return SaveAuto.roots(this);
+    }
+
+    // ---- 1.0.1 items 46 + 24: the save slots and the copies that stay after an uninstall
+
+    private interface SlotJob {
+        String run(SaveSlots slots, long now) throws IOException;
+    }
+
+    private static final int ASK_FILES = 4066;
+
+    /**
+     * The launcher opened (or Find my saves): on its own thread, the game closed and save.guard held: the slots set up
+     * (the first time: a backup, then his progress = slot 1), the automatic copy, and on a fresh install with the storage
+     * permission the newest earlier copy in Download read and checked (`ask`: none found = the file picker).
+     */
+    private void openSaves(final boolean ask) {
+        if (starting || !saving.compareAndSet(false, true)) {
+            if (ask && !starting) handler.postDelayed(() -> openSaves(true), 300);
+            return;
+        }
+        final android.content.Context app = getApplicationContext();
+        final boolean look = canReadDownload();
+        new Thread(() -> {
+            SaveAuto.Opened o = null;
+            try (RandomAccessFile guard = new RandomAccessFile(new File(getFilesDir(), "save.guard"), "rw");
+                 java.nio.channels.FileLock lock = guard.getChannel().tryLock()) {
+                if (lock != null && gamePid(true) == 0) o = SaveAuto.openLauncher(app, look);
+            } catch (IOException | RuntimeException e) {
+                o = new SaveAuto.Opened();
+                o.problem = LogCopies.why(e);
+            }
+            saving.set(false);
+            final SaveAuto.Opened got = o;
+            handler.post(() -> {
+                if (got != null) opened = got;
+                if (isFinishing() || isDestroyed()) return;
+                if (ask && got == null) {
+                    Toast.makeText(app, "Quit the game completely and try again.", Toast.LENGTH_LONG).show();
+                } else if (ask && got.offer == null) {
+                    Toast.makeText(app, (look ? "No copy of your saves found in " + LogExport.where() + "."
+                            : "No access to the headset's files.") + " Pick the copy yourself.", Toast.LENGTH_LONG).show();
+                    pickSaves();
+                }
+                if (tab == PLAY) showTab(PLAY);
+            });
+        }, "vr-saves-open").start();
+    }
+
+    private boolean canReadDownload() {
+        return android.os.Build.VERSION.SDK_INT < 23
+                || checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE) == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
+
+    /** Find my saves: Android's question for the headset's files first (an earlier install's copies are not this one's). */
+    private void findSaves() {
+        if (canReadDownload()) {
+            openSaves(true);
+            return;
+        }
+        try {
+            requestPermissions(new String[] {android.Manifest.permission.READ_EXTERNAL_STORAGE}, ASK_FILES);
+        } catch (RuntimeException e) {
+            pickSaves();
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request == ASK_FILES) {
+            openSaves(true);
+        } else if (request == 4065 && canReadDownload()) {
+            openSaves(false);  // the music question's yes opens Download too: an earlier install's copy is looked for
+        }
+    }
+
+    private void declineOffer() {
+        try {
+            SaveSlots s = SaveAuto.slots(this);
+            SaveSlots.write(new File(s.dir, SaveSlots.DECLINED), String.valueOf(System.currentTimeMillis()));
+        } catch (IOException | RuntimeException ignored) {
+            // offered again next time
+        }
+        SaveAuto.Opened o = opened;
+        if (o != null) {
+            o.offer = o.fuller = null;
+            o.looking = false;
+        }
+        showTab(PLAY);
+    }
+
+    private String restored(SaveSlots slots, int n) {
+        return slots.active() == n ? "Your saves are back: slot " + n + " is in use. Press Play."
+                : "The copy is now slot " + n + ". Nothing here was replaced: press its Play to play it.";
+    }
+
+    /** Play from a slot: the slot in use plays at once; another is put in place first. */
+    private void playSlot(int n) {
+        SaveSlots s = slotsHere();
+        if (s != null && s.active() == n) {
+            play();
+            return;
+        }
+        slotJob((x, now) -> {
+            x.use(n, now);
+            return "Slot " + n + " is in use: the game starts in it.";
+        }, true);
+    }
+
+    private void askDelete(SaveSlots.Slot s) {
+        if (starting || saving.get() || s.active) return;
+        new android.app.AlertDialog.Builder(this).setTitle("Delete slot " + s.n)
+                .setMessage("Delete slot " + s.n + " (" + (s.files == 0 ? "no saves yet" : when(s.time) + ", " + s.files + " files")
+                        + ")? Its story, suits and progress are removed from this headset. The older automatic copies in "
+                        + LogExport.where() + " still hold it for a while.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Delete", (d, which) -> slotJob((x, now) -> {
+                    x.delete(s.n);
+                    return "Slot " + s.n + " deleted.";
+                }, false)).show();
+    }
+
+    /**
+     * A slot change on its own thread, the game closed (Play from another slot ends a game left open first, as Play
+     * does) and save.guard held; then the automatic copy, so Download holds the change too.
+     */
+    private void slotJob(SlotJob job, boolean thenPlay) {
+        if (starting || !saving.compareAndSet(false, true)) return;
+        showTab(PLAY);
+        final android.content.Context app = getApplicationContext();
+        final SaveAuto.Opened was = opened;
+        new Thread(() -> {
+            String result;
+            boolean done = false;
+            SaveAuto.Opened o = null;
+            try {
+                int pid = gamePid();
+                if (pid > 0 && thenPlay) {
+                    android.os.Process.killProcess(pid);  // the game runs once per process: as Play does
+                    for (long until = System.currentTimeMillis() + 3000; gamePid() > 0 && System.currentTimeMillis() < until; ) {
+                        Thread.sleep(100);
+                    }
+                    CrashReport.markSeen(app, System.currentTimeMillis());  // that kill is not a crash
+                }
+                try (RandomAccessFile guard = new RandomAccessFile(new File(getFilesDir(), "save.guard"), "rw");
+                     java.nio.channels.FileLock lock = guard.getChannel().tryLock()) {
+                    if (lock == null || gamePid(true) != 0) throw new IOException("Quit the game completely and try again.");
+                    SaveSlots slots = SaveAuto.slots(app);
+                    slots.setUp(SaveAuto.before(app), System.currentTimeMillis());
+                    result = job.run(slots, System.currentTimeMillis());
+                    done = true;
+                    o = SaveAuto.openLauncher(app, false);
+                    if (o.looking && was != null) {
+                        o.offer = was.offer;
+                        o.fuller = was.fuller;
+                    }
+                }
+            } catch (IOException | RuntimeException | InterruptedException error) {
+                result = "The save slots: " + LogCopies.why(error);
+            }
+            final String message = result;
+            final boolean ok = done;
+            final SaveAuto.Opened now = o;
+            saving.set(false);
+            handler.post(() -> {
+                if (now != null) opened = now;
+                Toast.makeText(app, message, Toast.LENGTH_LONG).show();
+                if (isFinishing() || isDestroyed()) return;
+                if (ok && thenPlay) {
+                    play();
+                } else if (tab == PLAY) {
+                    showTab(PLAY);
+                }
+            });
+        }, "vr-save-slots").start();
     }
 
     /** 1.0.0: the saves and suits as a new zip in Download/TASM2 Quest VR (shared storage: it stays after an uninstall). */
-    private int exportSaves(List<SaveBackup.Root> roots, long now) throws IOException {
-        File copy = slot("export");
-        int n = SaveBackup.backup(roots, copy, now);
+    private int exportSaves(List<SaveBackup.Root> roots, long now, String[] told) throws IOException {
+        java.io.ByteArrayOutputStream zip = new java.io.ByteArrayOutputStream();  // 1.0.1: every slot (SaveSlots.zipAll)
+        int n = new SaveSlots(roots, new File(getNoBackupFilesDir(), "slots")).zipAll(slot("export"), zip, now).files;
         if (n == 0) return 0;
-        java.io.ByteArrayOutputStream zip = new java.io.ByteArrayOutputStream();
-        SaveBackup.zip(roots, copy, zip);
         String name = "TASM2 Quest VR - saves " + new java.text.SimpleDateFormat("yyyy-MM-dd HH-mm-ss", java.util.Locale.ROOT)
                 .format(new java.util.Date(now)) + ".zip";
-        if (LogExport.saveData(this, name, "application/zip", zip.toByteArray()) == null)
-            throw new IOException("Could not write to " + LogExport.where());
+        LogCopies.Saved saved = LogExport.saveKept(this, LogCopies.SAVES, name, zip.toByteArray());  // 1.0.1: by id
+        if (saved.where == null) throw new IOException("Could not write to " + LogExport.where() + ": " + saved.failed);
+        told[0] = LogCopies.toldSaves(n, saved);  // (the app's own folder is no place that stays: said so)
         return n;
     }
 
@@ -757,6 +1118,10 @@ public final class LauncherActivity extends Activity {
         Intent open = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
                 .putExtra(Intent.EXTRA_MIME_TYPES, new String[] {"application/zip", "application/x-zip-compressed",
                     "application/octet-stream"});
+        if (android.os.Build.VERSION.SDK_INT >= 26) {  // 1.0.1: the picker opens where the copies are
+            open.putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI, android.provider.DocumentsContract.buildDocumentUri(
+                    "com.android.externalstorage.documents", "primary:" + Environment.DIRECTORY_DOWNLOADS + "/" + LogExport.FOLDER));
+        }
         try {
             startActivityForResult(open, PICK_SAVES);
         } catch (RuntimeException e) {
@@ -770,16 +1135,20 @@ public final class LauncherActivity extends Activity {
         final File into = slot("imported");
         new Thread(() -> {
             String problem = null;
-            SaveBackup.Info info = null;
+            SaveSlots.Found info = null;
+            boolean none = false;
             try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
                 if (in == null) throw new IOException("Cannot open the file.");
-                info = SaveBackup.unzip(saveRoots(), in, into);
+                info = SaveSlots.unzip(saveRoots(), in, into);  // 1.0.1: every slot of a copy (1.0.0's too)
+                SaveSlots here = slotsHere();
+                none = here != null && here.fresh();
             } catch (IOException | RuntimeException error) {
                 problem = error.getMessage();
             }
             saving.set(false);
             final String why = problem;
-            final SaveBackup.Info got = info;
+            final SaveSlots.Found got = info;
+            final boolean fresh = none;
             handler.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 if (got == null) {
@@ -787,20 +1156,46 @@ public final class LauncherActivity extends Activity {
                     return;
                 }
                 new android.app.AlertDialog.Builder(this).setTitle("Restore from Downloads")
-                        .setMessage("Replace all current progress and suits with the copy from " + slotLabel(into) + " ("
-                                + got.files + " files)? Current saves become the Undo restore copy.")
+                        .setMessage(fresh ? "Put back the saves and suits from " + holds(got) + "?"
+                                : "Add the copy from " + holds(got) + " as new slots? Nothing here is replaced: press Play on "
+                                + "the new slot to play it.")
                         .setNegativeButton("Cancel", null)
-                        .setPositiveButton("Restore", (d, which) -> runSaves(1, into)).show();
+                        .setPositiveButton("Restore", (d, which) -> slotJob((x, now) -> restored(x,
+                                x.restore(into, slot("restore-undo"), now)), false)).show();
             });
         }, "vr-save-read").start();
     }
 
+    private boolean playWaits;
+
+    /** 1.0.1 (item 59 E): Play pressed in the second the launcher looks at the saves (each time it opens) did nothing. */
+    private void playAfterSaves() {
+        handler.postDelayed(() -> {
+            if (isFinishing() || isDestroyed()) {
+                playWaits = false;
+            } else if (saving.get()) {
+                playAfterSaves();
+            } else if (playWaits) {
+                playWaits = false;
+                play();
+            }
+        }, 50);
+    }
+
     private void play() {
-        if (starting || saving.get()) {
+        if (starting || playWaits) {
             return;
         }
+        if (saving.get()) {
+            playWaits = true;
+            if (playButton != null) playButton.setText(startingLabel());
+            playAfterSaves();
+            return;
+        }
+        if (askCharacterFirst()) return;  // 1.0.1 (item 62)
         try {
             config.writeForGame();
+            GameProfile.apply(this, config.get(Options.GAME_PROFILE));  // 1.0.1 (item 49): before the game starts
         } catch (IOException e) {
             note = "The options could not be saved: " + e.getMessage();
             showTab(PLAY);
@@ -944,11 +1339,20 @@ public final class LauncherActivity extends Activity {
     // ---- Options
 
     private void showOptions() {
-        LinearLayout pages = row();
-        pages.setPadding(0, 0, 0, dp(12));
-        for (String name : Options.PAGES) {
+        // 1.0.1 (item 70): the pages of the one table (Pages.java), as the headset's menu has them: two rows when many
+        List<Pages.Page> all = Pages.shown(false);
+        int perRow = all.size() > 9 ? (all.size() + 1) / 2 : all.size();
+        LinearLayout pages = null;
+        for (int i = 0; i < all.size(); i++) {
+            final String name = all.get(i).name;
+            if (i % perRow == 0) {
+                pages = row();
+                pages.setPadding(0, 0, 0, dp(i + perRow < all.size() ? 6 : 12));
+                page.addView(pages);
+            }
             Button chip = segment(name, name.equals(optionsPage), v -> {
                 optionsPage = name;
+                listOpen = "";
                 scroll.scrollTo(0, 0);
                 showTab(OPTIONS);
             });
@@ -958,7 +1362,6 @@ public final class LauncherActivity extends Activity {
             // each as wide as its name needs (the same width for all put "Hands and haptics" on two lines)
             addWeighted(pages, chip, chip.getPaint().measureText(name) / getResources().getDisplayMetrics().density + 28);
         }
-        page.addView(pages);
 
         LinearLayout top = card();
         LinearLayout head = row();
@@ -984,12 +1387,272 @@ public final class LauncherActivity extends Activity {
         }
         page.addView(top);
 
-        for (Options.Option option : Options.ALL) {
-            if (option.page.equals(optionsPage)) {
-                LinearLayout c = card();
-                c.addView(optionRow(option, true));
-                page.addView(c);
+        if (optionsPage.equals(Options.MODS)) {
+            showMods();  // 1.0.1 (item 68)
+        }
+        for (Options.Option option : Pages.options(optionsPage)) {
+            LinearLayout c = card();
+            c.addView(optionRow(option, true));
+            if (option.kind == Options.Kind.LIST && option.key.equals(listOpen)) {
+                addEntries(c, option, () -> showTab(OPTIONS));
             }
+            page.addView(c);
+        }
+    }
+
+    /** 1.0.1 (item 82): a LIST option's entries under its row: the fixed ones, then the table's by their groups. */
+    private void addEntries(LinearLayout into, Options.Option option, Runnable then) {
+        String current = config.get(option), group = "";
+        List<Tables.Entry> entries = new ArrayList<>();
+        for (int i = 0; i < option.names.length; i++) {
+            entries.add(new Tables.Entry(option.values[i], option.names[i], "", "", ""));
+        }
+        entries.addAll(Tables.of(this, option.table));
+        final int perRow = 3;
+        LinearLayout line = null;
+        int at = 0;
+        for (Tables.Entry e : entries) {
+            if (!e.group.equals(group)) {
+                for (; line != null && at % perRow != 0; at++) {
+                    addWeighted(line, new View(this), 1);
+                }
+                group = e.group;
+                at = 0;
+                TextView head = text(group, 14, RED_LIGHT, true);
+                head.setPadding(0, dp(12), 0, 0);
+                into.addView(head);
+            }
+            if (at % perRow == 0) {
+                line = row();
+                line.setPadding(0, dp(6), 0, 0);
+                into.addView(line);
+            }
+            at++;
+            Button b = segment(e.name, e.key.equals(current), v -> {
+                try {
+                    config.set(option, e.key);
+                } catch (IOException x) {
+                    note = "Could not save: " + x.getMessage();
+                }
+                then.run();
+            });
+            android.graphics.Bitmap face = Tables.picture(this, option.table, e.key);
+            if (face != null) {  // his face over his name, and what he can do under it
+                android.graphics.drawable.BitmapDrawable d = new android.graphics.drawable.BitmapDrawable(getResources(), face);
+                d.setBounds(0, 0, dp(64), dp(64));
+                b.setCompoundDrawables(null, d, null, null);
+                b.setText(e.what.isEmpty() ? e.name : e.name + "\n" + e.what);
+            }
+            if (!e.not.isEmpty()) {
+                b.setEnabled(false);
+                b.setAlpha(0.5f);
+                b.setText(e.name + "\n" + e.not);
+            }
+            addWeighted(line, b, 1);
+        }
+        for (; line != null && at % perRow != 0; at++) {
+            addWeighted(line, new View(this), 1);
+        }
+    }
+
+    /** The name of what a LIST option has chosen (a key this version does not know: the first, the game's own). */
+    private String listName(Options.Option option) {
+        String v = config.get(option);
+        for (int i = 0; i < option.values.length; i++) {
+            if (option.values[i].equals(v)) {
+                return option.names[i];
+            }
+        }
+        Tables.Entry e = Tables.find(Tables.of(this, option.table), v);
+        return e != null ? e.name : option.names.length > 0 ? option.names[0] : v;
+    }
+
+    // ---- Mods (1.0.1, item 68; Mods.java makes them, vr/mods.h shows them)
+
+    private static final int PICK_MODS = 4071;
+    /** One at a time, whichever launcher window started it. */
+    private static final AtomicBoolean modding = new AtomicBoolean();
+    private static volatile String modLine = "", modNote = "";
+    private static volatile boolean modWarn, modStop;
+    private String modArmed;
+    private long modArmedAt;
+    private TextView modStatus;
+
+    private void showMods() {
+        final File dir = Mods.folder(getFilesDir());
+        LinearLayout add = card();
+        LinearLayout head = row();
+        LinearLayout words = new LinearLayout(this);
+        words.setOrientation(LinearLayout.VERTICAL);
+        words.addView(title("Your picture mods"));
+        words.addView(text("New looks for suits, people and the city, made by you or others. Pick a .zip (or one picture) from your "
+            + "files. Each picture in it is named as the game's picture it stands for, like mc_special_suit_3_d.png. Only pictures "
+            + "are taken from it, nothing in it is run, and your game files stay as they are. The highest mod in the list wins.", 13,
+            MUTED, false));
+        head.addView(words, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        if (modding.get()) {
+            head.addView(button("Stop", v -> modStop = true));
+        } else {
+            head.addView(button("Add a mod", v -> pickMods()));
+        }
+        add.addView(head);
+        modStatus = text(modding.get() ? modLine : modNote, 14, modWarn && !modding.get() ? RED_LIGHT : INK, false);
+        modStatus.setVisibility(modStatus.getText().length() > 0 ? View.VISIBLE : View.GONE);
+        add.addView(modStatus);
+        page.addView(add);
+
+        List<Mods.Mod> mods = Mods.list(dir);
+        for (int i = 0; i < mods.size(); i++) {
+            final Mods.Mod m = mods.get(i);
+            LinearLayout c = card();
+            c.addView(optionRow(Mods.option(m), true));
+            if (!modding.get()) {
+                LinearLayout line = row();
+                line.setPadding(0, dp(8), 0, 0);
+                addWeighted(line, modButton("Move up", i > 0, () -> Mods.move(dir, m.key, -1)), 1);
+                addWeighted(line, modButton("Move down", i + 1 < mods.size(), () -> Mods.move(dir, m.key, 1)), 1);
+                final boolean armed = m.key.equals(modArmed) && android.os.SystemClock.uptimeMillis() - modArmedAt < REMOVE_MS;
+                addWeighted(line, button(armed ? "Press again to remove" : "Remove", v -> {
+                    if (m.key.equals(modArmed) && android.os.SystemClock.uptimeMillis() - modArmedAt < REMOVE_MS) {
+                        modArmed = null;
+                        try {
+                            Mods.remove(dir, m.key);
+                            config.set(Mods.option(m), "1");  // (added again later: on)
+                            say("\"" + m.name + "\" is removed. The game's own pictures are back from the next start.", false);
+                        } catch (IOException e) {
+                            say("Could not remove it: " + e.getMessage(), true);
+                        }
+                    } else {
+                        modArmed = m.key;
+                        modArmedAt = android.os.SystemClock.uptimeMillis();
+                    }
+                    showTab(OPTIONS);
+                }), 1);
+                c.addView(line);
+            }
+            page.addView(c);
+        }
+    }
+
+    private static void say(String text, boolean warn) {
+        modNote = text;
+        modWarn = warn;
+    }
+
+    private interface ModJob {
+        void run() throws IOException;
+    }
+
+    private Button modButton(String label, boolean can, ModJob job) {
+        Button b = button(label, v -> {
+            try {
+                job.run();
+                say("", false);
+            } catch (IOException e) {
+                say("Could not save: " + e.getMessage(), true);
+            }
+            showTab(OPTIONS);
+        });
+        b.setEnabled(can);
+        b.setAlpha(can ? 1f : 0.4f);
+        return b;
+    }
+
+    private void pickMods() {
+        if (modding.get()) {
+            return;
+        }
+        Intent open = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+            .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        try {
+            startActivityForResult(open, PICK_MODS);
+        } catch (RuntimeException e) {
+            say("This headset has no file picker to open.", true);
+            showTab(OPTIONS);
+        }
+    }
+
+    /** What he picked, one after another off the main thread (the launcher may close meanwhile: Play). */
+    private void addMods(final List<Uri> uris, final boolean persistable) {
+        if (!modding.compareAndSet(false, true)) {
+            return;
+        }
+        final android.content.Context app = getApplicationContext();
+        final File dir = Mods.folder(app.getFilesDir());
+        modStop = false;
+        modLine = "Reading\u2026";
+        say("", false);
+        showTab(OPTIONS);
+        Thread t = new Thread(() -> {
+            StringBuilder told = new StringBuilder();
+            boolean bad = false;
+            for (int i = 0; i < uris.size() && !modStop; i++) {
+                Uri uri = uris.get(i);
+                String name = uri.getLastPathSegment();
+                boolean held = false;
+                try {
+                    if (persistable) {
+                        app.getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        held = true;
+                    }
+                } catch (RuntimeException e) {
+                    // (some pickers give none: the launcher's own is enough while it is open)
+                }
+                try (android.database.Cursor c = app.getContentResolver().query(uri,
+                        new String[] {android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                    if (c != null && c.moveToFirst() && c.getString(0) != null) {
+                        name = c.getString(0);
+                    }
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "launcher: mods: a picked file's name: " + e);
+                }
+                final String shown = name == null ? "mod" : name;
+                try (java.io.InputStream in = app.getContentResolver().openInputStream(uri)) {
+                    if (in == null) {
+                        throw new IOException("it cannot be opened");
+                    }
+                    Mods.Added a = Mods.add(in, shown, dir, new Mods.Names(Tables.text(app, "pictures.txt")), new ModPictures(),
+                        MusicImport.Space.DISK, (done, of, file) -> {
+                            if (modStop) {
+                                throw new IOException("stopped");
+                            }
+                            modLine = shown + ": picture " + (done + 1) + " of " + of + " (" + file + ")";
+                            handler.post(this::modProgress);
+                        });
+                    new Config(app).set(Mods.option(a.mod), "1");  // (one switched off before and added again: on)
+                    told.append(told.length() > 0 ? "\n" : "").append(a.said());
+                    Log.i(TAG, "launcher: 1.0.1 mods: " + a.said());
+                } catch (IOException | RuntimeException | OutOfMemoryError e) {
+                    bad = true;
+                    told.append(told.length() > 0 ? "\n" : "").append(shown).append(" was not added: ").append(e.getMessage()).append('.');
+                    Log.w(TAG, "launcher: 1.0.1 mods: " + shown + " not added: " + e);
+                } finally {
+                    if (held) {
+                        try {
+                            app.getContentResolver().releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        } catch (RuntimeException e) {
+                            // (given back already)
+                        }
+                    }
+                }
+            }
+            say(told.toString() + (told.length() > 0 && !bad ? " Press Play to see it." : ""), bad);
+            modding.set(false);
+            handler.post(() -> {
+                if (!isFinishing() && !isDestroyed() && tab == OPTIONS && optionsPage.equals(Options.MODS)) {
+                    config.reload();
+                    showTab(OPTIONS);
+                }
+            });
+        }, "vr-mods");
+        t.setPriority(Thread.NORM_PRIORITY - 1);
+        t.start();
+    }
+
+    private void modProgress() {
+        if (modding.get() && modStatus != null && tab == OPTIONS && optionsPage.equals(Options.MODS)) {
+            modStatus.setVisibility(View.VISIBLE);
+            modStatus.setText(modLine);
         }
     }
 
@@ -1050,6 +1713,13 @@ public final class LauncherActivity extends Activity {
                 } catch (IOException e) {
                     note = "Could not save: " + e.getMessage();
                 }
+                showTab(back);
+            }), 1);
+        } else if (option.kind == Options.Kind.LIST) {
+            width = 320;
+            boolean open = option.key.equals(listOpen);
+            addWeighted(control, button(listName(option) + (open ? "   \u25b4" : "   \u25be"), v -> {
+                listOpen = open ? "" : option.key;
                 showTab(back);
             }), 1);
         } else {
@@ -1296,7 +1966,7 @@ public final class LauncherActivity extends Activity {
             if (result == RESULT_OK && data != null && data.getData() != null) readSaveCopy(data.getData());
             return;
         }
-        if (request != PICK_SONGS) {
+        if (request != PICK_SONGS && request != PICK_MODS) {
             return;
         }
         List<Uri> picked = new ArrayList<>();
@@ -1314,6 +1984,10 @@ public final class LauncherActivity extends Activity {
         }
         if (picked.isEmpty()) {
             return;  // nothing chosen: nothing changes
+        }
+        if (request == PICK_MODS) {
+            addMods(picked, (data.getFlags() & Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) != 0);
+            return;
         }
         importSongs(picked, (data.getFlags() & Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) != 0);
     }
@@ -1644,8 +2318,8 @@ public final class LauncherActivity extends Activity {
     static String welcomeText() {
         return "The Amazing Spider-Man 2 in VR. Press Play and put the headset on: the first start makes the game's "
             + "files ready, then the game opens around you.\n\nControls has every move, Options every setting (the defaults "
-            + "are the best for VR). Had saves before? Restore from Downloads on this page puts back a copy made with "
-            + "Copy to Downloads.";
+            + "are the best for VR). Had saves before? Find my saves on this page puts back the copy kept in Download "
+            + "(made by itself since 1.0.1), or pick one with Restore from Downloads.";
     }
 
     // ---- Logs: the crash report first, then the VR log
@@ -1662,8 +2336,16 @@ public final class LauncherActivity extends Activity {
             + ("1".equals(config.get(Options.LOGS_TO_DOWNLOADS)) ? " The launcher also copies it there by itself "
                 + "(Options, Support)." : ""), 12, MUTED, false));
         saveRow.addView(saveWords, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        saveRow.addView(button("Save to Downloads", v -> saveInBackground(LogExport::saveAll)));
+        saveRow.addView(button("Save to Downloads", v -> saveInBackground(LogExport::saveAllSaid)));
         save.addView(saveRow);
+        String[] last = LogExport.lastNote(this);  // 1.0.1 (item 47): what the last copy did, or why it failed
+        if (last != null) {
+            boolean failed = "failed".equals(last[1]);
+            String when = java.text.DateFormat.getDateTimeInstance().format(new java.util.Date(Long.parseLong(last[0])));
+            save.addView(gap(8));
+            save.addView(text((failed ? "The last copy FAILED (" : "Last copy (") + when + "): " + last[2], 12,
+                failed ? RED_LIGHT : FAINT, false));
+        }
         page.addView(save);
 
         File report = CrashReport.reportFile(this);
@@ -1682,8 +2364,10 @@ public final class LauncherActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
             saveAt.leftMargin = dp(8);
             final long reportTime = report.lastModified();
-            head.addView(button("Save to Downloads", v -> saveInBackground(c2 -> LogExport.saveCrash(c2, reportTime))),
-                saveAt);
+            head.addView(button("Save to Downloads", v -> saveInBackground(c2 -> {
+                LogCopies.Saved s = LogExport.saveCrash(c2, reportTime);
+                return s == null ? null : s.said();
+            })), saveAt);
             LinearLayout.LayoutParams deleteAt = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
             deleteAt.leftMargin = dp(8);
@@ -1738,7 +2422,7 @@ public final class LauncherActivity extends Activity {
         saveLogAt.leftMargin = dp(8);
         final File shown = log;
         actions.addView(button("Save to Downloads", v -> saveInBackground(c2 -> shown == null || !shown.isFile() ? null
-            : LogExport.save(c2, LOG_FILES[logRun], tail(shown, 4 << 20)))), saveLogAt);
+            : LogExport.saveLog(c2, shown, tail(shown, 4 << 20)))), saveLogAt);
         c.addView(actions);
         page.addView(c);
     }
@@ -1747,7 +2431,7 @@ public final class LauncherActivity extends Activity {
         String save(android.content.Context context);
     }
 
-    /** A save to Downloads off the main thread, then a note of where it went. */
+    /** A save to Downloads off the main thread, then a note of where it went (1.0.1: or why not, and where instead). */
     private void saveInBackground(Saver saver) {
         final android.content.Context app = getApplicationContext();
         new Thread(() -> {
@@ -1755,11 +2439,14 @@ public final class LauncherActivity extends Activity {
             try {
                 where = saver.save(app);
             } catch (Throwable e) {
-                where = null;
+                where = "FAILED: " + LogCopies.why(e);
+                LogExport.note(app, where);
             }
             final String done = where;
-            handler.post(() -> Toast.makeText(this, done != null ? "Saved: " + done
-                : "Could not save to Downloads (nothing to save, or no storage)", Toast.LENGTH_LONG).show());
+            handler.post(() -> {
+                Toast.makeText(this, LogCopies.told(done), Toast.LENGTH_LONG).show();
+                if (!isFinishing() && !isDestroyed() && tab == LOGS) showTab(LOGS);
+            });
         }, "vr-log-save").start();
     }
 
@@ -1824,7 +2511,7 @@ public final class LauncherActivity extends Activity {
 
     private void showAbout() {
         LinearLayout about = card();
-        about.addView(title("TASM2 Quest VR " + version));
+        about.addView(title("TASM2 Quest VR " + Updater.shown(version)));
         about.addView(body("The Amazing Spider-Man 2 (Gameloft, 2014) as a native Meta Quest VR game: the city in "
             + "stereo 3D around you, first person with your own hands, motion combat, web swinging from either hand, "
             + "the menus on a phone in your hand, vibration and comfort options. Everything the game needs is in "

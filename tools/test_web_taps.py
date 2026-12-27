@@ -48,7 +48,7 @@ def wiring():
             bad.append("game_events.cpp: " + what)
     for text, what in (
             ("in.fighting = fight_step(play_3d, now);", "the steady fight (FightLatch) is what the triggers go by"),
-            ("if (mev.web_tap[h]) combat_web_tap(h);", "the taps given to the game's step"),
+            ("if (mev.web_tap[h]) combat_web_tap(h, heard);", "the taps given to the game's step"),
             ("in.web_wait[h] = combat_web_waits(h);", "a waiting tap's hand keeps its line"),
             ("(asks_now.dialog && !player_fighting())", "a line of talk in a fight leaves the triggers alone"),
             ("g_web_balls_felt[h] += ev.web_balls[side];", "each ball felt in the hand it leaves"),

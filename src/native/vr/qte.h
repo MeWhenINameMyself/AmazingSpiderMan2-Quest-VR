@@ -34,6 +34,48 @@ constexpr int kQteSwipes = 0x12;  // ten, right and left in turn
 struct QteSeen {
     int swipe = 0;        // 0 none, kQteSwipe, kQteSwipes
     int side = kQteNone;  // the arrow's
+    bool over = false;    // 1.0.1 (item 60): answered or failed (+0x2e, +0x2f, +0x30), still shown
+    bool alone = true;    // ... the right stick is its alone (QteAlone); not: it is still answered, and the stick is his as well
+    std::uint32_t clock = 0;  // its own time so far (+0x40): the game adds each step's, slowed (0x5514f4, 0x555208): it moves while it lives
+};
+// 1.0.1 (item 60): what is read of an arrow in one word (QteAlone). Its 10 s are the game's slowed ones: Rhino's, at 20 %, 50 s of his.
+inline std::uint32_t arrow_seen(const QteSeen& s) { return (s.clock * 16777619u) ^ static_cast<std::uint32_t>(s.side + 1); }
+
+// 1.0.1 (item 60; a player at the first boss: "it doesn't wanna register the buttons or joysticks and at one point the webs
+// stopped working"): while a quick-time event is up his hands, triggers and sticks are its alone. The game leaves one shown (+0x2c)
+// after it is answered or failed until its last clip has played (0x553090), and for good where nothing steps the HUD on (a
+// fight lost and begun again, a scene cut in). So it has them alone only while it lives: `seen`, what is read of it (which
+// circle, its frame, its bars), changes; `limit` seconds without a change, or kQteOverKeeps after it is over, and his hands, webs,
+// blows and sticks are his again. It is still answered then (his trigger does both), and one that moves on has them again.
+constexpr double kQteOverKeeps = 0.8;
+constexpr double kQteStillTaps = 4.0;    // the circles (each 2.1 s, its clip's frames read), the tap-fast gauges
+constexpr double kQteStillBars = 12.0;   // the pull bars (5 s of the game's own clock), the shoot bar (its marker 2 s a way)
+constexpr double kQteStillArrow = 20.0;  // a swipe arrow whose clock stands (an enemy's blow's has none: up as long as the warning)
+class QteAlone {
+public:
+    bool step(int kind, std::uint32_t seen, bool over, double limit, double clock) {
+        // (its own seconds, of the frames that came: the Quest menu open for a minute or a long hitch is no widget standing still)
+        const double now = m_now += m_clock < 0 ? 0.0 : std::clamp(clock - m_clock, 0.0, 0.1);
+        m_clock = clock;
+        if (kind != m_kind || seen != m_seen) {
+            m_moved = now;
+            if (kind != m_kind || !over) m_over = -1;
+        }
+        m_kind = kind;
+        m_seen = seen;
+        if (over && m_over < 0) m_over = now;
+        if (!over) m_over = -1;
+        m_let = kind != 0 && ((over && now - m_over > kQteOverKeeps) || now - m_moved > limit);
+        return !m_let;
+    }
+    bool let_go() const { return m_let; }  // (up, and his hands are his own beside it)
+    bool over() const { return m_over >= 0; }
+
+private:
+    int m_kind = 0;
+    std::uint32_t m_seen = 0;
+    double m_moved = 0, m_over = -1, m_now = 0, m_clock = -1;
+    bool m_let = false;
 };
 
 constexpr float kSwipeStickOn = 0.60f;   // the stick past its dead zone: this far over is a push ...
@@ -90,15 +132,17 @@ public:
         SwipeOut out;
         int kind = in.seen.swipe == kQteSwipe || in.seen.swipe == kQteSwipes ? in.seen.swipe : 0;
         if (kind == 0) m_since = -1;
-        else if (m_since < 0) m_since = in.now;
+        else if (m_since < 0 || (in.seen.alone && m_let)) m_since = in.now;  // (1.0.1: one let go that lives again is a new one)
+        m_let = kind != 0 && !in.seen.alone;
         if (kind != 0 && in.now - m_since > kSwipeLongest) kind = 0;
         const double since = m_since;
+        const bool let = m_let;
         const int arrow = in.seen.side >= kQteDown && in.seen.side <= kQteLeft ? in.seen.side : kQteNone;
         out.counted = m_kind != 0 && (kind == 0 || (arrow != m_arrow && kind == kQteSwipes)) && in.now - m_pushed_at < kSwipeCounts;
         if (kind == 0) {
             const bool counted = out.counted;
             *this = SwipeQte{};
-            m_since = since;
+            m_since = since, m_let = let;
             out.counted = counted;
             return out;
         }
@@ -106,7 +150,7 @@ public:
         const float deflect = std::max(std::fabs(in.stick_x), std::fabs(in.stick_y));
         if (kind != m_kind) {  // it comes up: the game's stick at rest first, whatever was pushed until now
             *this = SwipeQte{};
-            m_since = since;
+            m_since = since, m_let = let;
             m_kind = kind;
             out.came = true;
             m_rest_until = in.now + kSwipeRest;
@@ -193,6 +237,7 @@ private:
     }
     int m_kind = 0, m_arrow = kQteNone;
     double m_since = -1;          // when the arrow came up (-1: none is)
+    bool m_let = false;           // ... let go last frame (QteAlone)
     int m_stick = kQteNone;       // the side the stick is pushed to
     bool m_stale = false;         // ... since before the arrow came up
     float m_travel[2] = {0, 0};   // each hand's sweep so far, metres
@@ -235,6 +280,7 @@ struct TapTarget {
     int frame = -1;          // its animation's frame now (-1: not readable)
     int open = 11, close = 56;  // its level2 (the good window opens) and level4 (the window ends: a fail from there)
     float x = -1;            // where it is on the interface's stage (0..1136; -1 not known): which hand may answer it
+    int bar = 0;             // (the pull bars: how full, 0..100)
 };
 
 struct TapSeen {
@@ -243,7 +289,23 @@ struct TapSeen {
     bool done = false;       // the game says it is answered (all of it)
     bool failed = false;     // ... or failed
     bool shoot_in = false;   // the shoot bar: its marker in the blue now
+    bool alone = true;       // 1.0.1 (item 60): his hands and triggers are its alone (QteAlone); not: his own as well
 };
+
+// 1.0.1 (item 60): all that is read of it in one word (QteAlone: whether it still moves), and how long it may stand still.
+inline std::uint32_t taps_seen(const TapSeen& s) {
+    std::uint32_t v = 2166136261u;
+    const auto add = [&](std::uint32_t x) { v = (v ^ x) * 16777619u; };
+    add((s.done ? 1u : 0u) | (s.failed ? 2u : 0u) | (s.shoot_in ? 4u : 0u));
+    for (const TapTarget& t : s.side) {
+        add((t.due ? 1u : 0u) | (t.busy ? 2u : 0u));
+        add(t.id);
+        add(static_cast<std::uint32_t>(t.frame));
+        add(static_cast<std::uint32_t>(t.bar));
+    }
+    return v;
+}
+inline double taps_still(int kind) { return kind == kTapPull || kind == kTapShoot ? kQteStillBars : kQteStillTaps; }
 
 constexpr float kTapStageMiddle = 568.0f;  // the interface's stage is 1136 wide
 constexpr float kTapMiddleBand = 100.0f;   // a circle this near the middle: either hand
@@ -309,6 +371,8 @@ public:
             for (int h = 0; h < 2; h++) m_trig_was[h] = in.hand[h].trigger > kTapTrigOff;  // (one held already: not a request)
             m_click_was = in.stick_click;
         }
+        if (in.seen.alone && m_let) m_since = in.now;  // (1.0.1: one let go that lives again is a new one)
+        m_let = kind != kTapNone && !in.seen.alone;
         if (kind == kTapNone || in.now - m_since > kTapLongest) {
             m_click_was = in.stick_click;
             return out;
@@ -494,6 +558,7 @@ private:
     }
     int m_kind = kTapNone;
     double m_since = -1;
+    bool m_let = false;  // (let go last frame: QteAlone)
     float m_jab[2] = {0, 0}, m_pull[2] = {0, 0};
     bool m_jab_wait[2] = {false, false}, m_pull_wait[2] = {false, false};
     bool m_trig_was[2] = {false, false};
@@ -513,5 +578,25 @@ private:
     bool m_a_on = false;
     double m_a_until = 0, m_a_rest = 0, m_a_at = -10;
 };
+
+// 1.0.1 (item 39): the game's tap-fast mash up now (a takedown's: the X_icon_TapFast clip it shows): one of its FINISHMOVETAP
+// widgets 12, 13, 14 of the HUD manager [0x134fa98] (made at 0x1ee5cc, 0x1ee59c, 0x1ee56c) shown (+0x2c). The very test the
+// game's X makes before it gives them its press (0x3b2fac: 12, else 13, else 14; their buttons +0x1b8, +0x194, +0x16c); each
+// press the widget sees adds 30 to its gauge +0x38 (0x55af68), 100 = done (0x55b388): 4 presses. `word` and `byte` read the
+// game's memory (0 where nothing is), `bias` the game's load bias for the manager's address. 0: none up, else its number
+// (`gauge`: how full it is).
+template <class Word, class Byte>
+inline int tap_fast_widget(Word&& word, Byte&& byte, std::uint32_t bias, int* gauge = nullptr) {
+    const std::uint32_t mgr = word(0x134fa98u + bias);
+    const std::uint32_t list = mgr != 0 ? word(mgr) : 0;
+    if (list == 0) return 0;
+    for (int i = 12; i <= 14; i++) {
+        const std::uint32_t w = word(list + 4u * static_cast<std::uint32_t>(i));
+        if (w == 0 || byte(w + 0x2cu) == 0) continue;
+        if (gauge != nullptr) *gauge = static_cast<int>(word(w + 0x38u));
+        return i;
+    }
+    return 0;
+}
 
 }  // namespace tvr

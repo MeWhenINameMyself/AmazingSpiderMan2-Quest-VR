@@ -30,14 +30,21 @@ inline int sharpening_now(bool offered, int level) { return offered && level > 0
 // the headset only where it makes the picture better (the picture's dots a degree against its screen's, the GPU's
 // load), none of it while the GPU is short: never a dropped frame for it (Meta: "no operation with no performance
 // overhead" where not needed). Without it: the sharpening alone, as 0.6.7. 0: nothing on the layer (the automatic bit
-// is never alone).
+// is never alone). TASM2 1.0.1 (item 54, option super_sampling "Headset smoothing"; clarity54 R4): `ss` (0 off, 1 normal,
+// 2 quality) the compositor's own super-sampling with the sharpening when the headset does not pick the filter itself
+// (the automatic filter drops filters while the GPU is busy: item 12): the eye picture minified to the panel smoothly
+// (a 3S's 2016 x 2112 on its 1832 x 1920 panel; the Quest 3's edges). The automatic path is exactly 0.6.8's.
 inline constexpr std::uint32_t kLayerNormalSuperSampling = 0x1, kLayerQualitySuperSampling = 0x2,
                                kLayerNormalSharpening = 0x4, kLayerQualitySharpening = 0x8, kLayerAutoFilter = 0x20;
-inline std::uint32_t eye_layer_flags(bool offered, bool auto_offered, int level, bool auto_on) {
+inline std::uint32_t eye_layer_flags(bool offered, bool auto_offered, int level, bool auto_on, int ss = 0) {
     if (!offered) return 0;
     const int sharp = sharpening_now(offered, level);
     std::uint32_t f = sharp == 2 ? kLayerQualitySharpening : sharp == 1 ? kLayerNormalSharpening : 0;
-    if (auto_offered && auto_on) f |= kLayerQualitySuperSampling | kLayerAutoFilter;
+    if (auto_offered && auto_on) {
+        f |= kLayerQualitySuperSampling | kLayerAutoFilter;
+    } else if (ss > 0) {
+        f |= ss >= 2 ? kLayerQualitySuperSampling : kLayerNormalSuperSampling;
+    }
     return f;
 }
 // The flags in words, for the log.
@@ -51,6 +58,25 @@ inline std::string layer_flag_words(std::uint32_t f) {
     if (s.empty()) return "nothing (no filter on the eyes' layer)";
     if (f & kLayerAutoFilter) s += ", each where it helps (the headset's automatic filter)";
     return s;
+}
+
+// TASM2 1.0.1 (item 54; vr/picture_log.h): the headset's own counters of one window as performance_report closed it (every
+// 10 s), for the "1.0.1 picture cost" line: the app's GPU a game frame (mean, p50, p90, most), the compositor's GPU, how
+// busy the GPU was, the CPU's frame, frames the compositor dropped, SpaceWarp's mode; fps and displays missed from the
+// window's frames (statistics; -1: not counted). `seq` counts the windows closed (0: none yet).
+struct PerfWindow {
+    long seq = 0;
+    double gpu_mean = -1, gpu_p50 = -1, gpu_p90 = -1, gpu_most = -1, comp_gpu = -1, busy = -1, cpu_mean = -1;
+    double dropped = -1, sw_mode = -1, fps = -1;
+    long missed = -1;
+};
+
+// TASM2 1.0.1 (item 54, option warp_detail): the motion images' size for the runtime's recommended one and the option's
+// scale (clamped to 1..2; even sizes): 420 x 440 at 1.5 is 630 x 660, at 2 840 x 880; 1: exactly the runtime's.
+inline void motion_image_size(int rec_w, int rec_h, float scale, int& w, int& h) {
+    const float k = scale >= 1.0f && scale <= 2.0f ? scale : scale > 2.0f ? 2.0f : 1.0f;
+    w = k > 1.01f ? static_cast<int>(static_cast<float>(rec_w) * k + 0.5f) & ~1 : rec_w;
+    h = k > 1.01f ? static_cast<int>(static_cast<float>(rec_h) * k + 0.5f) & ~1 : rec_h;
 }
 
 // The swapchains: one for each eye and the panel the 2D goes on; TASM2 0.6.1: the minimap on the wrist (kMinimapPixels
@@ -85,6 +111,11 @@ struct XrSettings {
     int sharpen = 0;
     // 0.6.8 (perf44): the headset picks the filter (XR_META_automatic_layer_filter, where offered): eye_layer_flags
     bool layer_filter = true;
+    // TASM2 1.0.1 (item 54): Headset smoothing, the compositor's super-sampling (0 off, 1 normal, 2 quality): eye_layer_flags
+    int super_sampling = 0;
+    // TASM2 1.0.1 (item 54, option warp_detail): Smoother frames' motion images at this many times the runtime's own size
+    // (1, 1.5, 2: finer motion round thin and moving things in the frames the headset makes); refused: the runtime's
+    float motion_scale = 1.0f;
 };
 
 // Smoother frames: an eye's motion and depth images to draw this frame (GL textures of the game's context).
@@ -143,6 +174,9 @@ struct PanelLayer {
     float curve = 0;
     // TASM2 0.6.10: no new picture this frame: the last one shown goes on (ignored when none was ever drawn)
     bool keep = false;
+    // TASM2 1.0.1: behind the eyes' pictures (over the backdrop alone), where those are see-through this frame: a loading's
+    // card the game's first picture fades in over (vr/load_card.h). Else over them, as ever
+    bool under_eyes = false;
 };
 
 // 0.6.9 (menus G, xr/stage.h): the calm lit place all round the game's 2D (a cube map layer under everything, drawn by
@@ -276,6 +310,13 @@ public:
     }
     // 0.6.8 (perf44): the flags the eyes' layer was given in the last frame (eye_layer_flags), for the log
     virtual std::uint32_t eye_layer_flags_given() const { return 0; }
+    // TASM2 1.0.1 (item 54): Headset smoothing from now on (0 off, 1 normal, 2 quality); false where the headset has none.
+    // Refused (a frame rejected with it): off for the run, said in the log (super_sampling_refused).
+    virtual bool set_super_sampling(int level) {
+        (void)level;
+        return false;
+    }
+    virtual bool super_sampling_refused() const { return false; }
 
     // Ends the frame begin_frame began. `eyes`: the eyes were drawn (with the FrameInfo's poses).
     // `eyes_kept`: the eyes' pictures are the last drawn, not this frame's: shown from the poses they were drawn
@@ -302,11 +343,26 @@ public:
 
     // SH3 LIST 51 (dynamic resolution): the displays missed since the start (frames that came too late for theirs), a
     // count that only grows; 0 where it cannot say.
+    // TASM2 1.0.1 (vr/still_picture.h): both eyes' images were handed to the headset once: finish_frame(eyes, eyes_kept) may
+    // show them again with none taken this frame. False after their images were made anew.
+    virtual bool eyes_handed_over() const { return false; }
     virtual long displays_missed() const { return 0; }
 
     // 0.1.3 (SH3 dynamic resolution): the last frame's work in seconds (from begin_frame's return to finish_frame,
     // the game and its drawing); 0 where it cannot say.
     virtual double last_work_seconds() const { return 0; }
+
+    // 1.0.1 (items 49, 50: dynamic foveation, vr/clarity.h fov_step): the graphics chip's own time on the game's last
+    // measured frame (ms, the headset's counter, [vr-perf]'s "GPU"); 0 where it cannot say. And the display periods
+    // that frame had (2 with smoother frames).
+    virtual double last_gpu_ms() const { return 0; }
+    virtual int frame_periods() const { return 1; }
+    // TASM2 1.0.1 (item 54): the counters of the last window closed (PerfWindow; seq 0: none), and the headset's side of
+    // the picture chain in words, once, for the "1.0.1 picture chain" line (refresh, motion images, levels, layer flags).
+    virtual PerfWindow perf_window() const { return {}; }
+    virtual std::string picture_chain_words() const { return {}; }
+    // TASM2 1.0.1 (item 54): SpaceWarp's motion images' size in use (0 x 0: none)
+    virtual void motion_size(int& w, int& h) const { w = h = 0; }
 
     // 0.6.1: the headset's own measures since the last call (XR_META_performance_metrics: the GPU's time on the game's
     // frames and the compositor's, how busy GPU and CPU were, frames the compositor dropped, motion to photon), as one
@@ -387,6 +443,8 @@ public:
 
     // The system ended the app's session for good: leave.
     virtual bool wants_exit() const = 0;
+    // TASM2 1.0.1 (item 59 E): why, where it is not the player's own leaving (a few words for the launcher), else "".
+    virtual const char* exit_why() const { return ""; }
 
     // 0.1.8 (LIST-0.1.8 item 4): while the headset has not shown the game for a while, a few words for the PC's window
     // title ("" while it shows it). Asked from the thread that calls begin_frame.

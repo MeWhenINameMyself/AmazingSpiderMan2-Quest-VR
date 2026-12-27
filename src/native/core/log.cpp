@@ -19,7 +19,9 @@ FILE* g_file = nullptr;
 std::string g_folder;
 std::string g_pending;  // lines logged before the folder was known
 long g_bytes = 0;
-constexpr long kMaxBytes = 24L << 20;  // a run's log stops growing past this
+// a run's log stops growing past this. 1.0.1 (item 59 E): was 24 MB, some three hours of play, and it stopped without a word:
+// what a long run ended with (a crash's part) was lost. The copies in Downloads keep the start and the end (LogCopies.java).
+constexpr long kMaxBytes = 64L << 20;
 
 void write_line(const char* line) {
     if (g_file != nullptr) {
@@ -29,6 +31,10 @@ void write_line(const char* line) {
             std::fputc('\n', g_file);
             std::fflush(g_file);
             g_bytes += static_cast<long>(n) + 1;
+            if (g_bytes >= kMaxBytes) {
+                std::fputs("(1.0.1 this log is full, 64 MB: nothing more is written to it in this run)\n", g_file);
+                std::fflush(g_file);
+            }
         }
     } else if (g_pending.size() < (1u << 20)) {
         g_pending += line;
@@ -49,6 +55,7 @@ static double log_start() {
     static const double start = now_seconds();
     return start;
 }
+double log_start_seconds() { return log_start(); }
 
 bool log_open(const char* folder) {
     std::lock_guard<std::mutex> lock(g_mutex);

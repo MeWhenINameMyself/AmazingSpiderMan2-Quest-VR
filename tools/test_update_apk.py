@@ -193,7 +193,15 @@ def main():
         lines = [x.split() for x in e[LIST][4].decode("utf8").splitlines() if not x.startswith("#")]
         ok(lines == [[n[7:], str(f[n][2]), "%08x" % zlib.crc32(f[n][4])] for n in
                      ("assets/obb/main.obb", PATCH, "assets/obb/hd_textures.pak")], "%s: %s is true" % (name, LIST))
-    ok(b"main.obb" in f[LIST][4] and max(u[n][2] for n in u if n != PATCH) < 150_000, "the update holds no big data")
+    roster = {"assets/vr/roster/" + p.name: p.read_bytes() for p in (ROOT / "assets/roster").iterdir() if p.is_file()}  # 1.0.1 (item 62): our own
+    ok(len(roster) > 70 and all(n in e and e[n][4] == roster[n] for n in roster for e in (f, u)) and
+       {n for e in (f, u) for n in e if re.fullmatch("assets/vr/roster/[^/]+", n)} == set(roster),
+       "both hold the characters' files (%d), as they are in assets/roster" % len(roster))
+    faces = {f"assets/vr/{d}/{q.name}": q.read_bytes() for d in ("roster/icons", "suit_icons") for q in (ROOT / "assets" / d).glob("*.png")}  # 1.0.1: the lists' small faces
+    ok(len(faces) > 45 and all(n in e and e[n][4] == faces[n] and e[n][0] == 0 for n in faces for e in (f, u)) and
+       {n for e in (f, u) for n in e if re.match("assets/vr/(roster/icons|suit_icons)/", n)} == set(faces),
+       "both hold the lists' small faces (%d), as they are, stored" % len(faces))
+    ok(b"main.obb" in f[LIST][4] and max(u[n][2] for n in u if n != PATCH and n not in roster) < 150_000, "the update holds no big data")
     cf, cu = signers(b, full), signers(b, update)
     ok(cf == cu and cf[0] == 0 and len(cf[2]) == 1 and {"v2", "v3"} <= set(cf[1]),  # (v1 is for Android before 7)
        "both signed alike with one certificate: %s" % (cf,))

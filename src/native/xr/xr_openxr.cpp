@@ -70,6 +70,8 @@
 #include <vector>
 
 #include "crosshair.h"
+#include "display_period.h"  // 1.0.1 (item 107): one display's time while the headset names two
+#include "fallbacks.h"      // 1.0.1 (item 25): the refresh rate a headset offers
 #include "gl/scene_size.h"  // 0.6.7: eye_image_size (the Resolution)
 #include "wrist.h"
 #include "notice.h"
@@ -272,13 +274,14 @@ public:
         m_fb_acquire = m_fb_acquire_most = 0.0;
         m_fb_acquire_w = m_fb_acquire_h = 0;
         if (!check(xrWaitFrame(m_session, &wait, &state), "xrWaitFrame")) {
-            return false;
+            return frame_refused();
         }
         m_fb_wait = now_seconds() - before;
         XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};
         if (!check(xrBeginFrame(m_session, &begin), "xrBeginFrame")) {
-            return false;
+            return frame_refused();
         }
+        m_refused_at = 0;
         m_fb_begin = now_seconds() - before - m_fb_wait;
         m_frame_begun = true;
         ++m_frame_serial;  // session 22: fill_chain writes a chain once a frame at most
@@ -287,8 +290,13 @@ public:
         // with smoother frames, finish_frame's m_frame_periods). SH3 0.1.4: the period is the display's own (its refresh
         // rate), as the Quest tells the app's halved period while smoother frames are on (Jak 0.1.6's Quest 3 logs);
         // that period times two counted no display missed below four periods, so dynamic resolution never stepped down.
-        const XrDuration display_period = m_refresh_rate > 1.0f ? static_cast<XrDuration>(1e9 / m_refresh_rate + 0.5)
-                                                                : state.predictedDisplayPeriod;
+        // 1.0.1 (item 107): and where no rate is known, the halved rate's doubled time is told by the number itself; a time
+        // that is neither one nor two of the known rate's: the headset is asked what it runs at now (once a second)
+        if (!rate_holds(m_refresh_rate, state.predictedDisplayPeriod) && before - m_rate_asked > 1.0) {
+            m_rate_asked = before;
+            ask_refresh();
+        }
+        const XrDuration display_period = one_display(m_refresh_rate, state.predictedDisplayPeriod);
         m_display_period_seconds = static_cast<double>(display_period) * 1e-9;
         const XrDuration step = display_period * m_frame_periods;
         if (m_last_display != 0 && display_period > 0
@@ -419,6 +427,12 @@ public:
         return m_auto_filter_extension;
     }
     std::uint32_t eye_layer_flags_given() const override { return m_layer_flags_given; }
+    // TASM2 1.0.1 (item 54): Headset smoothing, at once (read each frame by eye_layer_flags)
+    bool set_super_sampling(int level) override {
+        m_settings.super_sampling = std::clamp(level, 0, 2);
+        return m_sharpen_extension && !m_ss_refused;
+    }
+    bool super_sampling_refused() const override { return m_ss_refused; }
 
     bool motion_target(int eye, MotionTarget& out) override {
         if (!m_space_warp_ready || eye < 0 || eye > 1) {
@@ -448,9 +462,38 @@ public:
 
     bool makes_frames() const override { return m_space_warp_ready; }
 
-    float display_refresh() const override { return m_refresh_rate; }
+    float display_refresh() const override {  // (1.0.1 item 107: a rate nobody knows is told by the pictures' own time)
+        return m_refresh_rate > 1.0f ? m_refresh_rate
+               : m_display_period_seconds > 0.0 ? static_cast<float>(1.0 / m_display_period_seconds) : 0.0f;
+    }
     long displays_missed() const override { return m_missed_total; }
+    bool eyes_handed_over() const override {  // TASM2 1.0.1
+        return m_targets[kTargetLeftEye].released && m_targets[kTargetRightEye].released;
+    }
     double last_work_seconds() const override { return m_last_work; }
+    double last_gpu_ms() const override { return m_query_metric != nullptr ? m_metric_last[0] : 0.0; }  // 1.0.1
+    PerfWindow perf_window() const override { return m_window; }  // TASM2 1.0.1 (item 54)
+    void motion_size(int& w, int& h) const override {              // TASM2 1.0.1 (item 54)
+        w = m_space_warp_ready ? m_motion_width : 0;
+        h = m_space_warp_ready ? m_motion_height : 0;
+    }
+    // TASM2 1.0.1 (item 54): the headset's side of the picture chain, for the "1.0.1 picture chain" line
+    std::string picture_chain_words() const override {
+        char b[400];
+        std::snprintf(b, sizeof b, "display %.0f Hz (%d display periods a game frame); SpaceWarp's motion images %s; "
+                      "performance levels %s; the eyes' layer: settings %s, automatic filter %s; the counters %s",
+                      m_refresh_rate, m_frame_periods,
+                      m_space_warp_ready ? (std::to_string(m_motion_width) + "x" + std::to_string(m_motion_height) + " (the "
+                                            "runtime recommends " + std::to_string(m_motion_rec_w) + "x" +
+                                            std::to_string(m_motion_rec_h) + ")").c_str()
+                                         : "none (smoother frames not ready)",
+                      m_levels_words.c_str(), m_sharpen_extension ? (m_ss_refused ? "offered (super-sampling REFUSED)"
+                                                                                   : "offered") : "NOT offered",
+                      m_auto_filter_extension ? "offered" : "not offered",
+                      m_query_metric != nullptr ? "XR_META_performance_metrics" : "none (no GPU numbers)");
+        return b;
+    }
+    int frame_periods() const override { return m_frame_periods; }                                       // 1.0.1
 
     unsigned acquire_chain(Swapchain& chain) {
         if (!m_frame_begun || chain.handle == XR_NULL_HANDLE) {
@@ -509,8 +552,10 @@ public:
         const XrCompositionLayerBaseHeader* layers[20];
         uint32_t count = 0;
 
-        const bool have_eyes = eyes && m_views_valid && m_targets[kTargetLeftEye].acquired
-                               && m_targets[kTargetRightEye].acquired;
+        // (TASM2 1.0.1: pictures kept may also be the ones handed over before, none taken this frame: vr/still_picture.h)
+        const auto eye_there = [&](const Swapchain& chain) { return chain.acquired || (eyes_kept && chain.released); };
+        const bool have_eyes = eyes && m_views_valid && eye_there(m_targets[kTargetLeftEye])
+                               && eye_there(m_targets[kTargetRightEye]);
         // 0.6.9 (menus G, stage.h): the backdrop under everything, where it was asked for this frame and its cube is made
         upload_backdrop();
         if (m_backdrop.shown && m_cube_ready) {
@@ -547,6 +592,7 @@ public:
             m_motion_given = true;
         }
         m_warp_set = false;
+        const uint32_t eyes_at = count;  // TASM2 1.0.1 (PanelLayer::under_eyes)
         if (have_eyes) {
             for (int eye = 0; eye < 2; ++eye) {
                 const Swapchain& chain = m_targets[kTargetLeftEye + eye];
@@ -584,6 +630,7 @@ public:
             if (warped) {
                 ++m_warp_frames;
             }
+            m_warp_given = warped;  // TASM2 1.0.1 (item 54): for the live fallback of Smoother motion detail
             // (0.6.7: the option's level as it is this frame: the VR menu changes it at once, set_sharpen)
             // 0.6.8 (perf44): with the headset's automatic filter (where offered, option layer_filter) the sharpening
             // and the quality super-sampling, each only where it helps and never while the GPU is short; without it the
@@ -594,7 +641,10 @@ public:
                           kLayerNormalSuperSampling == XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SUPER_SAMPLING_BIT_FB &&
                           kLayerAutoFilter == XR_COMPOSITION_LAYER_SETTINGS_AUTO_LAYER_FILTER_BIT_META);
             m_layer_flags_given = eye_layer_flags(m_sharpen_extension, m_auto_filter_extension, m_settings.sharpen,
-                                                  m_settings.layer_filter);
+                                                  m_settings.layer_filter, m_ss_refused ? 0 : m_settings.super_sampling);
+            // TASM2 1.0.1 (item 54): this frame's eyes carry the Headset smoothing of our own (not the automatic filter's)
+            m_ss_given = (m_layer_flags_given & (kLayerNormalSuperSampling | kLayerQualitySuperSampling)) != 0 &&
+                         (m_layer_flags_given & kLayerAutoFilter) == 0;
             if (m_layer_flags_given != 0) {
                 // the headset sharpens the eyes' picture as it shows it
                 sharpen.layerFlags = m_layer_flags_given;
@@ -733,6 +783,7 @@ public:
             } else {
                 layers[count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
             }
+            if (panel.under_eyes && see_through) std::rotate(layers + eyes_at, layers + count - 1, layers + count);  // TASM2 1.0.1
             // 0.1.9 (LIST-0.1.9 item 25; a player on a Pimax Dream Air saw none of Jak 1's title menu or the VR menu,
             // which are on the HUD, and their log had no error from the runtime): where the HUD's layer is put, once a
             // session, so that a log tells whether it was sent and where
@@ -860,6 +911,28 @@ public:
             warn("[openxr] menu layers rejected, returning to the flat screen next frame");
         }
         frame_breakdown(end_from);
+        // TASM2 1.0.1 (item 54): a frame rejected while it carried the Headset smoothing: off for the run (never a black
+        // picture for it; the next frame goes without), said in the log
+        if (XR_FAILED(submitted) && m_ss_given && !m_ss_refused) {
+            m_ss_refused = true;
+            warn("[openxr] 1.0.1 picture: the headset refused the eyes' layer with its super-sampling (" +
+                 std::to_string(submitted) + "): Headset smoothing off for this run, the sharpening as before");
+        }
+        m_ss_given = false;
+        // TASM2 1.0.1 (item 54): a frame refused while it carried the bigger motion images (Smoother motion detail): the
+        // runtime's own size again from the next frame (never a run of black or frozen frames for it), said
+        if (XR_FAILED(submitted) && m_warp_given && m_motion_scaled) {
+            const int w = m_motion_width, h = m_motion_height;
+            destroy_motion_targets();
+            m_space_warp_ready = false;
+            m_motion_width = m_motion_rec_w;
+            m_motion_height = m_motion_rec_h;
+            m_settings.motion_scale = 1.0f;
+            warn("[openxr] 1.0.1 picture: the headset refused a frame with motion images of " + std::to_string(w) + " x " +
+                 std::to_string(h) + " (" + std::to_string(submitted) + "): Smoother motion detail back to the runtime's size");
+            create_space_warp_targets();
+        }
+        m_warp_given = false;
         sample_metrics();
     }
 
@@ -1103,6 +1176,7 @@ public:
     }
 
     bool wants_exit() const override { return m_exiting; }
+    const char* exit_why() const override { return m_exit_why; }
 
     void stop() override {
         if (m_cube_maker.joinable()) m_cube_maker.join();  // 0.6.9 (menus G): the backdrop's maker done first
@@ -1189,9 +1263,36 @@ private:
     void info(const std::string& text) const { m_log(kInfo, text.c_str()); }
     void warn(const std::string& text) const { m_log(kWarn, text.c_str()); }
 
+    // 1.0.1 (item 59 E): the runtime refused this frame. Not a hot loop, and not for ever: it gives no word when it is broken
+    // for good, and the player would sit before a black picture; after 5 s of nothing but refusals the game leaves, and the
+    // launcher says why.
+    bool frame_refused() {
+        const double now = now_seconds();
+        // (0.25 s at most from one refusal to the next: a pause or a sleep between two is no refusal)
+        m_refused_for = m_refused_at == 0 ? 0.0 : m_refused_for + std::min(now - m_refused_at, 0.25);
+        m_refused_at = now;
+        if (m_refused_for > 5.0 && !m_exiting) {
+            m_exiting = true;
+            m_exit_why = "the headset refused every picture of the game for 5 seconds";
+            m_log(kError, "[openxr] 1.0.1 every frame refused for 5 s: the game leaves");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return false;
+    }
+
     bool check(XrResult result, const char* what) {
         if (XR_SUCCEEDED(result)) {
             return true;
+        }
+        // 1.0.1 (item 59 E): the session or the instance is gone for good, whichever call says so (the event need not come)
+        if ((result == XR_ERROR_SESSION_LOST || result == XR_ERROR_INSTANCE_LOST) && !m_exiting) {
+            m_running = false;
+            m_exiting = true;
+            m_exit_why = "the headset ended the game's session (its OpenXR runtime stopped or was started again)";
+            m_log(kError, "[openxr] 1.0.1 the session is lost: the game leaves");
+        }
+        if (m_refused_at != 0 && ++m_refused_lines > 20) {  // (one failure said 20 times is enough)
+            return false;
         }
         char name[XR_MAX_RESULT_STRING_SIZE] = "unknown";
 #if defined(_WIN32)
@@ -1670,6 +1771,8 @@ private:
             if (m_space_warp_extension) {
                 m_motion_width = static_cast<int>(warp.recommendedMotionVectorImageRectWidth);
                 m_motion_height = static_cast<int>(warp.recommendedMotionVectorImageRectHeight);
+                m_motion_rec_w = m_motion_width;  // TASM2 1.0.1 (item 54): kept for the picture chain's line
+                m_motion_rec_h = m_motion_height;
             }
         }
         return true;
@@ -1907,6 +2010,39 @@ private:
         }
         std::string why;
         bool made = true;
+        // TASM2 1.0.1 (item 54, option warp_detail): finer motion images (the runtime's size x 1.5 or 2, even), the
+        // runtime's own where the bigger ones cannot be made (said)
+        const float k = std::clamp(m_settings.motion_scale, 1.0f, 2.0f);
+        m_motion_scaled = false;
+        if (k > 1.01f && m_motion_rec_w >= 16 && m_motion_rec_h >= 16) {
+            int w = 0, h = 0;
+            motion_image_size(m_motion_rec_w, m_motion_rec_h, k, w, h);
+            for (int eye = 0; eye < 2 && made; ++eye) {
+                made = create_target(m_motion[eye], w, h, why, kMotionFormat,
+                                     XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT)
+                       && create_target(m_motion_depth[eye], w, h, why, kMotionDepthFormat,
+                                        XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT);
+            }
+            if (made) {
+                m_motion_width = w;
+                m_motion_height = h;
+                m_motion_scaled = true;
+                m_space_warp_ready = true;
+                m_motion_given = false;
+                info("[openxr] 1.0.1 picture: smoother frames (Application SpaceWarp): on, motion " + std::to_string(w) +
+                     " x " + std::to_string(h) + " an eye (Smoother motion detail x" + std::to_string(k).substr(0, 3) +
+                     " of the runtime's " + std::to_string(m_motion_rec_w) + " x " + std::to_string(m_motion_rec_h) + ")");
+                return;
+            }
+            destroy_motion_targets();
+            warn("[openxr] 1.0.1 picture: Smoother motion detail x" + std::to_string(k).substr(0, 3) + " (" +
+                 std::to_string(w) + " x " + std::to_string(h) + ") could not be made (" + why + "): the runtime's " +
+                 std::to_string(m_motion_rec_w) + " x " + std::to_string(m_motion_rec_h));
+            m_motion_width = m_motion_rec_w;
+            m_motion_height = m_motion_rec_h;
+            made = true;
+            why.clear();
+        }
         for (int eye = 0; eye < 2 && made; ++eye) {
             made = create_target(m_motion[eye], m_motion_width, m_motion_height, why, kMotionFormat,
                                  XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT)
@@ -1921,6 +2057,16 @@ private:
         m_motion_given = false;
         info("[openxr] smoother frames (Application SpaceWarp): on, motion " + std::to_string(m_motion_width) + " x "
              + std::to_string(m_motion_height) + " an eye");
+    }
+
+    // TASM2 1.0.1 (item 54): the motion images let go (a bigger size refused), between frames
+    void destroy_motion_targets() {
+        for (int eye = 0; eye < 2; ++eye) {
+            if (m_motion[eye].handle != XR_NULL_HANDLE) xrDestroySwapchain(m_motion[eye].handle);
+            if (m_motion_depth[eye].handle != XR_NULL_HANDLE) xrDestroySwapchain(m_motion_depth[eye].handle);
+            m_motion[eye] = Swapchain{};
+            m_motion_depth[eye] = Swapchain{};
+        }
     }
 
     XrPath path(const char* name) const {
@@ -2397,6 +2543,13 @@ private:
             a.clear();
         };
         char gpu_spread[48], cpu_spread[48];
+        double gpu_p50 = -1, gpu_p90 = -1;  // TASM2 1.0.1 (item 54): kept for perf_window (spread clears the samples)
+        if (!m_metric_all[0].empty()) {
+            std::vector<float> a = m_metric_all[0];
+            std::sort(a.begin(), a.end());
+            gpu_p50 = a[std::min(a.size() - 1, a.size() / 2)];
+            gpu_p90 = a[std::min(a.size() - 1, static_cast<size_t>(0.90 * static_cast<double>(a.size())))];
+        }
         spread(0, gpu_spread, sizeof gpu_spread);
         spread(1, cpu_spread, sizeof cpu_spread);
         const auto mean = [&](int i) { return m_metric_n[i] ? m_metric_sum[i] / m_metric_n[i] : -1.0; };
@@ -2413,6 +2566,19 @@ private:
                       "p50 / p90 / p99: the GPU %s ms, the CPU %s ms",
                       mean(0), m_metric_most[0], mean(1), m_metric_most[1], mean(2), mean(3), m_metric_most[3], mean(4),
                       dropped, dropped_total, mean(6), m_metric_last[7], m_metric_n[0], gpu_spread, cpu_spread);
+        // TASM2 1.0.1 (item 54): the window for the "1.0.1 picture cost" line (statistics adds its fps and misses)
+        PerfWindow w;
+        w.seq = m_window.seq + 1;
+        w.gpu_mean = mean(0);
+        w.gpu_p50 = gpu_p50;
+        w.gpu_p90 = gpu_p90;
+        w.gpu_most = m_metric_n[0] ? m_metric_most[0] : -1.0;
+        w.comp_gpu = mean(2);
+        w.busy = mean(3);
+        w.cpu_mean = mean(1);
+        w.dropped = m_metric_n[5] > 0 ? dropped : -1.0;
+        w.sw_mode = m_metric_n[7] > 0 ? m_metric_last[7] : -1.0;
+        m_window = w;
         for (int i = 0; i < kMetrics; i++) {
             m_metric_sum[i] = 0;
             m_metric_most[i] = 0;
@@ -2422,6 +2588,11 @@ private:
     }
 
     void session_began() {
+        // 1.0.1 (item 59 E): begun again after the headset was off: that time is no displays missed (the dynamic foveation and
+        // the performance lines count them) and no frame's length
+        m_last_display = 0;
+        m_fb_end_done = 0;
+        m_refused_at = 0;
         metrics_began();
         // Sustained high: the game thread does the world, the renderer's calls and the sound's
         // feeding, and at a lower level the sound starves first (Halo's Quest finding).
@@ -2438,10 +2609,16 @@ private:
                 const int cl = std::clamp(m_settings.cpu_level, 0, 3), gl = std::clamp(m_settings.gpu_level, 0, 3);
                 const XrResult cpu = set_level(m_session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, kLevels[cl]);
                 const XrResult gpu = set_level(m_session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, kLevels[gl]);
-                info(std::string("[openxr] performance levels: CPU ") + kNames[cl] + " ("
+                m_levels_words = std::string("CPU ") + kNames[cl] + " ("  // TASM2 1.0.1 (item 54): for the chain's line too
                      + (XR_SUCCEEDED(cpu) ? "taken" : "refused " + std::to_string(cpu)) + "), GPU " + kNames[gl] + " ("
-                     + (XR_SUCCEEDED(gpu) ? "taken" : "refused " + std::to_string(gpu)) + ")");
+                     + (XR_SUCCEEDED(gpu) ? "taken" : "refused " + std::to_string(gpu)) + ")";
+                info("[openxr] performance levels: " + m_levels_words);
             }
+        } else {
+            // 1.0.1 (item 25): never a quiet off
+            info("[openxr] 1.0.1 performance levels: the runtime has no XR_EXT_performance_settings: the headset's own (Processor "
+                 "speed and Graphics speed not asked)");
+            m_levels_words = "the headset's own (no XR_EXT_performance_settings)";
         }
 #if defined(__ANDROID__)
         if (m_thread_extension) {
@@ -2575,6 +2752,13 @@ private:
             if ((offered & (kEnable | kScaledBins)) != (kEnable | kScaledBins)) {
                 glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(bound));
                 warn("[openxr] foveated rendering: the eye's texture cannot be foveated (offered " + std::to_string(offered) + ")");
+                // 1.0.1 (item 25): both eyes the same: the other eye's picture, foveated already, back to its whole density
+                const int other = 1 - eye;
+                if (m_foveated[other] != 0) {
+                    m_foveate(m_foveated[other], 0, 0, m_focal[other][0], m_focal[other][1], 0.0f, 0.0f, 0.0f);
+                    m_foveated[other] = 0;
+                    warn("[openxr] 1.0.1 foveated rendering: off for both eyes (the other eye's picture drawn whole again)");
+                }
                 m_foveate = nullptr;
                 return;
             }
@@ -2595,8 +2779,24 @@ private:
     }
 #endif
 
+    // 1.0.1 (item 107): the rate the headset runs at now, from itself (its event, or this question): it lowers it when it is
+    // warm or its battery low, and every count of displays went on with the old one.
+    void rate_is(float now_hz, bool told) {
+        if (!(now_hz > 1.0f) || std::fabs(now_hz - m_refresh_rate) < 0.5f) return;
+        if (m_refresh_rate > 1.0f) warn(rate_changed_words(m_refresh_rate, now_hz, told));
+        m_refresh_rate = now_hz;
+        m_refresh_misses = 0;
+    }
+    void ask_refresh() {
+        if (!m_refresh_extension) return;
+        auto ask = proc<PFN_xrGetDisplayRefreshRateFB>("xrGetDisplayRefreshRateFB");
+        float hz = 0;
+        if (ask != nullptr && XR_SUCCEEDED(ask(m_session, &hz))) rate_is(hz, false);
+    }
+
     void set_refresh(float hertz) {
         if (!m_refresh_extension) {
+            if (hertz > 0.0f) info(refresh_missing_words(hertz));  // 1.0.1 (item 25)
             return;
         }
         auto enumerate =
@@ -2615,27 +2815,20 @@ private:
         }
         info("[openxr] refresh rates offered: " + listed);
 
-        float chosen = 0;
-        float lowest = 0;
-        for (float rate : rates) {
-            if (rate <= hertz + 0.5f && rate > chosen) {
-                chosen = rate;
-            }
-            if (lowest <= 0.0f || rate < lowest) {
-                lowest = rate;
-            }
-        }
-        if (hertz <= 0.0f || lowest <= 0.0f) {
+        // 1.0.1 (item 25, xr/fallbacks.h): the option's rate, else the most the headset offers below it (a Quest Pro has 72
+        // and 90 Hz), else (below all it has: a PC headset without 72 Hz, say) the lowest; the log says which and why
+        const RefreshPick pick = pick_refresh(hertz, rates);
+        if (pick.chosen <= 0.0f) {
+            if (hertz > 0.0f) info(refresh_words(hertz, rates, pick));
+            ask_refresh();
             return;
         }
-        if (chosen <= 0.0f) {
-            // Below all the headset has (a PC headset without 72 Hz, say): the nearest it has.
-            chosen = lowest;
-            info("[openxr] " + std::to_string(static_cast<int>(hertz)) + " Hz is not offered: the nearest it has");
-        }
-        if (check(request(m_session, chosen), "xrRequestDisplayRefreshRateFB")) {
-            m_refresh_rate = chosen;
-            info("[openxr] refresh rate " + std::to_string(static_cast<int>(chosen)) + " Hz");
+        if (check(request(m_session, pick.chosen), "xrRequestDisplayRefreshRateFB")) {
+            m_refresh_rate = pick.chosen;
+            m_rate_asked = now_seconds();  // (it changes over some pictures later: not asked meanwhile)
+            info(refresh_words(hertz, rates, pick));
+        } else {
+            ask_refresh();
         }
     }
 
@@ -2797,6 +2990,9 @@ private:
             case XR_SESSION_STATE_LOSS_PENDING:
                 m_running = false;
                 m_exiting = true;
+                if (state == XR_SESSION_STATE_LOSS_PENDING) {
+                    m_exit_why = "the headset ended the game's session (its OpenXR runtime stopped or was started again)";
+                }
                 info("[openxr] the session ends: the game leaves");
                 break;
             default:
@@ -2814,12 +3010,16 @@ private:
                 case XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING:
                     warn("[openxr] the instance is to be lost");
                     m_exiting = true;
+                    m_exit_why = "the headset ended the game's session (its OpenXR runtime stopped or was started again)";
                     break;
                 case XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED:
                     log_profiles();
                     break;
                 case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING:
                     m_recentred = true;
+                    break;
+                case XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB:  // 1.0.1 (item 107)
+                    rate_is(reinterpret_cast<const XrEventDataDisplayRefreshRateChangedFB*>(&event)->toDisplayRefreshRate, true);
                     break;
                 case XR_TYPE_EVENT_DATA_PERF_SETTINGS_EXT: {
                     const auto* perf = reinterpret_cast<const XrEventDataPerfSettingsEXT*>(&event);
@@ -3460,6 +3660,14 @@ private:
         const std::string measured = performance_report();
         // 0.6.7 (the owner's Resolution up to 200%): the GPU's time with the size it was at, the Resolution and sharpening
         if (!measured.empty()) info("[vr-perf] the headset's own counters (" + picture_words() + "): " + measured);
+        // TASM2 1.0.1 (item 54): this window's frames for the "1.0.1 picture cost" line (a window without counters too)
+        if (measured.empty()) {
+            const long seq = m_window.seq + 1;
+            m_window = PerfWindow{};
+            m_window.seq = seq;
+        }
+        m_window.fps = rate;
+        m_window.missed = m_displays_missed;
         m_work_seconds = 0;
         m_work_most = 0;
         m_work_over = 0;
@@ -3468,7 +3676,7 @@ private:
         // Keep the refresh rate (on by default from 0.1.14, the owner's wish: smooth wherever the game keeps up) leaves
         // the chosen rate alone; off, a rate above 72 not held for two spells in a row goes back to 72. With smoother
         // frames the game is meant to draw half the rate.
-        if (m_refresh_rate > 72.5f && m_focused) {
+        if (m_refresh_rate > 72.5f && m_focused && !m_refresh_given_up) {
             const double wanted = m_refresh_rate * (warped > 0.5 ? 0.5 : 1.0);
             m_refresh_misses = rate < wanted * 0.9 ? m_refresh_misses + 1 : 0;
             if (m_refresh_misses >= 2 && m_settings.keep_refresh) {
@@ -3489,7 +3697,7 @@ private:
                     // A headset with nothing lower: asked once, and left at it.
                     warn("[openxr] " + std::to_string(static_cast<int>(held_not))
                          + " Hz not held, and the headset has nothing lower");
-                    m_refresh_rate = 0;
+                    m_refresh_given_up = true;  // (1.0.1 item 107: the rate itself stays known: 0 made two displays of one)
                 }
             }
         }
@@ -3531,6 +3739,10 @@ private:
     bool m_focus_lost = false;      // focus has gone once (the log says "focus back" after that only)
     unsigned m_held_at_focus = 0;    // those buttons, as bits (sync_input's list)
     bool m_exiting = false;
+    const char* m_exit_why = "";   // 1.0.1 (item 59 E): "" the player's own leaving
+    double m_refused_at = 0;       // frame_refused: the last refusal (0: the last frame was given)
+    double m_refused_for = 0;      // ... and how long there was nothing else
+    long m_refused_lines = 0;
     bool m_frame_begun = false;
     Pose m_head_local;              // 0.1.6: the head in LOCAL at this frame's display time (begin_frame)
     bool m_card_placed = false;     // 0.5.0: the hint card's lazy place (card_pose)
@@ -3648,6 +3860,8 @@ private:
     bool m_pad_split[2]{}, m_pad_click_was[2]{}, m_pad_upper[2]{};
 #endif
     float m_refresh_rate = 0;
+    double m_rate_asked = 0;          // 1.0.1 (item 107): when the headset was last asked for (or told) its rate
+    bool m_refresh_given_up = false;  // 1.0.1 (item 107): not held, and nothing lower offered: not tried again
     int m_refresh_misses = 0;
     bool m_refresh_kept_told = false;
 
@@ -3656,6 +3870,9 @@ private:
     bool m_space_warp_extension = false;
     bool m_space_warp_ready = false;
     int m_motion_width = 0, m_motion_height = 0;
+    int m_motion_rec_w = 0, m_motion_rec_h = 0;  // TASM2 1.0.1 (item 54): the runtime's own recommendation
+    PerfWindow m_window;                         // TASM2 1.0.1 (item 54): the last window's counters (perf_window)
+    std::string m_levels_words = "not asked";    // TASM2 1.0.1 (item 54): the performance levels as the runtime took them
     Swapchain m_motion[2];
     Swapchain m_motion_depth[2];
     SpaceWarpFrame m_warp;
@@ -3665,6 +3882,8 @@ private:
     bool m_sharpen_extension = false;      // Sharpening (XR_FB_composition_layer_settings)
     bool m_auto_filter_extension = false;  // 0.6.8 the headset picks the filter (XR_META_automatic_layer_filter)
     std::uint32_t m_layer_flags_given = 0; // 0.6.8 the eyes' layer's flags in the last frame (the log)
+    bool m_ss_given = false, m_ss_refused = false;  // TASM2 1.0.1 (item 54): the Headset smoothing this frame; refused
+    bool m_warp_given = false, m_motion_scaled = false;  // TASM2 1.0.1 (item 54): motion given this frame; images bigger
     // 0.6.7: each eye's recommended and largest picture (the runtime's), for the Resolution changed in the VR menu
     int m_eye_rec_w[2] = {}, m_eye_rec_h[2] = {}, m_eye_max_w[2] = {}, m_eye_max_h[2] = {};
     long m_warp_frames = 0;  // frames given with motion since the last [vr-perf] line

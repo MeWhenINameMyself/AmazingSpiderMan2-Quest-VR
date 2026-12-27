@@ -45,7 +45,7 @@ def wiring():
                      r'ON_OFF, ONE_ZERO\);', java, re.S):
         bad.append("Options.java: no Performance option warp_objects, On")
     every = re.search(r"List<Option> ALL = Arrays\.asList\((.*?)\);", java, re.S)
-    if not every or not re.search(r"\bSPACE_WARP,\s*WARP_OBJECTS,", every.group(1)):
+    if not every or not re.search(r"\bSPACE_WARP,\s*WARP_OBJECTS,\s*WARP_EDGES,", every.group(1)):
         bad.append("Options.java ALL: WARP_OBJECTS is not right under Smoother motion (the launcher and the headset's menu)")
     if "o != WARP_OBJECTS" not in body(java, "static boolean nextStart(Option o) {"):
         bad.append("Options.java nextStart: warp_objects does not change at once")
@@ -81,7 +81,9 @@ def wiring():
         bad.append("gl_layer.cpp finish_objects: kept with the option off, in mono, or held")
     if "std::atomic<bool> g_obj_want{false};" not in layer:
         bad.append("gl_layer.cpp: the layer keeps draws before it is told to (g_obj_want's default is not false)")
-    if not body(layer, "\nvoid obj_note_write(GLenum target, bool whole = false) {").startswith("\n    if (!g_obj_on) return;"):  # 0.6.10: + whole (feel64)
+    # 0.6.10: + whole (feel64); 1.0.1 (item 19): `how` and the bytes written (gl/obj_writes.h)
+    if not body(layer, "\nvoid obj_note_write(GLenum target, int how, GLintptr offset = 0, GLsizeiptr size = 0) {").startswith(
+            "\n    if (!g_obj_on) return;"):
         bad.append("gl_layer.cpp obj_note_write: buffer writes looked at with nothing kept (0.6.8's way off)")
     sw = (native / "vr/space_warp.cpp").read_text(encoding="utf8")
     fs = re.search(r'const char\* kObjFs = R"\((.*?)\)";', sw, re.S)

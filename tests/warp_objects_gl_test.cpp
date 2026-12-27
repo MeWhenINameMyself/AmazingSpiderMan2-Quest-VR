@@ -543,6 +543,49 @@ void compare(const char* what, const Result& base, const Result& got, const Thin
     check(depth_changed == 0, "every depth: as without them (the scene's own)", depth_changed);
 }
 
+// 1.0.1 (item 107, option warp_edges): the real shader against its C++ mirror (warp_pixel), dot by dot; at an edge the
+// nearest of its five looks, everywhere else the image as with the option off, bit for bit. The pole is 13 dots wide, its
+// edges and the car's and the person's lie before what is far behind them.
+float depth_look(void* ctx, float u, float v) {
+    const int x = std::min(kDW - 1, std::max(0, static_cast<int>(std::floor(u * kDW))));
+    const int y = std::min(kDH - 1, std::max(0, static_cast<int>(std::floor(v * kDH))));
+    return depth_of(scene_d(*static_cast<int*>(ctx), (x + 0.5f) / kDW, (y + 0.5f) / kDH) / kScale);
+}
+void edges(const Result& base) {
+    g_warp.set_edges(true);
+    const Result got = run(nullptr, nullptr);
+    g_warp.set_edges(false);
+    const Result off = run(nullptr, nullptr);
+    check(same_bits(base.im, off.im), "clean edges off again: as before, bit for bit");
+    check(base.st == got.st, "the GL state after the pass: the same with clean edges");
+    const WarpMotion m = warp_motion(view(10, 0.0f, 0), view(11, 3.0f, 0), {}, {});
+    int wider = 0, looked = 0, wrong = 0, nearer = 0, bent = 0;
+    double worst = 0;
+    for (int e = 0; e < 2; e++) {
+        for (int y = 0; y < kH; y++) {
+            for (int x = 0; x < kW; x++) {
+                const int i = y * kW + x;
+                const float d_was = base.im.depth[e][i], d_now = got.im.depth[e][i];  // (the headset's: nearer is more)
+                const bool changed = std::memcmp(&base.im.motion[e][i * 4], &got.im.motion[e][i * 4], 16) != 0 || d_was != d_now;
+                wider += changed ? 1 : 0;
+                nearer += changed && d_now > d_was * 1.09f ? 1 : 0;
+                bent += changed && !(d_now > d_was * 1.09f) ? 1 : 0;
+                if (x % 4 == 0 || x % 4 == 3 || y % 8 == 0 || y % 8 == 7) continue;  // (a corner on the border of two texels: either)
+                looked++;
+                const WarpSample want = warp_pixel(m, e, x + 0.5f, y + 0.5f, kW, kH, g_flip, depth_look, &e, kWarpEdgeNearer);
+                double off_by = std::fabs(double(d_now) - (1.0 - want.depth)) * 20;
+                for (int k = 0; k < 3; k++) off_by = std::max(off_by, std::fabs(double(got.im.motion[e][i * 4 + k]) - want.motion[k]));
+                worst = std::max(worst, off_by);
+                wrong += off_by > 0.002 ? 1 : 0;
+            }
+        }
+    }
+    std::printf("clean edges%s: %d dots of both eyes' %d took a nearer corner's motion and depth; %d dots against the C++ steps: "
+                "the worst %.6f off\n", g_flip ? " (upside down)" : "", wider, 2 * kW * kH, looked, worst);
+    check(wrong == 0, "clean edges: the shader's dots are the C++ steps'", wrong);
+    check(nearer > 300 && nearer < 2500 && bent == 0, "clean edges: only dots at an edge, each to what is nearer there", nearer);
+}
+
 void runs() {
     make_depth();
     const Things then = things(100, false), now = things(101, true), still = things(101, false);
@@ -557,6 +600,7 @@ void runs() {
         }
         check(drawn, "the world's motion fills both images");
     }
+    edges(base);
     // the car driven on, the person moved: their own motion where they show
     {
         const Result got = run(&then.f, &now.f);

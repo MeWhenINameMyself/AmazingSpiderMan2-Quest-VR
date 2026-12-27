@@ -24,7 +24,7 @@ def wiring():
             bad.append("tasm2vr.cpp: not there: " + want)
     if "(engine_camera_play_held() || g_cine_3d || (asks_now.dialog && !player_fighting()))" not in tasm2vr:
         bad.append("tasm2vr.cpp: the pointer does not touch a quest's dialog on")
-    if "&& !asks_now.photo && !taps_up)" not in tasm2vr:
+    if "&& !asks_now.photo && !taps_up &&" not in tasm2vr:
         bad.append("tasm2vr.cpp: the pointer on the HUD is not off in the photo mode (its trigger is the shutter)")
     # read only: no store through a guest pointer, no call into the game
     block = re.search(r"PadAsks pad_asks\(\) \{.*?\n\}\r?\n.*?bool game_screen\(.*?\n\}", events, re.S)
@@ -37,12 +37,20 @@ def wiring():
         bad.append("engine_camera.cpp: a hold flag up for one frame in which he moved is left out for the whole run")
     texts = {n: (ROOT / "assets" / n).read_text(encoding="utf8") for n in ("controls.txt", "hints.txt", "whats_new.txt")}
     for label in ("Jump from car to car |", "Someone falling |", "Take a photo in a mission |", "A skill you do not have |",
-                  "Next and previous mail |", "Boss target |", "When they talk |"):
+                  "Next and previous mail |", "Boss target |", "When they talk |", "Zip onto a helicopter |"):
         if label not in texts["controls.txt"]:
             bad.append("assets/controls.txt has no line " + label)
-    for key in ("hint_chase_066", "hint_fall_066", "hint_photo_066", "hint_skill_066", "hint_dialog_066"):
+    for key in ("hint_chase_101", "hint_fall_066", "hint_photo_066", "hint_skill_066", "hint_dialog_066", "hint_dock_101"):
         if 'g_menu.hint("%s"' % key not in tasm2vr:
             bad.append("tasm2vr.cpp: no hint " + key + " (each is taught in play)")
+    # 1.0.1 the chase: its sign at the car's true place while it is asked for (0x571930's call of 0x18c3bc alone), what to do
+    # told at once in every try, a line for each car
+    if "engine_camera_dock_true(play_3d && mev.chase_ask)" not in tasm2vr:
+        bad.append("tasm2vr.cpp: the car's sign is not put at its true place while the next car is asked for")
+    if "kDockSignCall = 0x5719bc" not in camera or "(r[14] & ~1u) == kDockSignCall + kGameLoadBias" not in camera:
+        bad.append("engine_camera.cpp: the edge marker hook does not know a dock point's sign by its caller")
+    if "chase_told(a, s_was, mev, now)" not in tasm2vr or 'g_menu.note("Car chase!' not in tasm2vr:
+        bad.append("tasm2vr.cpp: the chase does not say what to do as it begins")
     whats = texts["whats_new.txt"]
     at = whats.find("\n\n0.6.6")  # (0.6.7: the newer versions' sections above it)
     new = (whats[at + 2:] if at >= 0 else whats).split("\n\n0.6.5")[0]
@@ -50,10 +58,10 @@ def wiring():
         if not new.startswith("0.6.6") or word not in new:
             bad.append("assets/whats_new.txt 0.6.6 does not tell of: " + word)
     # (reveye, session 40) a hand points at a car in first person only (point_way): the car's hint tells third person's way
-    hint = re.search(r'g_menu\.hint\("hint_chase_066",((?:\s*"(?:[^"\\]|\\.)*")+)', tasm2vr)
+    hint = re.search(r'g_menu\.hint\("hint_chase_101",((?:\s*"(?:[^"\\]|\\.)*")+)', tasm2vr)
     said = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', hint.group(1))) if hint else ""
     if "asks_now.at_known && g_first_person" in tasm2vr and not re.search(r"third person: click the right stick", said):
-        bad.append("tasm2vr.cpp hint_chase_066: in third person no hand points at a car (point_way is first person's); "
+        bad.append("tasm2vr.cpp hint_chase_101: in third person no hand points at a car (point_way is first person's); "
                    "it must tell the right stick's click: %r" % said)
     # the game's own photo cards (tools/vr_data.py, shown where its photo tutorial opens the camera): the headset's way in
     sys.path.insert(0, str(ROOT / "tools"))

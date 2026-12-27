@@ -44,6 +44,9 @@ void spy_glDeleteFramebuffers(GLsizei n, const GLuint* names);  // (and its hidd
 void spy_glFramebufferRenderbuffer(GLenum target, GLenum point, GLenum rbtarget, GLuint rb);  // (0.6.11: as attached)
 #define glFramebufferRenderbuffer spy_glFramebufferRenderbuffer
 #include "gl/gl_layer.cpp"
+#ifdef TVR_GL_SPY_END  // (1.0.1 perf87: tests/gl_lean_test.cpp counts the layer's calls)
+#include TVR_GL_SPY_END
+#endif
 #undef glFramebufferRenderbuffer
 #undef glDrawArrays
 #undef glDrawElements
@@ -250,6 +253,10 @@ int patch_import(const LoadedLib&, const char*, void*, void**) { return 1; }
 namespace crash {
 void set_phase(const char*) {}
 const char* phase() { return ""; }
+}  // namespace crash
+const char* g_test_crash = "";  // (1.0.1: what the last run crashed in, tests/program_cache_test.cpp)
+namespace crash {
+bool last_crash_in(const char* tag) { return tag != nullptr && std::strcmp(g_test_crash, tag) == 0; }
 }  // namespace crash
 }  // namespace tvr
 
@@ -1451,6 +1458,36 @@ CASE(GameFrustumGl, "game_frustum_eyes_gl", false, &GameFrustumGl::source)
 CASE(GameFrustumTasm, "game_frustum_eyes_tasm2", false, &GameFrustumTasm::source)
 CASE(GameFrustumTasm, "game_frustum_eyes_tasm2_reshaped", true, &GameFrustumTasm::source)
 
+// 1.0.1 (item 2, small_draws_next): the game's camera and walls with one small thing ahead of the camera, above the view's
+// middle: the layer's list must hold it (its 6 indices, its place in the world, its size, how far ahead) and no wall.
+bool g_small_thing = false;  // (the layer's frame had it: run_layer looks for it)
+struct SmallThing : GameFrustum<true> {
+    static constexpr float kHalfSize = 0.04f, kAhead = 2.0f, kUp = 0.3f;
+    static inline float s_at[3] = {0, 0, 0};
+    void frame(Game& g) override {
+        const int eye = g.layer || TwoCameras::s_same ? -1 : TwoCameras::g_truth_eye;
+        g.begin_scene();
+        g.matrix(g.scene.vp, proj() * view(g.frame, eye));
+        for (const auto& w : walls) g.draw_batch(w);
+        Mat4 back;  // (the camera's frame to the world)
+        if (!invert(view(g.frame, -1), back)) return;
+        std::vector<Vtx> quad = cells(0, 1, 5, 0.0f);
+        const float c[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+        const float up = proj().at(1, 1) < 0 ? -1.0f : 1.0f;
+        for (int i = 0; i < 4; i++) {
+            const float v[4] = {c[i][0] * kHalfSize, up * (kUp + c[i][1] * kHalfSize), kAhead, 1};
+            float w[3];
+            for (int r = 0; r < 3; r++) w[r] = back.at(r, 0) * v[0] + back.at(r, 1) * v[1] + back.at(r, 2) * v[2] + back.at(r, 3);
+            quad[static_cast<size_t>(i)].x = w[0], quad[static_cast<size_t>(i)].y = w[1], quad[static_cast<size_t>(i)].z = w[2];
+        }
+        for (int r = 0; r < 3; r++) s_at[r] = back.at(r, 1) * up * kUp + back.at(r, 2) * kAhead + back.at(r, 3);
+        g.draw_batch(quad);
+        g.end_scene();
+        g_small_thing = g.layer;
+    }
+};
+CASE(SmallThing, "small_thing_listed", false, &GameFrustum<true>::source)
+
 // 0.6.9 (multiview R3, option eye_frustum): each eye drawn with its own off-axis frustum, its columns of the one frustum's
 // picture (tasm2vr.cpp crop_eyes: gl/scene_size.h crop_map in front of the eye's matrix) over the whole of the scene's
 // picture; the god rays' centre the game works out itself (its radial blur's `center`, texture space) mapped the same way by
@@ -1655,6 +1692,7 @@ CASE(ShadowMap, "shadow_map_reshaped", true)
 struct PhoneShadow : ShadowMap {
     Prog caster, receiver;
     bool warm=false;
+    virtual void cast(const float (*xyz)[3]) { phone_corners(xyz); }
     void init(Game& g) override {
         ShadowMap::init(g);
         caster=g.program(g.head()+
@@ -1690,12 +1728,12 @@ struct PhoneShadow : ShadowMap {
             xyz[i][2]=(i&4?.02f:-.02f);
         }
         if(g.layer) {
-            phone_corners(xyz);
+            cast(xyz);
             const auto prev=phone_cast;
             draw_shadow_phone(*g_cur_prog);
             if ((prev!=phone_cast)!=warm) g.error="phone shadow gate";
             unpose_skin(*g_cur_prog,2);
-            phone_corners(nullptr);
+            cast(nullptr);
         } else if(warm) {
             g.use(g.light);
             g.matrix(g.light.vp,Mat4::identity());
@@ -1714,6 +1752,15 @@ struct PhoneShadow : ShadowMap {
     }
 };
 CASE(PhoneShadow, "phone_shadow")
+struct MaskShadow : PhoneShadow {  // 1.0.1 (item 57): the held mask's triangles in the same place cast the same shadow
+    void cast(const float (*xyz)[3]) override {
+        static const int k[6] = {0, 1, 2, 2, 1, 3};
+        float tri[18];
+        for (int i = 0; xyz != nullptr && i < 6; i++) std::memcpy(tri + i * 3, xyz[k[i]], 12);
+        mask_shadow(xyz != nullptr ? tri : nullptr, xyz != nullptr ? 2 : 0);
+    }
+};
+CASE(MaskShadow, "mask_shadow")
 
 // 1.0.0 (shad74, gl/sun_shadow.h; the owner's videos: his shadow with big stair-steps): the game's one sun's map (a depth
 // texture alone, nearest) and the one shader that receives it, its text as lightmap_fp has it. The layer makes the map
@@ -1902,6 +1949,46 @@ struct States : Case {  // blending, depth, stencil, culling, masks, scissor, vi
 };
 CASE(States, "states")
 CASE(States, "states_reshaped", true)
+
+// 1.0.1 (the review, session 88; option lean_gl): two textures on two units, bound in every order, the unit in use left on either
+// or on a third one: the right eye's replay sends each binding late, on its own unit
+struct TextureUnits : Case {
+    GLuint tex[4] = {};
+    Prog two;
+    TextureUnits() { frames = 6; }
+    void init(Game& g) override {
+        two = g.program(Game::scene_vs(), Game::head() + "uniform sampler2D Tex; uniform sampler2D Other; uniform vec4 Tint; uniform vec4 Extra[4];\n"
+                        "void main() { gl_FragColor = v_col * Tint * texture2D(Tex, v_uv) * 0.6 + 0.4 * texture2D(Other, v_uv) + 0.0 * Extra[1]; }\n");
+        g.start_values(two);
+        g.gl.glUniform1i(g.gl.glGetUniformLocation(two.name, "Other"), 2);
+        const std::uint8_t of[4][4] = {{255, 255, 255, 255}, {255, 40, 40, 255}, {40, 255, 40, 255}, {40, 40, 255, 255}};
+        g.gl.glActiveTexture(GL_TEXTURE0);
+        for (int i = 0; i < 4; i++) {
+            tex[i] = g.empty_texture(1, 1);
+            g.gl.glBindTexture(GL_TEXTURE_2D, tex[i]);
+            g.gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, of[i]);
+        }
+    }
+    void frame(Game& g) override {
+        Rng r(static_cast<std::uint32_t>(900 + g.frame));
+        g.begin_scene();
+        g.use(two);
+        g.camera_matrix(two);
+        g.arrays();
+        for (int i = 0; i < 24; i++) {
+            for (int n = r.below(4); n > 0; n--) {
+                g.gl.glActiveTexture(r.one_in(2) ? GL_TEXTURE0 : GL_TEXTURE2);
+                g.gl.glBindTexture(GL_TEXTURE_2D, tex[r.below(4)]);
+            }
+            if (r.one_in(3)) g.gl.glActiveTexture(GL_TEXTURE1);
+            g.draw_batch(cells(i, 1, i));
+        }
+        g.gl.glActiveTexture(GL_TEXTURE0);
+        g.gl.glBindTexture(GL_TEXTURE_2D, g.white);
+        g.end_scene();
+    }
+};
+CASE(TextureUnits, "texture_units_by_turns")
 
 struct Interface : Case {  // the interface between and after the scene's draws on the screen itself
     void frame(Game& g) override {
@@ -2135,6 +2222,26 @@ struct SceneMsaaRespec : SceneMsaa {
         SceneMsaa::between(g);
     }
 };
+// 1.0.1: the scene drawn on after its resolve wears the scene's own picture (the owner's program 347 at 34.6 s of every run):
+// the picture as last resolved, as with the renderbuffers, and the anti-aliasing stays on the chip
+struct SceneMsaaReadsItself : SceneMsaa {
+    SceneMsaaReadsItself() : SceneMsaa(GL_DEPTH_COMPONENT24) {}
+    void frame(Game& g) override {
+        half = g.scene_tex;
+        SceneMsaa::frame(g);
+    }
+};
+// (1.0.1: the picture kept for it is sampled as the game's texture is: a nearest one above, a linear one here)
+struct SceneMsaaReadsItselfLinear : SceneMsaaReadsItself {
+    void init(Game& g) override {
+        SceneMsaaReadsItself::init(g);
+        g.gl.glBindTexture(GL_TEXTURE_2D, g.scene_tex);
+        g.params(GL_TEXTURE_2D, GL_LINEAR);
+        g.gl.glBindTexture(GL_TEXTURE_2D, g.white);
+    }
+};
+CASE(SceneMsaaReadsItself, "scene_msaa_on_the_chip_reads_its_own_picture")
+CASE(SceneMsaaReadsItselfLinear, "scene_msaa_on_the_chip_reads_its_own_picture_linear")
 CASE(SceneMsaa, "scene_msaa_on_the_chip")
 CASE(SceneMsaaDepth, "scene_msaa_on_the_chip_depth24")
 CASE(SceneMsaaRespec, "scene_msaa_on_the_chip_made_again_where_attached")
@@ -2436,6 +2543,7 @@ extern int g_layer_scene[2];
 // 0.6.10 (collide67): the port's work after each frame of the layer's (its reads of the depth copies), before port_work
 void (*g_after_frame)(Game& g) = nullptr;
 
+long g_small_asked = 0, g_small_read = 0, g_small_found = 0;  // 1.0.1 (small_draws_next): frames asked, draws read, small ones
 bool run_layer(const Entry& e, std::unique_ptr<Case> c, const Mat4 corr[2], Shots& out, std::string& error) {
     Run run;
     if (!run.open()) {
@@ -2512,6 +2620,9 @@ bool run_layer(const Entry& e, std::unique_ptr<Case> c, const Mat4 corr[2], Shot
         c->between(g);
         Mat4 begun[2] = {corr[0], corr[1]};
         c->before(g, begun);
+#ifdef TVR_SMALL_DRAWS
+        small_draws_next();  // 1.0.1 (item 2): every frame asked for its small draws: the pictures to the dot as before
+#endif
         g_driver_calls = &out.calls;
         begin_frame(Mode::kStereo, begun[0], begun[1]);
         // (res42: a frame the game draws nothing in, and a held one: the eyes keep their pictures)
@@ -2520,6 +2631,22 @@ bool run_layer(const Entry& e, std::unique_ptr<Case> c, const Mat4 corr[2], Shot
         g.check("the layer's frame");
         const FrameResult r = end_frame();
         g_driver_calls = nullptr;
+#ifdef TVR_SMALL_DRAWS
+        g_small_asked++, g_small_read += small_draws().read, g_small_found += static_cast<long>(small_draws().found.size());
+        if (g_small_thing && error.empty()) {
+            const auto& l = small_draws().found;
+            const bool held = l.size() == 1 && l[0].count == 6 && std::fabs(l[0].ahead - SmallThing::kAhead) < 0.01f &&
+                              std::fabs(l[0].size - SmallThing::kHalfSize * 2.828f) < 0.01f &&
+                              std::fabs(l[0].at[0] - SmallThing::s_at[0]) < 0.01f && std::fabs(l[0].at[1] - SmallThing::s_at[1]) < 0.01f &&
+                              std::fabs(l[0].at[2] - SmallThing::s_at[2]) < 0.01f;
+            if (!held) {
+                error = "the small thing is not the one draw listed: " + std::to_string(l.size()) + " listed of " +
+                        std::to_string(small_draws().draws) + " (" + std::to_string(small_draws().read) + " read)";
+                if (!l.empty()) error += ", the first " + std::to_string(l[0].count) + " of size " + std::to_string(l[0].size);
+            }
+        }
+        g_small_thing = false;
+#endif
         if (!r.replayed && !undrawn && g.frame != g_hold_at && error.empty()) error = "the right eye was not drawn";
         if (r.replay_errors != 0 && error.empty()) error = "GL errors in the replay";
         for (int k = 0; k < 2; k++) {
@@ -2629,6 +2756,7 @@ int differ(const Picture& a, const Picture& b, int least, const int* columns = n
 }
 
 std::string g_out;
+bool g_save_last = false;  // 1.0.1 (item 84, tests/roster_gl_test.cpp --pictures): each case's last frame saved, to be looked at
 void save(const std::string& name, const Picture& a, const Picture& b) {  // the layer's, the truth's, side by side
     if (g_out.empty() || a.h != b.h) return;
     FILE* f = std::fopen((g_out + "/" + name + ".ppm").c_str(), "wb");
@@ -2726,6 +2854,7 @@ bool run_case(const Entry& e, const std::string& name, const std::function<std::
                 break;
             }
         };
+        if (g_save_last && way == 1 && !mine.eye[0].empty() && !truth.eye[0].empty()) save(name + "_last", mine.eye[0].back(), truth.eye[0].back());
         // (a case that shows its whole picture again small shows the unseen columns in it: more dots there)
         const int allowed = e.allowed;
         compare("LEFT", mine.eye[0], truth.eye[0], 10, allowed);
@@ -3705,6 +3834,117 @@ struct SelfieLive : Case {
     }
     GLuint sk_vb[3] = {}, sk_ib[3] = {};
 };
+// 1.0.1 (item 73, vr/people_bites.h): a bitten body among others: the four shaders that skin by `locP`, by the game's own words. The truth
+// moves each vertex itself (bites::moved) and reddens it. A palette of 2 matrices of 16 (the pieces need all 16), beside a whole body drawn
+// by the same program before and after, and nobody bitten in the first two frames and the last.
+#if __has_include("vr/people_bites.h")
+struct BittenBody : Case {
+    Prog body;
+    GLint u_vp = -1, u_bones = -1, u_mask = -1, u_tint = -1;
+    GLuint vb[2] = {};
+    BittenBody() { frames = 7; }
+    static bites::Drawn drawn() {
+        bites::Drawn d;
+        d.middle[0] = -1.2f, d.middle[1] = 0.1f, d.middle[2] = -6.0f;
+        d.hips[2] = 97.0f, d.head[2] = 500.0f;
+        const float v[4][10] = {{0, 0.6f, 0, 0, 1.4f, 0, 0, 0.6f, 0, 0.4f},               // the head
+                                {0.3f, 0.2f, 0, 0.9f, 0.1f, 0, 0.3f, 0.2f, 0, 0.25f},    // an arm
+                                {0.7f, 0.1f, 0, 0.9f, -0.9f, 0, 0.3f, 0.2f, 0, 0.25f},   // ... and on
+                                {-0.4f, -0.2f, 0, -0.4f, -0.2f, 0, 1, 0, 0, -0.35f}};    // a hollow in the trunk's side
+        for (const auto& p : v) std::copy(p, p + 10, d.v + d.n), d.n += 10;
+        return d;
+    }
+    static std::vector<Vtx> grid(float x, Color c, bool bitten) {
+        std::vector<Vtx> v;
+        const bites::Drawn d = drawn();
+        for (int j = 0; j < 20; j++) {
+            for (int i = 0; i < 12; i++) {
+                const float at[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+                for (const auto& k : at) {
+                    bites::Vec3 p{x - 0.7f + 1.4f * (static_cast<float>(i) + k[0]) / 12, -1.2f + 2.4f * (static_cast<float>(j) + k[1]) / 20, -6.0f};
+                    float red = 0;
+                    if (bitten) p = bites::moved(p, d, red);
+                    v.push_back({p.x, p.y, p.z, 0, red, c, 255});
+                }
+            }
+        }
+        return v;
+    }
+    static std::string vs(bool layer) {
+        if (!layer) {
+            return Game::head() + "uniform mat4 viewprojection; attribute vec3 position; attribute vec2 texcoord; attribute vec4 color;\n"
+                                  "void main() { gl_Position = viewprojection * vec4(position, 1.0); v_uv = texcoord; v_col = color; }\n";
+        }
+        return "#define HIGHP highp\n#define MEDIUMP mediump\n#define LOWP lowp\n#define MAX_BONE_COUNT 16\n" + Game::head() +
+               "uniform HIGHP mat4 viewprojection;\nattribute HIGHP vec3 position; attribute vec4 color;\nHIGHP vec3 locP;\n"
+               "uniform HIGHP mat4 BoneMatrices[MAX_BONE_COUNT];\nuniform LOWP vec4 WeightMask;\n"
+               "attribute HIGHP vec4 SkinWeights;\nattribute MEDIUMP vec4 SkinIndices;\n"
+               "void main() { HIGHP vec4 w = SkinWeights * WeightMask; locP = w.w * (BoneMatrices[int(SkinIndices.x)] * vec4(position, 1.0)).xyz;\n"
+               "  gl_Position = viewprojection*vec4(locP, 1.0); v_col = color; v_uv = vec2(0.0); }\n";
+    }
+    static std::string fs(bool layer) {
+        return Game::head() + "uniform mediump vec4 CharDiffuseColor;\nvoid main() { gl_FragColor = vec4(v_col.rgb, 1.0) * CharDiffuseColor;\n" +
+               (layer ? ""
+                      : "  if (v_uv.y > 0.004) gl_FragColor.rgb = mix(gl_FragColor.rgb, vec3(0.42, 0.012, 0.02) * (0.4 + 0.6 * dot(gl_FragColor.rgb,\n"
+                        "    vec3(0.334))), clamp(v_uv.y * 1.6, 0.0, 1.0));\n") +
+               "}\n";
+    }
+    void init(Game& g) override {
+        body.name = g.gl.glCreateProgram();
+        if (g.layer) {  // (its weights by the colour's fourth number: 1; its index by the picture's place: 0)
+            g.gl.glBindAttribLocation(body.name, 1, "SkinIndices");
+            g.gl.glBindAttribLocation(body.name, 2, "color");
+            g.gl.glBindAttribLocation(body.name, 3, "SkinWeights");
+        }
+        g.link(body, vs(g.layer), fs(g.layer));
+        u_vp = g.gl.glGetUniformLocation(body.name, "viewprojection");
+        u_tint = g.gl.glGetUniformLocation(body.name, "CharDiffuseColor");
+        if (g.layer) {
+            u_bones = g.gl.glGetUniformLocation(body.name, "BoneMatrices");
+            u_mask = g.gl.glGetUniformLocation(body.name, "WeightMask");
+            vb[0] = g.vertices(grid(-1.2f, {200, 160, 90}, false)), vb[1] = g.vertices(grid(1.2f, {90, 170, 200}, false));
+        }
+    }
+    void draw(Game& g, int who, bool bitten) {
+        if (g.layer) {
+            Mat4 b[2] = {Mat4::identity(), Mat4::identity()};
+            if (who == 1) b[0].m[13] = b[1].m[13] = 0.0f, b[0].m[14] = b[1].m[14] = 2.0f;  // (another's: his hips are not there)
+            g.gl.glUniformMatrix4fv(u_bones, 2, GL_FALSE, b[0].m);
+            g.gl.glBindBuffer(GL_ARRAY_BUFFER, vb[who]);
+        } else {
+            std::vector<Vtx> v = grid(who == 0 ? -1.2f : 1.2f, who == 0 ? Color{200, 160, 90} : Color{90, 170, 200}, who == 0 && bitten);
+            if (who == 1) for (Vtx& x : v) x.z += 2.0f;
+            GLuint b = g.vertices(v);
+            g.gl.glBindBuffer(GL_ARRAY_BUFFER, b);
+        }
+        g.gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g.quad_ib);
+        g.layout(nullptr);
+        g.arrays();
+        if (g.layer) {
+            g.gl.glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Vtx), at_byte(20));
+            g.gl.glEnableVertexAttribArray(3);
+        }
+        for (int from = 0; from < 240; from += 40) g.triangles(240, static_cast<size_t>(from) * 12);
+        if (g.layer) g.gl.glDisableVertexAttribArray(3);
+    }
+    void frame(Game& g) override {
+        const bool bitten = g.frame >= 2 && g.frame < 6;
+        const bites::Drawn d = drawn();
+        if (g.layer) set_bites(&d, bitten ? 1 : 0, 1.0f);
+        g.begin_scene();
+        for (int i = 0; i < 24; i++) g.draw_quad(i, color_of(i), -9.0f);
+        g.use(body);
+        g.matrix(u_vp, g.layer ? g.view_projection() : g.corr * g.view_projection());
+        g.gl.glUniform4f(u_tint, 1, 1, 1, 1);
+        if (g.layer) g.gl.glUniform4f(u_mask, 1, 1, 1, 1);
+        draw(g, 1, false), draw(g, 0, bitten), draw(g, 1, false);
+        g.end_scene();
+        if (g.layer && take_bitten_draws() != (bitten ? 6 : 0)) g.error = "the bitten body's draws not found (or another's marked)";
+    }
+};
+CASE(BittenBody, "bitten_body")
+CASE(BittenBody, "bitten_body_reshaped", true)
+#endif
 int SelfieLive::s_count = 0;
 int SelfieLive::s_way = 0;
 int SelfieLive::s_skip = -1;
@@ -4307,6 +4547,323 @@ bool mv_twin_draw_check(std::string& why, int& worst, int& apart, bool& skipped)
     return true;
 }
 
+// 1.0.1 (item 59 B; gl/twin_look.h): what is cut out of a picture by its shader, in a scene of four samples a dot: a cut-out
+// texture's edge and his body's near fade, each against the ideal (the share of the dot that should be there); and the
+// reflections' EyePos, each eye's own. An older layer (no twin_look.h) is measured the same way: it must fail.
+GLuint look_program(const std::string& v, const std::string& f, std::string& why) {
+    GLuint p = ::glCreateProgram();
+    for (const auto& [type, text] : {std::pair{GL_VERTEX_SHADER, v}, std::pair{GL_FRAGMENT_SHADER, f}}) {
+        const GLuint s = ::glCreateShader(type);
+        const char* t = text.c_str();
+        ::glShaderSource(s, 1, &t, nullptr);
+        ::glCompileShader(s);
+        GLint ok = 0;
+        ::glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+        if (!ok) {
+            char log[512] = {};
+            ::glGetShaderInfoLog(s, sizeof log, nullptr, log);
+            why += log;
+        }
+        ::glAttachShader(p, s);
+        ::glDeleteShader(s);
+    }
+    ::glLinkProgram(p);
+    GLint linked = 0;
+    ::glGetProgramiv(p, GL_LINK_STATUS, &linked);
+    if (linked) return p;
+    ::glDeleteProgram(p);
+    return 0;
+}
+
+// The fragment text's twin as the layer makes it, drawn over kLook x kLook dots of four samples, resolved.
+constexpr int kLook = 64;
+constexpr float kLookWall = 1.0f - 0.08f / 1.2f;  // (the depth behind it: 1.2 m, the near plane at 8 cm; it is at 0.5: 16 cm)
+bool look_draw(const std::string& fs, float smooth, Picture& out, std::string& why, Picture* digits = nullptr, float veil = 0, float comic = 0) {  // (smooth -1: 1.0.0's twin)
+    TwinText t = multiview_twin(fs, false);
+#ifdef TVR_TWIN_LOOK
+    if (const std::string s = smooth_cut_twin(t.text); smooth >= 0 && !s.empty()) t.text = s;
+#endif
+    if (digits != nullptr) t.text = twin_pack_depth(t.text);
+    const std::string vs = "#version 300 es\nout highp vec2 v_uv; out highp vec4 vr_cp; out highp vec3 vr_sk; out highp float vr_red;\n"
+                           "void main() { v_uv = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1)); vr_red = 0.0;\n"
+                           "  vr_cp = vec4(v_uv.x, 0.0, 0.01, 1.0); vr_sk = vec3(0.0, " + std::to_string(-veil) + " * v_uv.x + " + std::to_string(comic) + ", 0.0); gl_Position = vec4(v_uv * 2.0 - 1.0, 0.0, 1.0); }\n";
+    const GLuint p = look_program(vs, t.text, why);
+    if (p == 0) return false;
+    GLuint rb[3] = {}, fb[2] = {}, vao = 0;
+    ::glGenRenderbuffers(3, rb);
+    ::glGenFramebuffers(2, fb);
+    for (int i = 0; i < 2; i++) {
+        ::glBindRenderbuffer(GL_RENDERBUFFER, rb[i]);
+        ::glRenderbufferStorageMultisample(GL_RENDERBUFFER, i == 0 ? 4 : 0, GL_RGBA8, kLook, kLook);
+        ::glBindFramebuffer(GL_FRAMEBUFFER, fb[i]);
+        ::glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb[i]);
+    }
+    ::glBindFramebuffer(GL_FRAMEBUFFER, fb[0]);
+    ::glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    if (digits != nullptr) {  // (its depth as a second colour, as on the Quest: kMvPacked; the wall's behind it)
+        ::glBindRenderbuffer(GL_RENDERBUFFER, rb[2]);
+        ::glRenderbufferStorageMultisample(GL_RENDERBUFFER, 4, GL_RGBA8, kLook, kLook);
+        ::glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_RENDERBUFFER, rb[2]);
+        const GLenum both[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+        ::glDrawBuffers(2, both);
+    }
+    for (const GLenum c : {GL_BLEND, GL_SCISSOR_TEST, GL_CULL_FACE, GL_STENCIL_TEST, GL_DEPTH_TEST}) ::glDisable(c);
+    ::glViewport(0, 0, kLook, kLook);
+    ::glClearColor(0, 0, 0, 0);
+    ::glClear(GL_COLOR_BUFFER_BIT);
+    if (digits != nullptr) {
+        GLfloat wall[4];
+        mv_pack_digits(kLookWall, wall);
+        ::glClearBufferfv(GL_COLOR, 1, wall);
+#ifdef TVR_TWIN_DIGITS
+        g_mask1 = -1;
+        mv_digits_state(smooth > 0 ? 2 : 1);  // (mv_draw's own for his body)
+        g_mask1 = -1;
+#endif
+    }
+    ::glUseProgram(p);
+    Mat4 cut = Mat4::identity();
+    cut.at(3, 1) = veil != 0 || comic != 0 ? 0.0f : 1.0f;  // (the near fade on, gone at 0 and whole at 1 from the eye: the share shown is v_uv.x)
+    cut.at(3, 3) = 0.0f;
+    ::glUniformMatrix4fv(::glGetUniformLocation(p, "vr_cut"), 1, GL_FALSE, cut.m);
+    ::glUniform1f(::glGetUniformLocation(p, "vr_smooth"), smooth);
+    ::glUniform1f(::glGetUniformLocation(p, "vr_smooth_cut"), smooth);
+    ::glUniform4f(::glGetUniformLocation(p, "CharDiffuseColor"), 1, 1, 1, 1);
+    ::glGenVertexArrays(1, &vao);
+    ::glBindVertexArray(vao);
+    ::glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    ::glBindFramebuffer(GL_READ_FRAMEBUFFER, fb[0]);
+    ::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb[1]);
+    ::glBlitFramebuffer(0, 0, kLook, kLook, 0, 0, kLook, kLook, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    out = read(fb[1], kLook, kLook);
+    if (digits != nullptr) {
+        ::glDisable(GL_BLEND);
+        ::glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        ::glBindFramebuffer(GL_READ_FRAMEBUFFER, fb[0]);
+        ::glReadBuffer(GL_COLOR_ATTACHMENT1);
+        ::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb[1]);
+        ::glBlitFramebuffer(0, 0, kLook, kLook, 0, 0, kLook, kLook, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        *digits = read(fb[1], kLook, kLook);
+    }
+    ::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    ::glBindVertexArray(0);
+    ::glDeleteVertexArrays(1, &vao);
+    ::glDeleteFramebuffers(2, fb);
+    ::glDeleteRenderbuffers(3, rb);
+    ::glDeleteProgram(p);
+    const GLenum err = ::glGetError();
+    if (err != GL_NO_ERROR) why = "GL error " + std::to_string(err);
+    return err == GL_NO_ERROR;
+}
+
+// 1.0.1 (item 79): the camouflage: a share of him rising over the picture's width is not drawn, the rest whole, its marks alone say so.
+bool veil_check(std::string& text) {
+    const std::string body = inject_fragment("uniform mediump vec4 CharDiffuseColor;\nvoid main() { gl_FragColor = CharDiffuseColor; }\n");
+    Picture p;
+    if (!look_draw(body, 0, p, text, nullptr, 1.0f)) return false;
+    double worst = 0;
+    for (int part = 0; part < 4; part++) {
+        double shown = 0;
+        for (int y = 0; y < kLook; y++) for (int x = part * 16; x < part * 16 + 16; x++) shown += p.rgba[static_cast<size_t>(y * kLook + x) * 4] / 255.0 / (16.0 * kLook);
+        worst = std::max(worst, std::fabs(shown - (1.0 - (part + 0.5) / 4)));
+    }
+    float pal[3 * 16] = {};
+    pal[7] = 0, pal[16 + 7] = 2, pal[32 + 7] = 0;
+    set_veil(0.6f, 1.0), veil_marks(pal, 3), set_veil(0, 0);
+    const bool marks = pal[7] < -0.3f && pal[7] >= -0.61f && pal[16 + 7] == 2 && pal[32 + 7] < -0.3f && take_veil_draws() == 1;  // (a part the options hide stays hidden)
+    char t[160];
+    std::snprintf(t, sizeof t, "; see-through: off by %.3f at most, his marks %s", worst, marks ? "right" : "WRONG");
+    text += t;
+    return worst < 0.05 && marks;
+}
+
+// 1.0.1 (item 79, C4): the comic look: a ramp of grey comes out in a few flat tones, never wholly black, brighter where it was brighter; a red
+// stays red; without the mark every dot is the game's own.
+bool comic_check(std::string& text) {
+    const std::string ramp = inject_fragment("uniform mediump vec4 CharDiffuseColor;\nvoid main() { gl_FragColor = vec4(vec3(gl_FragCoord.x / 64.0), 1.0) + 0.0 * CharDiffuseColor; }\n");
+    const std::string red = inject_fragment("uniform mediump vec4 CharDiffuseColor;\nvoid main() { gl_FragColor = vec4(0.5, 0.1, 0.1, 1.0) + 0.0 * CharDiffuseColor; }\n");
+    Picture own, toned, reds;
+    if (!look_draw(ramp, 0, own, text, nullptr, 0, 0.001f) || !look_draw(ramp, 0, toned, text, nullptr, 0, 0.2f) || !look_draw(red, 0, reds, text, nullptr, 0, 0.2f)) return false;
+    std::vector<int> tones;
+    int moved = 0, falls = 0, flat = 0, dark = 0;
+    for (int x = 0; x < kLook; x++) {
+        const int a = own.rgba[static_cast<size_t>(8 * kLook + x) * 4], b = toned.rgba[static_cast<size_t>(8 * kLook + x) * 4];
+        moved += std::abs(a - 255 * (2 * x + 1) / (2 * kLook)) > 3, dark += a > 12 && b < 3;
+        if (!tones.empty()) falls += b < tones.back() - 1, flat += std::abs(b - tones.back()) <= 1;
+        tones.push_back(b);
+    }
+    const unsigned char* r = &reds.rgba[static_cast<size_t>(8 * kLook + 30) * 4];
+    float pal[2 * 16] = {};
+    pal[7] = 0, pal[16 + 7] = 2;
+    comic_marks(pal, 2);
+    const bool marks = pal[7] == 0.2f && pal[16 + 7] == 2 && take_comic_draws() == 1;
+    char t[200];
+    std::snprintf(t, sizeof t, "; comic: %d of %d steps flat, falls %d, black %d, own moved %d, a red %d %d %d, marks %s", flat, kLook - 1, falls, dark, moved, r[0], r[1], r[2], marks ? "right" : "WRONG");
+    text += t;
+    return marks && moved == 0 && falls == 0 && dark == 0 && flat > kLook / 2 && r[0] > 3 * r[1] && r[1] == r[2];
+}
+
+bool twin_look_check(std::string& text) {
+    if (!gl_has_extension("GL_OES_sample_variables")) {
+        text = "skipped, no GL_OES_sample_variables on this GL";
+        return true;
+    }
+    // (a) a cut-out's edge: a slanted line, the alpha a ramp of 5 dots as a filtered texture's
+    const std::string cut = "varying highp vec2 v_uv;\nvoid main() {\n highp float e = 64.0 * (v_uv.x - 0.5) + 0.31 * 64.0 * (v_uv.y - 0.5);\n"
+                            " lowp vec4 diff = vec4(1.0, 1.0, 1.0, clamp(0.5 + 0.2 * e, 0.0, 1.0));\n\tif (diff.a < 0.5) discard;\n"
+                            " gl_FragColor = vec4(1.0, 1.0, 1.0, 0.25); }\n";
+    // (b) his body's near fade, the layer's own text; the share shown rises over the picture's width
+    const std::string body = inject_fragment("uniform mediump vec4 CharDiffuseColor;\nvoid main() { gl_FragColor = CharDiffuseColor; }\n");
+    double off[2][2] = {};
+    int alpha_off = 0, changed = 0;
+    for (int what = 0; what < 2; what++) {
+        for (int on = 0; on < 2; on++) {
+            Picture p;
+            if (!look_draw(what == 0 ? cut : body, static_cast<float>(on), p, text)) {
+                text = std::string(what == 0 ? "the cut-out: " : "the fade: ") + text;
+                return false;
+            }
+            if (Picture was; on == 0) {  // (off: 1.0.0's twin's picture, every dot)
+                if (!look_draw(what == 0 ? cut : body, -1, was, text)) return false;
+                changed += differ(was, p, 0);
+            }
+            double sum = 0;
+            long n = 0;
+            for (int y = 0; y < kLook; y++) {
+                for (int x = 0; x < kLook; x++) {
+                    double ideal = 0;
+                    if (what == 1) {
+                        ideal = (x + 0.5) / kLook;
+                    } else {
+                        for (int k = 0; k < 256; k++) {
+                            const double sx = x + (k % 16 + 0.5) / 16 - 32, sy = y + (k / 16 + 0.5) / 16 - 32;
+                            ideal += sx + 0.31 * sy >= 0 ? 1.0 / 256 : 0;
+                        }
+                    }
+                    const std::uint8_t* q = &p.rgba[static_cast<size_t>(y * kLook + x) * 4];
+                    const double got = q[0] / 255.0;
+                    if (on == 0 && got > 0.02 && got < 0.98) changed++;  // (off: whole dots, the game's own)
+                    if (what == 0 && std::abs(q[3] - 0.25 * q[0]) > 2) alpha_off++;  // (the sun's mask: the game's own alpha)
+                    if (what == 0 && (ideal <= 0 || ideal >= 1)) {
+                        if (std::fabs(got - ideal) > 0.3) alpha_off++;  // (nothing but the edge changed)
+                        continue;
+                    }
+                    sum += (got - ideal) * (got - ideal);
+                    n++;
+                }
+            }
+            off[what][on] = std::sqrt(sum / static_cast<double>(std::max(1L, n)));
+        }
+    }
+    // (b2: the review, session 88) the same fade's depth where it is carried as a second colour, resolved with the picture:
+    // his own or the wall's behind him, never one between them (the touch stopped at it, the made frames threw it about);
+    // off: the same, dot for dot the game's cuts; his colour as without it
+    int between[2] = {}, his_dots[2] = {}, colour_off = 0;
+    for (int on = 0; on < 2; on++) {
+        Picture alone, with, z;
+        if (!look_draw(body, static_cast<float>(on), alone, text) || !look_draw(body, static_cast<float>(on), with, text, &z)) {
+            text = "the fade's depth: " + text;
+            return false;
+        }
+        colour_off += differ(alone, with, 2);
+        for (size_t i = 0; i < z.rgba.size(); i += 4) {
+            const double d = 1.0 - (z.rgba[i] / 255.0 + z.rgba[i + 1] / 255.0 / 255.0 + z.rgba[i + 2] / 255.0 / 65025.0);
+            const bool his = std::fabs(d - 0.5) < 1e-4, wall = std::fabs(d - kLookWall) < 1e-4;
+            his_dots[on] += his;
+            between[on] += !his && !wall;
+        }
+    }
+    // (b3) a cut-out on his fading body: a dot keeps the samples both leave it (the fewer of the two, never the last one's)
+    int both_off = 0;
+    {
+        const std::string edge = " highp float e = 64.0 * (v_uv.y - 0.5) + 0.31 * 64.0 * (v_uv.x - 0.5);\n"
+                                 " lowp vec4 diff = vec4(1.0, 1.0, 1.0, clamp(0.5 + 0.2 * e, 0.0, 1.0));\n\tif (diff.a < 0.5) discard;\n";
+        const std::string head = "uniform mediump vec4 CharDiffuseColor;\nvarying highp vec2 v_uv;\nvoid main() {\n";
+        Picture one, two, together;
+        if (!look_draw(head + edge + " gl_FragColor = vec4(1.0); }\n", 1, one, text) || !look_draw(body, 1, two, text) ||
+            !look_draw(inject_fragment(head + edge + " gl_FragColor = CharDiffuseColor; }\n"), 1, together, text)) {
+            text = "a cut-out on his fading body: " + text;
+            return false;
+        }
+        for (size_t i = 0; i < together.rgba.size(); i += 4) both_off += std::abs(together.rgba[i] - std::min(one.rgba[i], two.rgba[i])) > 2;
+    }
+    // (c) each eye's own EyePos, both layers in one draw
+    int eye_off = -1;
+    {
+        const auto fb_multiview = reinterpret_cast<void(GL_APIENTRYP)(GLenum, GLenum, GLuint, GLint, GLint, GLsizei)>(
+            eglGetProcAddress("glFramebufferTextureMultiviewOVR"));
+        const std::string vs = "#define HIGHP highp\nattribute vec3 position; varying vec3 v_c; uniform mat4 ViewProjection;\n"
+                               "uniform HIGHP vec3 EyePos;\nuniform HIGHP vec3 EyePosOs;\n"
+                               "void main() { v_c = EyePos + 0.0 * EyePosOs; gl_Position = ViewProjection * vec4(position, 1.0); }\n";
+        TwinText v = multiview_twin(inject(vs), true);
+        const TwinText f = multiview_twin("precision highp float; varying vec3 v_c; void main() { gl_FragColor = vec4(v_c, 1.0); }\n", false);
+#ifdef TVR_TWIN_LOOK
+        if (const std::string s = eye_place_twin(v.text); !s.empty()) v.text = s;
+#endif
+        std::string why = v.why + f.why;
+        const GLuint p = fb_multiview != nullptr ? look_program(v.text, f.text, why) : 0;
+        if (p == 0) {
+            text = "the reflections' twin: " + why;
+            return false;
+        }
+        GLuint arr = 0, fb = 0, one = 0, vbo = 0;
+        ::glGenTextures(1, &arr);
+        ::glBindTexture(GL_TEXTURE_2D_ARRAY, arr);
+        ::glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_RGBA8, 8, 8, 2);
+        ::glGenFramebuffers(1, &fb);
+        ::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb);
+        fb_multiview(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, arr, 0, 0, 2);
+        for (const GLenum c : {GL_BLEND, GL_SCISSOR_TEST, GL_CULL_FACE, GL_STENCIL_TEST, GL_DEPTH_TEST}) ::glDisable(c);
+        ::glViewport(0, 0, 8, 8);
+        ::glClear(GL_COLOR_BUFFER_BIT);
+        ::glUseProgram(p);
+        const Mat4 id = Mat4::identity();
+        const Mat4 both[2] = {id, id};
+        const float eyes[6] = {-0.2f, 0.1f, 0.0f, 0.2f, 0.0f, 0.3f};
+        ::glUniformMatrix4fv(::glGetUniformLocation(p, "ViewProjection"), 1, GL_FALSE, id.m);
+        ::glUniformMatrix4fv(::glGetUniformLocation(p, "vr_eye_corr_mv"), 2, GL_FALSE, both[0].m);
+        ::glUniform3f(::glGetUniformLocation(p, "EyePos"), 0.4f, 0.5f, 0.6f);
+        ::glUniform3fv(::glGetUniformLocation(p, "vr_eye_off"), 2, eyes);
+        const float quad[12] = {-1, -1, 0, 1, -1, 0, -1, 1, 0, 1, 1, 0};
+        ::glGenBuffers(1, &vbo);
+        ::glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        ::glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
+        const GLuint at = static_cast<GLuint>(::glGetAttribLocation(p, "position"));
+        ::glEnableVertexAttribArray(at);
+        ::glVertexAttribPointer(at, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
+        ::glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        ::glDisableVertexAttribArray(at);
+        ::glBindBuffer(GL_ARRAY_BUFFER, 0);
+        ::glGenFramebuffers(1, &one);
+        eye_off = 0;
+        for (int e = 0; e < 2; e++) {
+            ::glBindFramebuffer(GL_FRAMEBUFFER, one);
+            ::glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, arr, 0, e);
+            const Picture q = read(one, 8, 8);
+            const float want[3] = {0.4f + eyes[3 * e], 0.5f + eyes[3 * e + 1], 0.6f + eyes[3 * e + 2]};
+            for (int i = 0; i < 3; i++) {
+                eye_off = std::max(eye_off, std::abs(q.rgba[4 * 36 + static_cast<size_t>(i)] - static_cast<int>(std::lround(255 * want[i]))));
+            }
+        }
+        ::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        ::glDeleteFramebuffers(1, &fb);
+        ::glDeleteFramebuffers(1, &one);
+        ::glDeleteTextures(1, &arr);
+        ::glDeleteBuffers(1, &vbo);
+        ::glDeleteProgram(p);
+    }
+    char t[640];
+    std::snprintf(t, sizeof t, "rms off the ideal: a cut-out's edge %.3f (off: %.3f), his body's fade %.3f (off: %.3f); off: %d dots not "
+                  "whole; %d dots with another alpha or off the edge; each eye's reflections %d levels off its own place; the fade's depth "
+                  "as a second colour: %d of %d dots neither his nor the wall's (off: %d), %d his (off: %d), %d dots of another colour; a cut-out "
+                  "on his fading body: %d dots wrong",
+                  off[0][1], off[0][0], off[1][1], off[1][0], changed, alpha_off, eye_off, between[1], kLook * kLook, between[0], his_dots[1],
+                  his_dots[0], colour_off, both_off);
+    text = t;
+    return off[0][1] < 0.12 && off[0][0] > 0.2 && off[1][1] < 0.14 && off[1][0] > 0.35 && changed == 0 && alpha_off == 0 &&
+           eye_off >= 0 && eye_off <= 1 && between[0] == 0 && between[1] == 0 && his_dots[1] > 50 && his_dots[0] > 1000 && colour_off == 0 && both_off == 0;
+}
+
 // A picture drawn through the camera first (a mirror's), worn by the scene: each eye's own.
 struct MvMirror : Case {
     GLuint mirror = 0, mirror_fb = 0;
@@ -4333,6 +4890,46 @@ struct MvMirror : Case {
         g.gl.glBindTexture(GL_TEXTURE_2D, mirror);
         for (int i = 12; i < 24; i++) g.draw_batch(cells(i, 1, i));
         g.gl.glBindTexture(GL_TEXTURE_2D, g.white);
+        g.end_scene();
+    }
+};
+// 1.0.1 (the review, session 88) the same, its colours and places changed right before the draw that cannot be made at once (kept from
+// the driver till then, option lean_gl), by the array and by the elements in turn, on the program and off another
+struct MvMirrorChanged : MvMirror {
+    MvMirrorChanged() { frames = 12; }
+    void frame(Game& g) override {
+        g.gl.glBindFramebuffer(GL_FRAMEBUFFER, mirror_fb);
+        g.gl.glViewport(0, 0, g.w, g.h);
+        g.gl.glDisable(GL_DEPTH_TEST);
+        g.gl.glClearColor(0.2f, 0.2f, 0.4f, 1);
+        g.gl.glClear(GL_COLOR_BUFFER_BIT);
+        g.use(g.scene);
+        g.camera_matrix(g.scene);
+        g.gl.glActiveTexture(GL_TEXTURE0);
+        g.gl.glBindTexture(GL_TEXTURE_2D, g.white);
+        g.arrays();
+        for (int i = 0; i < 12; i++) g.draw_batch(cells(i * 2, 1, i + g.frame));
+        g.begin_scene();
+        const auto change = [&](int i) {
+            g.gl.glUniform4f(g.scene.tint, 0.4f + 0.05f * static_cast<float>(i % 12), 1.0f - 0.04f * static_cast<float>(i % 9), 0.5f, 1);
+            g.matrix(g.scene.world, move(0.02f * static_cast<float>(i % 7), 0.1f, 0));
+        };
+        for (int i = 0; i < 12; i++) change(i + g.frame), g.draw_batch(cells(i, 1, i));
+        change(20 + g.frame);
+        g.gl.glBindTexture(GL_TEXTURE_2D, mirror);
+        if (g.frame % 2 == 0) {
+            g.fill(cells(12, 1, 5));
+            g.gl.glBindBuffer(GL_ARRAY_BUFFER, 0);
+            g.layout(g.batch.data());
+            g.gl.glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+            g.reuse_memory();
+        } else {
+            g.draw_batch(cells(12, 1, 5));
+        }
+        for (int i = 13; i < 24; i++) g.draw_batch(cells(i, 1, i));
+        g.gl.glBindTexture(GL_TEXTURE_2D, g.white);
+        g.gl.glUniform4f(g.scene.tint, 1, 1, 1, 1);
+        g.matrix(g.scene.world, Mat4::identity());
         g.end_scene();
     }
 };
@@ -4507,6 +5104,232 @@ struct MvChipOnce : MvChipScene {
         g.end_scene();
     }
 };
+
+// 1.0.1 (the review, session 88; option lean_gl): what the layer remembers of the driver's state (the program in use, the
+// second colour's mask, uniforms not sent yet) against all that changes it: programs by turns, uniforms in part, masks and
+// blending, passes elsewhere with the same program in the middle of the scene, draws between the frames. Every pass elsewhere
+// is shown at the frame's end. The same numbers in each run.
+struct MvMixed : MvChipOnce {
+    GLuint aux = 0, aux_fb = 0;
+    Prog bent;
+    Mat4 last_vp = Mat4::identity();
+    bool elsewhere;  // (its scene in renderbuffers alone, so that it goes on at once after a pass elsewhere; else on the chip)
+    explicit MvMixed(bool away) : MvChipOnce(48), elsewhere(away) {}
+    void init(Game& g) override {
+        MvChipOnce::init(g);
+        aux = g.empty_texture(g.w, g.h);
+        aux_fb = g.framebuffer(aux, 0);
+        g.gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        g.gl.glBindTexture(GL_TEXTURE_2D, g.white);
+        bent = g.program(Game::scene_vs(), Game::head() + "uniform sampler2D Tex; uniform vec4 Tint; uniform vec4 Extra[4];\n"
+                         "void main() { gl_FragColor = v_col * Tint.bgra * texture2D(Tex, v_uv) + Extra[1] - Extra[2]; }\n");
+        g.start_values(bent);
+    }
+    // (the scene's program as the frame left it, nothing set: what was kept from the driver must be there)
+    void between(Game& g) override {
+        if (g.layer) set_scene_msaa(!elsewhere);
+        g.gl.glBindFramebuffer(GL_FRAMEBUFFER, aux_fb);
+        g.gl.glViewport(0, 0, g.w, g.h);
+        g.gl.glDisable(GL_DEPTH_TEST);
+        g.gl.glClearColor(0, 0, 0, 1);
+        g.gl.glClear(GL_COLOR_BUFFER_BIT);
+        if (g.frame < 2) return g.gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        const Prog& p = g.frame % 2 == 0 ? g.scene : bent;
+        g.use(p);
+        if (!g.layer) g.matrix(p.vp, last_vp);  // (no eye's matrix outside a frame)
+        g.arrays();
+        if (g.frame % 4 < 2) {
+            g.draw_batch(cells(g.frame % 20, 3, 4, -6.0f));
+        } else {
+            g.fill(cells(g.frame % 20, 1, 7, -6.0f));
+            g.gl.glBindBuffer(GL_ARRAY_BUFFER, 0);
+            g.layout(g.batch.data());
+            g.gl.glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+            g.reuse_memory();
+        }
+        if (!g.layer) g.matrix(p.vp, g.corr * last_vp);
+        g.gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+    void uniforms(Game& g, const Prog& p, Rng& r) {
+        if (r.one_in(2)) g.gl.glUniform4f(p.tint, 0.5f + 0.5f * r.unit(), r.unit(), 0.5f + 0.5f * r.unit(), 1);
+        if (r.one_in(2)) {
+            const float v[8] = {0.2f * r.unit(), 0, 0, 0, 0, 0.2f * r.unit(), 0, 0};
+            const int at = r.below(3);
+            g.gl.glUniform4fv(p.extra >= 0 ? p.extra + at : -1, 1 + r.below(2), v);
+        }
+        if (r.one_in(3)) g.matrix(p.world, move(r.between(-0.5f, 0.5f), r.between(-0.5f, 0.5f), 0));
+    }
+    void draw(Game& g, Rng& r) {
+        const auto v = cells(r.below(24), 1, r.below(12), r.between(-6.5f, -4.5f));
+        if (r.one_in(3)) {
+            g.fill(v);
+            g.gl.glBindBuffer(GL_ARRAY_BUFFER, 0);
+            g.layout(g.batch.data());
+            g.gl.glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+            g.reuse_memory();
+        } else {
+            g.draw_batch(v);
+        }
+    }
+    void frame(Game& g) override {
+        Rng r(static_cast<std::uint32_t>(4200 + g.frame));
+        last_vp = g.view_projection();
+        const Prog* const progs[3] = {&g.scene, &bent, &g.shade};
+        g.gl.glBindFramebuffer(GL_FRAMEBUFFER, half_fb);  // (the passes elsewhere of this frame: shown at its end)
+        g.gl.glViewport(0, 0, g.w, g.h);
+        g.gl.glClearColor(0, 0, 0, 1);
+        g.gl.glClear(GL_COLOR_BUFFER_BIT);
+        scene_part(g, true, 0, 10, -5.5f, -5.8f, g.white);
+        for (const Prog* p : progs) g.use(*p), g.camera_matrix(*p);
+        const Prog* now = progs[2];
+        for (int i = 0; i < 70; i++) {
+            const int what = r.below(12);
+            if (what < 5) {
+                now = progs[r.below(3)];
+                g.use(*now);
+                uniforms(g, *now, r);
+                draw(g, r);
+            } else if (what < 7) {
+                uniforms(g, *now, r);
+                draw(g, r);
+            } else if (what == 7) {
+                r.one_in(2) ? g.gl.glEnable(GL_BLEND) : g.gl.glDisable(GL_BLEND);
+                if (r.one_in(2)) g.gl.glBlendFunc(GL_ONE, r.one_in(2) ? GL_ONE : GL_ZERO);
+                draw(g, r);
+            } else if (what == 8) {
+                g.gl.glDepthMask(r.one_in(3) ? GL_FALSE : GL_TRUE);
+                draw(g, r);
+            } else if (what == 9) {
+                g.gl.glColorMask(GL_TRUE, r.one_in(2) ? GL_FALSE : GL_TRUE, GL_TRUE, GL_TRUE);
+                draw(g, r);
+            } else if (what == 10 && elsewhere) {  // with the program in use, or its uniforms changed first, or another's
+                g.gl.glBindFramebuffer(GL_FRAMEBUFFER, half_fb);
+                g.gl.glDisable(GL_DEPTH_TEST);
+                if (r.one_in(3)) now = progs[r.below(3)], g.use(*now);
+                if (r.one_in(2)) uniforms(g, *now, r);
+                draw(g, r);
+                if (r.one_in(2)) uniforms(g, *now, r);
+                g.gl.glBindFramebuffer(GL_FRAMEBUFFER, ms_fb);
+                g.gl.glEnable(GL_DEPTH_TEST);
+                draw(g, r);
+            } else if (what == 11 && r.one_in(3)) {  // the depth cleared again, whole or in part, and drawn on
+                if (r.one_in(2)) g.gl.glEnable(GL_SCISSOR_TEST), g.gl.glScissor(g.w / 4, 0, g.w / 2, g.h);
+                g.gl.glClear(GL_DEPTH_BUFFER_BIT);
+                g.gl.glDisable(GL_SCISSOR_TEST);
+                draw(g, r);
+            } else {  // (the program named again, then another and back without a draw)
+                g.use(*progs[r.below(3)]);
+                g.use(*now);
+                uniforms(g, *now, r);
+                draw(g, r);
+            }
+        }
+        g.gl.glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        g.gl.glDepthMask(GL_TRUE);
+        g.gl.glDisable(GL_BLEND);
+        resolve(g);
+        g.gl.glBindFramebuffer(GL_FRAMEBUFFER, g.scene_fb);
+        g.gl.glViewport(0, 0, g.w / 4, g.h / 4);
+        g.full_screen(half, 1, 1, 1);
+        g.gl.glViewport(g.w - g.w / 4, 0, g.w / 4, g.h / 4);
+        g.full_screen(aux, 1, 1, 1);
+        g.gl.glViewport(0, 0, g.w, g.h);
+        g.gl.glEnable(GL_DEPTH_TEST);
+        g.end_scene();
+    }
+};
+
+#ifdef TVR_TWIN_LOOK
+// The layer end to end: a cut-out's program with EyePos in the anti-aliased scene; a driver that leaves the mask out (this
+// PC's one sample a dot) is seen by the proof and the cuts stay the game's; taken as proven, the twin's switch goes on, and
+// off with the option, live; each eye's place reaches the twin with the frame's matrices.
+struct LookScene : MvChipOnce {
+    Prog cut;
+    GLint u_eye = -1;
+    static inline std::string s_said;
+    static inline int s_seen = 0;
+    Prog body;  // (his, its fade of nothing here: the review, session 88: on the Quest's way its digits are written its own way)
+    bool quest, plain;  // (plain: layers of one sample a dot: never cut by samples, whatever the driver can)
+    explicit LookScene(bool on_quest, bool one = false) : MvChipOnce(12), quest(on_quest), plain(one) {}
+    void init(Game& g) override {
+        MvChipOnce::init(g);
+        if (quest) body = g.program(NearFade::vs(true), NearFade::fs(true, true));
+        if (plain && g.layer) g_fov.scene = g.scene_fb;
+        cut = g.program(Game::head() + "#define HIGHP highp\nattribute vec3 position; attribute vec2 texcoord; attribute vec4 color;\n"
+                        "uniform mat4 ViewProjection; uniform mat4 World;\nuniform HIGHP vec3 EyePos;\n"
+                        "void main() { highp vec4 w = World * vec4(position, 1.0); v_uv = texcoord; v_col = color + 0.0 * vec4(EyePos, 0.0);"
+                        " gl_Position = ViewProjection * w; }\n",
+                        Game::head() + "void main() { vec4 diff = v_col; diff.a = v_uv.x + 0.5;\n if (diff.a < 0.5) discard;\n"
+                        " gl_FragColor = v_col; }\n");
+        if (g.layer) s_said.clear(), s_seen = s_digits[0] = s_digits[1] = 0;
+    }
+    void between(Game& g) override {
+        if (!g.layer) return;
+        g_mv.cuts_want = !(g.frame >= 9);  // (the option off from the 9th frame)
+        if (g.frame == 5) g_mv.cuts_proof[0] = g_mv.cuts_proof[1] = 1;
+        if (g.frame == 8) g_mv.cuts_proof[0] = g_mv.cuts_proof[1] = -1;  // (no longer cut by samples with the option still on: at once)
+        const float place[6] = {0.1f * static_cast<float>(g.frame), 2, 3, 4, 5, 6};
+        set_eye_places(place);
+    }
+    void frame(Game& g) override {
+        if (plain) g.begin_scene();
+        else scene_part(g, true, 0, 16, -5.0f, -5.2f, g.white);
+        g.use(cut);
+        g.camera_matrix(cut);
+        g.arrays();
+        g.draw_batch(cells(3, 1, 9, -4.0f));
+        if (g.layer) look(g);
+        if (quest) {
+            digits(g, 1);
+            g.use(body);
+            g.camera_matrix(body);
+            g.gl.glUniform4f(g.gl.glGetUniformLocation(body.name, "CharDiffuseColor"), 1, 1, 1, 1);
+            g.draw_batch(cells(5, 1, 3, -3.5f));
+            digits(g, g.frame >= 5 && g.frame < 8 ? 2 : 1);
+            g.use(cut);
+            g.draw_batch(cells(6, 1, 9, -3.0f));
+            digits(g, 1);
+        }
+        if (!plain) resolve(g);
+        g.end_scene();
+    }
+    // (1: the depth's digits as they are, 2: only where the dot is whole)
+    void digits(Game& g, int want) {
+        if (!g.layer || g_mv.phase != 1 || g_mv.packed == 0 || g.frame < 3) return;
+        GLboolean m[4] = {};
+        ::glGetBooleani_v(GL_COLOR_WRITEMASK, 1, m);
+        const int now = !m[0] ? 0 : ::glIsEnabledi(GL_BLEND, 1) != GL_FALSE ? 2 : 1;
+        s_digits[now == want]++;
+        if (now != want && s_said.empty()) s_said = "frame " + std::to_string(g.frame) + ": the digits written " + std::to_string(now) + ", not " + std::to_string(want);
+    }
+    static inline int s_digits[2] = {};
+    void look(Game& g) {
+        const Program* p = program_for(cut.name, false);
+        if (p == nullptr || p->twin_state != 1 || g.frame < 3) return;
+        char t[200] = "";
+        float smooth = -1, off[3] = {};
+        if (g.frame >= 9) {  // (the review, session 88: off: its twin's text is 1.0.0's own, each eye's place still in it)
+            if (p->twin_smooth_cut >= 0 || p->twin_cuts || p->twin_eye_off < 0) {
+                std::snprintf(t, sizeof t, "frame %d: the option off: the twin still has the cuts in it (%d), or no eyes' places (%d)", g.frame,
+                              p->twin_smooth_cut, p->twin_eye_off);
+            }
+        } else if (p->twin_smooth_cut < 0 || p->twin_eye_off < 0) {
+            std::snprintf(t, sizeof t, "frame %d: the twin has no switch (%d) or no eyes' places (%d)", g.frame, p->twin_smooth_cut,
+                          p->twin_eye_off);
+        } else {
+            ::glGetUniformfv(p->twin, p->twin_smooth_cut, &smooth);
+            ::glGetUniformfv(p->twin, p->twin_eye_off, off);
+            const float want = g.frame >= 5 && g.frame < 8 && !plain ? 1.0f : 0.0f;
+            if (plain != (g_mv.way == kMvPlain)) std::snprintf(t, sizeof t, "frame %d: drawn in way %d, %d samples", g.frame, g_mv.way, static_cast<int>(g_mv.shape.samples));
+            if (smooth != want || std::fabs(off[0] - 0.1f * static_cast<float>(g.frame)) > 1e-4f || off[1] != 2) {
+                std::snprintf(t, sizeof t, "frame %d: the switch %.0f, not %.0f; the left eye at %.2f %.0f", g.frame, smooth, want, off[0], off[1]);
+            }
+        }
+        if (t[0] != 0 && s_said.empty()) s_said = t;
+        s_seen++;
+    }
+};
+#endif
 
 // 0.6.11 (p68: the packed way's frames begun without a whole clear): the anti-aliased scene left as the frame before left
 // it (not cleared at all, or its depth alone) two frames in three; every third frame cleared whole and drawn into again
@@ -4846,6 +5669,7 @@ struct MvCheck {
     int settled = 0;           // the first frame that must be right (a driver's fault seen in play takes a few)
     int allowed = kAllowed;    // dots (0.6.8's way has four samples where the truth has one: its edges)
     bool unchecked = false;    // (0.6.10 rev67) its depth cannot be checked in play: the layer must say so (else must not)
+    bool quest = false;        // 1.0.1: the Quest's chip by its name: the way that holds there first, none tried before it
 };
 
 long g_mv_client[2] = {};  // 0.6.10 (feel64): the layer's run's replay copies of client arrays made, and left out
@@ -4862,11 +5686,18 @@ bool mv_check(const MvCheck& m, std::string& text) {
     g_mv_flat_first = m.flat_first;
     g_shim_depth = m.depth;
     g_mv_shim_exact = m.exact;
+    g_mv.keeps_no_depth = m.quest ? 1 : 0;
     g_mv_known = true;
     g_before_frame = &mv_before_frame;
     g_client_copies = g_client_skipped = 0;
     const bool ran = run_layer(e, m.make(), corr, mine, error);
     const bool unknown = g_mv.mark_unknown;  // (0.6.10 rev67: its depth said not checkable in play)
+    const int tried_first = std::abs(g_mv.probed[kMvChip]) + std::abs(g_mv.probed[kMvChipMs]) + std::abs(g_mv.probed[kMvExact]);
+    g_mv.keeps_no_depth = 0;
+    if (ran && m.quest && tried_first != 0) {  // 1.0.1
+        text = "another way was tried before the one that holds on the Quest's chip";
+        return false;
+    }
     g_mv_client[0] = g_client_copies, g_mv_client[1] = g_client_skipped;
     g_before_frame = nullptr;
     g_mv_toggle.clear();
@@ -5419,15 +6250,241 @@ bool objects_check(bool at_once, std::string& error, std::string& told) {
     told = t;
     return checked >= 2;
 }
+
+// 1.0.1 (item 19, gl/obj_writes.h): draws from the game's pools, written piece by piece every frame, kept for SpaceWarp's
+// own motion by the bytes each reads. Each frame, before its draws, the game writes piece 2 of a pool's vertices and of
+// its indices (glBufferSubData) and a piece of a skinned pool; then draws: A (piece 0: kept; 1.0.0 left it out), B (piece
+// 2, written this frame: not), C (piece 1, written right after its draw on every 3rd frame: not that frame, nor the next;
+// kept the frame after), D (a buffer given whole each frame: not), E (a buffer mapped each frame: not), a person skinned
+// from a pool whose other piece is written each frame and whose indices were given by a map at the start (read back once:
+// kept); after its draws another write into piece 2 (A still kept: its own bytes untouched).
+struct PoolSeen : Case {
+    struct SkinVtx {
+        float p[3];
+        std::uint8_t s[4], w[4];
+    };
+    GLuint pool_vb = 0, pool_ib = 0, whole_vb = 0, map_vb = 0, skin_vb = 0, skin_ib = 0, scene_prog = 0, ib6 = 0;
+    Prog skin;
+    GLint skin_bones = -1, skin_mask = -1, at_slot = -1, at_weight = -1;
+    std::vector<ObjFrame> seen;
+    std::vector<std::vector<ObjDraw>> draws;
+    PoolSeen() { frames = 8; }
+    static Mat4 world(int f) { return move(0.05f * static_cast<float>(f), 0.02f, -0.4f); }
+    static constexpr size_t kPiece1 = 24 * sizeof(Vtx), kPiece2 = 32 * sizeof(Vtx);  // pool_vb's pieces (bytes)
+    // the layer's counts, taken each frame (its 900 frames' line zeroes them: `resets` such frames in the run, whose
+    // counts are gone)
+    long kept = 0, sub = 0, map = 0, whole = 0, unknown = 0, reads = 0;
+    int resets = 0;
+    void keep() {
+#ifdef TVR_OBJ_BYTES
+        kept += g_obj_kept_part, sub += g_obj_left_sub, map += g_obj_left_map, whole += g_obj_left_all;
+        unknown += g_obj_left_unknown, reads += g_obj_idx_reads;
+        g_obj_kept_part = g_obj_left_sub = g_obj_left_map = g_obj_left_all = g_obj_left_unknown = g_obj_idx_reads = 0;
+        if (g_frame % 900 == 1) resets++;
+#endif
+        const ObjFrame o = object_frame();
+        seen.push_back(o);
+        draws.emplace_back(o.draws, o.draws + (o.valid ? o.count : 0));
+    }
+    void init(Game& g) override {
+        scene_prog = g.scene.name;
+        std::vector<Vtx> v = cells(0, 6, 1);
+        const std::vector<Vtx> v1 = cells(6, 2, 2), v2 = cells(8, 2, 3);
+        v.insert(v.end(), v1.begin(), v1.end());
+        v.insert(v.end(), v2.begin(), v2.end());
+        pool_vb = g.vertices(v);
+        std::vector<std::uint16_t> idx = quad_indices(6);
+        const auto i1 = quad_indices(2, 6), i2 = quad_indices(2, 8);
+        idx.insert(idx.end(), i1.begin(), i1.end());
+        idx.insert(idx.end(), i2.begin(), i2.end());
+        pool_ib = g.buffer(GL_ELEMENT_ARRAY_BUFFER, idx.data(), idx.size() * 2);
+        const auto q = quad_indices(2);
+        ib6 = g.buffer(GL_ELEMENT_ARRAY_BUFFER, q.data(), q.size() * 2);
+        whole_vb = g.vertices(cells(10, 2, 4));
+        map_vb = g.vertices(cells(12, 2, 5));
+        skin = g.program(Game::head() + "attribute vec3 position; attribute vec4 SkinIndices; attribute vec4 SkinWeights;\n"
+                                        "uniform mat4 ViewProjection; uniform mat4 BoneMatrices[54]; uniform vec4 WeightMask;\n"
+                                        "void main() { vec4 w = SkinWeights * WeightMask; vec3 p = vec3(0.0);\n"
+                                        "  for (int i = 0; i < 4; i++) p += w[i] * (BoneMatrices[int(SkinIndices[i])] * vec4(position, 1.0)).xyz;\n"
+                                        "  gl_Position = ViewProjection * vec4(p, 1.0); v_uv = vec2(0.0); v_col = vec4(1.0); }\n",
+                         Game::head() + "uniform vec4 Tint;\nvoid main() { gl_FragColor = v_col * Tint; }\n");
+        skin_bones = g.gl.glGetUniformLocation(skin.name, "BoneMatrices");
+        skin_mask = g.gl.glGetUniformLocation(skin.name, "WeightMask");
+        at_slot = ::glGetAttribLocation(skin.name, "SkinIndices");
+        at_weight = ::glGetAttribLocation(skin.name, "SkinWeights");
+        const SkinVtx sv[8] = {{{-0.1f, -0.1f, 0}, {0, 1, 0, 0}, {128, 127, 0, 0}}, {{0.1f, -0.1f, 0}, {1, 0, 0, 0}, {255, 0, 0, 0}},
+                               {{0.1f, 0.1f, 0}, {2, 0, 0, 0}, {255, 0, 0, 0}},     {{-0.1f, 0.1f, 0}, {53, 0, 0, 0}, {255, 0, 0, 0}},
+                               {{-0.2f, -0.2f, 0}, {3, 0, 0, 0}, {255, 0, 0, 0}},   {{0.2f, -0.2f, 0}, {3, 0, 0, 0}, {255, 0, 0, 0}},
+                               {{0.2f, 0.2f, 0}, {3, 0, 0, 0}, {255, 0, 0, 0}},     {{-0.2f, 0.2f, 0}, {3, 0, 0, 0}, {255, 0, 0, 0}}};
+        skin_vb = g.buffer(GL_ARRAY_BUFFER, sv, sizeof sv);
+        // its indices: the buffer made empty, filled by a map (what it holds unknown to the layer: read back once)
+        const std::uint16_t si[6] = {0, 1, 2, 0, 2, 3};
+        skin_ib = g.buffer(GL_ELEMENT_ARRAY_BUFFER, nullptr, sizeof si);
+        if (void* p = g.gl.glMapBufferOES(GL_ELEMENT_ARRAY_BUFFER, kWriteOnly)) std::memcpy(p, si, sizeof si);
+        g.gl.glUnmapBufferOES(GL_ELEMENT_ARRAY_BUFFER);
+    }
+    void between(Game& g) override {
+        if (g.frame > 0) keep();
+    }
+    void piece2(Game& g, int f) {  // the game's pool: piece 2 of its vertices and indices written
+        g.gl.glBindBuffer(GL_ARRAY_BUFFER, pool_vb);
+        const std::vector<Vtx> v2 = cells(8, 2, 3 + f % 4);
+        g.gl.glBufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(kPiece2), static_cast<GLsizeiptr>(v2.size() * sizeof(Vtx)), v2.data());
+        g.gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, pool_ib);
+        const auto i2 = quad_indices(2, 8);
+        g.gl.glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 96, static_cast<GLsizeiptr>(i2.size() * 2), i2.data());
+    }
+    void frame(Game& g) override {
+        g.begin_scene();
+        piece2(g, g.frame);
+        const auto pool = [&](size_t first_byte, int count, const Mat4& w) {
+            g.gl.glBindBuffer(GL_ARRAY_BUFFER, pool_vb);
+            g.gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, pool_ib);
+            g.layout(nullptr);
+            g.matrix(g.scene.world, w);
+            g.triangles(count, first_byte);
+        };
+        pool(0, 36, world(g.frame));                     // A: piece 0, kept
+        pool(96, 12, move(0.1f, 0.3f, -0.5f));           // B: piece 2, written this frame: not
+        pool(72, 12, move(-0.1f, -0.3f, -0.5f));         // C: piece 1
+        if (g.frame % 3 == 0) {                          // ... written right after its draw on every 3rd frame
+            const std::vector<Vtx> v1 = cells(6, 2, 2 + g.frame % 5);
+            g.gl.glBindBuffer(GL_ARRAY_BUFFER, pool_vb);
+            g.gl.glBufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(kPiece1), static_cast<GLsizeiptr>(v1.size() * sizeof(Vtx)), v1.data());
+        }
+        g.gl.glBindBuffer(GL_ARRAY_BUFFER, whole_vb);    // D: given whole each frame: not
+        g.rewrite(cells(10, 2, 4 + g.frame % 3));
+        g.gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib6);
+        g.layout(nullptr);
+        g.matrix(g.scene.world, move(-0.2f, 0, -0.3f));
+        g.triangles(12);
+        g.gl.glBindBuffer(GL_ARRAY_BUFFER, map_vb);      // E: mapped each frame: not
+        if (auto* p = static_cast<Vtx*>(g.gl.glMapBufferOES(GL_ARRAY_BUFFER, kWriteOnly))) {
+            const std::vector<Vtx> v = cells(12, 2, 5 + g.frame % 3);
+            std::memcpy(p, v.data(), v.size() * sizeof(Vtx));
+        }
+        g.gl.glUnmapBufferOES(GL_ARRAY_BUFFER);
+        g.layout(nullptr);
+        g.matrix(g.scene.world, move(0.2f, 0, -0.3f));
+        g.triangles(12);
+        // the person: its pool's other piece (vertices 4..7) written each frame, then drawn from vertices 0..3
+        g.use(skin);
+        g.camera_matrix(skin);
+        g.gl.glUniform4f(skin.tint, 1, 1, 1, 1);
+        g.gl.glUniform4f(skin_mask, 1.0f, 1.0f, 1.0f, 1.0f);
+        float pal[54 * 16];
+        ObjectsSeen::palette(g.frame, pal);
+        g.gl.glUniformMatrix4fv(skin_bones, 54, GL_FALSE, pal);
+        g.gl.glBindBuffer(GL_ARRAY_BUFFER, skin_vb);
+        const SkinVtx other[4] = {{{-0.2f - 0.01f * static_cast<float>(g.frame), -0.2f, 0}, {3, 0, 0, 0}, {255, 0, 0, 0}},
+                                  {{0.2f, -0.2f, 0}, {3, 0, 0, 0}, {255, 0, 0, 0}},
+                                  {{0.2f, 0.2f, 0}, {3, 0, 0, 0}, {255, 0, 0, 0}},
+                                  {{-0.2f, 0.2f, 0}, {3, 0, 0, 0}, {255, 0, 0, 0}}};
+        g.gl.glBufferSubData(GL_ARRAY_BUFFER, 4 * sizeof(SkinVtx), sizeof other, other);
+        g.gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, skin_ib);
+        g.gl.glEnableVertexAttribArray(static_cast<GLuint>(at_slot));
+        g.gl.glEnableVertexAttribArray(static_cast<GLuint>(at_weight));
+        g.gl.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(SkinVtx), at_byte(0));
+        g.gl.glVertexAttribPointer(static_cast<GLuint>(at_slot), 4, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(SkinVtx), at_byte(12));
+        g.gl.glVertexAttribPointer(static_cast<GLuint>(at_weight), 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(SkinVtx), at_byte(16));
+        g.gl.glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, at_byte(0));
+        g.gl.glDisableVertexAttribArray(static_cast<GLuint>(at_slot));
+        g.gl.glDisableVertexAttribArray(static_cast<GLuint>(at_weight));
+        g.use(g.scene);
+        piece2(g, g.frame + 1);  // after the draws: piece 2 again (A's own bytes untouched)
+        g.end_scene();
+    }
+};
+
+bool pool_check(bool at_once, std::string& error, std::string& told) {
+    struct Borrow : Case {
+        PoolSeen* s;
+        explicit Borrow(PoolSeen* p) : s(p) { frames = p->frames; }
+        void init(Game& g) override { s->init(g); }
+        void between(Game& g) override { s->between(g); }
+        void frame(Game& g) override { s->frame(g); }
+    };
+    auto run = std::make_unique<PoolSeen>();
+    PoolSeen& s = *run;
+    const Entry e{"objects_pool", nullptr, false, nullptr, kAllowed};
+    const Mat4 corr[2] = {eye_matrix(0), eye_matrix(1)};
+#ifdef TVR_OBJ_BYTES
+    g_obj_kept_part = g_obj_left_sub = g_obj_left_map = g_obj_left_all = g_obj_left_unknown = g_obj_idx_reads = 0;
+#endif
+    set_warp_objects(true);
+    const bool mv = g_mv_on;
+    g_mv_on = g_mv_known = at_once;
+    Shots shots;
+    const bool ok = run_layer(e, std::make_unique<Borrow>(&s), corr, shots, error);
+    g_mv_on = mv;
+    g_mv_known = false;
+    s.keep();
+    set_warp_objects(false);
+    if (!ok) {
+        if (error.empty()) error = "the frames did not run";
+        return false;
+    }
+    char t[400];
+    int checked = 0;
+    for (size_t f = 3; f < s.seen.size(); f++) {
+        const ObjFrame& o = s.seen[f];
+        const std::vector<ObjDraw>& d = s.draws[f];
+        const bool c_kept = f % 3 == 2;
+        const size_t want = c_kept ? 3 : 2;
+        if (!o.valid || d.size() != want) {
+            std::snprintf(t, sizeof t, "frame %zu: %s, %zu draws kept (want %zu: the pool's piece 0%s and the person; "
+                          "1.0.0 kept none of them: their buffers written this frame in other pieces)", f,
+                          o.valid ? "valid" : "not valid", d.size(), want, c_kept ? ", piece 1" : "");
+            return error = t, false;
+        }
+        const ObjDraw& a = d[0];
+        const Mat4 w = PoolSeen::world(static_cast<int>(f));
+        if (a.skinned || a.program != s.scene_prog || a.count != 36 || a.index_offset != 0 || a.index_buffer != s.pool_ib ||
+            a.pos.buffer != s.pool_vb || std::memcmp(a.world, w.m, sizeof w.m) != 0) {
+            std::snprintf(t, sizeof t, "frame %zu: the first kept is not the pool's piece 0 as drawn (count %d at %llu)", f,
+                          a.count, static_cast<unsigned long long>(a.index_offset));
+            return error = t, false;
+        }
+        if (c_kept && (d[1].count != 12 || d[1].index_offset != 72 || d[1].pos.buffer != s.pool_vb)) {
+            return error = "piece 1 (unwritten for two frames) not kept as drawn", false;
+        }
+        const ObjDraw& p = d.back();
+        if (!p.skinned || p.pos.buffer != s.skin_vb || p.index_buffer != s.skin_ib || p.count != 6 || p.bones != 54) {
+            std::snprintf(t, sizeof t, "frame %zu: the person from the skinned pool not kept as drawn", f);
+            return error = t, false;
+        }
+        if (o.written < 3) {
+            std::snprintf(t, sizeof t, "frame %zu: %d counted as written (piece 2, the whole buffer, the mapped one: 3 at least)", f,
+                          o.written);
+            return error = t, false;
+        }
+        checked++;
+    }
+#ifdef TVR_OBJ_BYTES
+    const long n = checked - s.resets;  // (frames whose counts the layer's 900 frames' line zeroed: not counted)
+    if (s.kept < n * 2 || s.sub < n || s.map < n || s.whole < n || s.unknown != 0 || s.reads > 1 ||
+        (s.resets == 0 && s.reads != 1)) {
+        std::snprintf(t, sizeof t, "the counts: kept %ld, by sub-data %ld, by a map %ld, whole %ld, unknown %ld, read back %ld "
+                      "(%d frames zeroed by the layer's line)", s.kept, s.sub, s.map, s.whole, s.unknown, s.reads, s.resets);
+        return error = t, false;
+    }
+#endif
+    std::snprintf(t, sizeof t, "%d frames: from pools written piece by piece the draws whose own bytes are untouched kept "
+                  "(piece 0, the person; piece 1 two frames after its write), the written piece, a whole and a mapped "
+                  "buffer left out; the indices given by a map read back once", checked);
+    told = t;
+    return checked >= 4;
+}
 #endif
 
 int test_main(int argc, char** argv) {
-    bool d3d11 = false, list = false;
+    bool d3d11 = false, list = false, early = false;
     int seeds = 12;
     std::vector<std::string> only;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         if (a == "--list") list = true;
+        else if (a == "--early") early = true, only.push_back("(only the early draws)");  // (a part of the whole: tools/test_gl_stereo.py)
         else if (a == "--say") g_say = true;
         else if (a == "--no-multiview") g_mv_on = false;  // (0.6.9: every case in 0.6.8's two passes)
         else if (a == "--gl" && i + 1 < argc) d3d11 = std::string(argv[++i]) == "d3d11";
@@ -5575,6 +6632,21 @@ int test_main(int argc, char** argv) {
             std::fflush(stdout);
         }
     }
+    // 1.0.1 (item 59 B): the smooth cuts and each eye's own reflections (gl/twin_look.h)
+    {
+        bool wanted = only.empty();
+        for (const std::string& o : only) wanted = wanted || std::string("twin_look_edges_fade_reflections").find(o) != std::string::npos;
+        if (wanted && list) std::printf("twin_look_edges_fade_reflections\n");
+        if (wanted && !list) {
+            run++;
+            std::string text;
+            Run r;
+            const bool ok = r.open() && twin_look_check(text) && veil_check(text) && comic_check(text);
+            if (!ok) bad++;
+            std::printf("%s  twin_look_edges_fade_reflections (%s)\n", ok ? "ok  " : "FAIL", text.c_str());
+            std::fflush(stdout);
+        }
+    }
     // 0.6.9 (multiview R2, option multiview): the layer's scene drawn once for both eyes, each eye's picture the one drawn
     // alone; its fallbacks (0.6.8's two passes) and the option live; broken on purpose, the check must fail
     {
@@ -5603,8 +6675,24 @@ int test_main(int argc, char** argv) {
              "its own picture drawn into through another framebuffer, then the scene again: handed back, then on in two passes"},
             {"multiview_mirror", mirror, "", 0, false, "sssss", "reads a picture drawn for each eye", false,
              "the scene wears a picture each eye drew for itself: the draws from there in two passes"},
+            {"multiview_mirror_changed_before_it", [] { return std::make_unique<MvMirrorChanged>(); }, "", 0, false, "ssssssssssss",
+             "reads a picture drawn for each eye", false, "the same, its uniforms changed right before that draw: what was kept is sent first"},
             {"multiview_on_the_chip", chip_ds, "", 0, false, "ssss", "", true,
              "the chip's way end to end (one sample here): the game's resolve blit, its copies and passes from each eye's layer"},
+#ifdef TVR_TWIN_LOOK
+            {"multiview_smooth_cuts_and_eye_places", [] { return std::make_unique<LookScene>(false); }, "", 0, false, "s1", "", true,
+             "1.0.1 the proof sees a driver without the mask; the option live; each eye's place in the twin"},
+            {"multiview_smooth_cuts_never_with_one_sample", [] { return std::make_unique<LookScene>(false, true); }, "", 0, false, "s1", "two layers", false,
+             "the same with layers of one sample a dot: the game's own cuts, whatever the driver can"},
+            {"multiview_smooth_cuts_quest_his_fades_digits", [] { return std::make_unique<LookScene>(true); }, "", 0, false, "s1", "second colour",
+             true, "the same on the Quest's way: his body's digits only where its fade leaves a dot whole", false, kDepthLost, false, 0,
+             16 * 16 + kAllowed, false, true},
+#endif
+            {"multiview_mixed_programs_and_passes", [] { return std::make_unique<MvMixed>(true); }, "", 0, false, "s11111111111", "", true,
+             "1.0.1 programs, uniforms, masks and passes elsewhere by turns: what the layer keeps from the driver is there when needed"},
+            {"multiview_mixed_quest_the_depth_copied", [] { return std::make_unique<MvMixed>(false); }, "", 0, false, "s11111111111",
+             "second colour", true, "the same on the Quest's way: the depth's digits under every mask and blending", false, kDepthLost,
+             false, 0, 16 * 16 + kAllowed, false, true},
             {"multiview_on_the_chip_depth24", chip_d, "", 0, false, "ssss", "", true, "the same, a depth without stencil"},
             {"multiview_the_depth_copied", cleared, "", 0, false, "s11111111111", "two layers", false,
              "the layer's depth copies for the hands' touch and the motion, from each eye's own layer"},
@@ -5619,6 +6707,9 @@ int test_main(int argc, char** argv) {
             {"multiview_chip_depth_lost_no_exact_the_depth_copied", once_30, "", 0, false, "s11111111", "second colour", true,
              "no depth read out of the chip, no multisampled arrays: its depth carried as a second colour", false, kDepthLost,
              false, 0, 16 * 16 + kAllowed},
+            {"multiview_quest_chip_way_first_the_depth_copied", once_30, "", 0, false, "s11111111", "second colour", true,
+             "1.0.1 the Quest's chip: the way that holds there first, no other tried", false, kDepthLost, false, 0,
+             16 * 16 + kAllowed, false, true},
             {"multiview_chip_depth_lost_no_exact_reentered", chip_d, "", 0, false, "ssss", "second colour", true,
              "the same, the scene drawn into again after its resolve: the rest of each frame on each layer's own depth", false,
              kDepthLost, false},
@@ -5693,7 +6784,17 @@ int test_main(int argc, char** argv) {
             }
             run++;
             std::string text;
-            const bool ok = offered ? mv_check(m, text) : true;
+            bool ok = offered ? mv_check(m, text) : true;
+#ifdef TVR_TWIN_LOOK
+            if (ok && offered && std::string(m.name).rfind("multiview_smooth_cuts", 0) == 0) {  // 1.0.1
+                const bool quest = std::string(m.name).find("quest") != std::string::npos;
+                ok = LookScene::s_said.empty() && LookScene::s_seen >= 8 && (!quest || LookScene::s_digits[1] >= 20);
+                text += "; " + (LookScene::s_said.empty() ? std::to_string(LookScene::s_seen) + " frames' twins right" : LookScene::s_said);
+                if (quest) text += ", " + std::to_string(LookScene::s_digits[1]) + " draws' digits written as they should be";
+                g_mv.cuts_want = true;
+                set_eye_places(nullptr);
+            }
+#endif
             if (!ok) bad++;
             std::printf("%s  %s (%s%s%s)\n", ok ? "ok  " : "FAIL", m.name, m.what, offered ? ": " : "", offered ? text.c_str() : ": "
                         "skipped, no GL_OVR_multiview2 on this GL");
@@ -5819,6 +6920,24 @@ int test_main(int argc, char** argv) {
             run++;
             std::string error, told;
             if (objects_check(at_once, error, told)) {
+                std::printf("ok    %s (%s)\n", name.c_str(), told.c_str());
+            } else {
+                bad++;
+                std::printf("FAIL  %s: %s\n", name.c_str(), error.c_str());
+            }
+            std::fflush(stdout);
+        }
+    }
+    // 1.0.1 (item 19): draws from pools written piece by piece kept by the bytes they read (in two passes, at once)
+    for (const bool at_once : {false, true}) {
+        const std::string name = at_once ? "multiview_pool_draws_kept_by_their_bytes" : "pool_draws_kept_by_their_bytes";
+        bool wanted = only.empty();
+        for (const std::string& o : only) wanted = wanted || name.find(o) != std::string::npos;
+        if (wanted && list) std::printf("%s\n", name.c_str());
+        if (wanted && !list) {
+            run++;
+            std::string error, told;
+            if (pool_check(at_once, error, told)) {
                 std::printf("ok    %s (%s)\n", name.c_str(), told.c_str());
             } else {
                 bad++;
@@ -5965,7 +7084,7 @@ int test_main(int argc, char** argv) {
         }
     }
 #ifndef TVR_NO_EARLY
-    if (only.empty()) {
+    if (only.empty() || early) {
         // the plan another every frame, the game's camera made as planned: the port's way, the plan always, last frame's
         const int now = early_off(0, false, false), plan = early_off(1, false, false), before = early_off(2, false, false);
         run++;
@@ -6007,6 +7126,8 @@ int test_main(int argc, char** argv) {
                 "begun at once and ended in two passes, %ld in two passes; %ld draws drawn once for both eyes, %ld in two "
                 "passes; the last run: %s\n", g_mv_seen[0], g_mv_seen[1], g_mv_seen[2], g_mv_seen[3], g_mv_seen[4],
                 g_mv_last.c_str());
+    std::printf("gl_stereo_test: 1.0.1 the small draws asked for in every one of those frames (the white triangle's list): %ld "
+                "frames, %ld draws read, %ld small ones found\n", g_small_asked, g_small_read, g_small_found);
     return bad == 0 && run > 0 ? 0 : 1;
 }
 

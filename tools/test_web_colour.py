@@ -30,17 +30,22 @@ def wiring():
     bad = []
     cpp = (ROOT / "src/native/vr/tasm2vr.cpp").read_text(encoding="utf8")
     for want in ('#include "vr/web_colour.h"', "WebColourHold g_web_colour;", "ov.silk_rgb = guest::silk_rgb();",
-                 "ov.silk_rgb = g_web_colour.step(guest::silk_known(), ov.silk_rgb, g_settings.data_folder, &ev);",
-                 "vr: 0.6.11 the suit's web colour: the last run's (#%06x) until the game tells this run's at its first web"):
+                 "vr: 0.6.11 the suit's web colour: the last run's (#%06x) until the game tells this run's at its first web",
+                 "worn.ok = guest::worn_suit_web(&worn.id, &worn.rgb);",
+                 "ov.silk_rgb = g_web_colour.step(guest::silk_known(), ov.silk_rgb, g_settings.data_folder, &ev, &worn);"):
         if want not in cpp:
             bad.append("tasm2vr.cpp: not there: " + want)
-    i, j = cpp.find("ov.silk_rgb = g_web_colour.step("), cpp.find("web_strands(ov.web, webs_drawn, now);")
+    i, j = cpp.find("ov.silk_rgb = g_web_colour.step("), cpp.find("web_strands(ov.web, webs_drawn, now, cable_out ? &cable_world : nullptr);")
     if i < 0 or j < 0 or i > j:
         bad.append("tasm2vr.cpp: the held colour not set before the webs are made")
     guest = (ROOT / "src/native/game/guest.cpp").read_text(encoding="utf8")
-    for want in ("bool silk_known() { return silk_seen.load(); }", "silk_seen.store(true);"):
+    for want in ("bool silk_known() { return silk_seen.load(); }", "silk_seen.store(true);",
+                 "bool worn_suit_web(std::uint32_t* id, unsigned* rgb) {", "for (const auto& m : kSuitWebs)",
+                 "__system_property_get(\"debug.asm2.suitwebs\", v)"):
         if want not in guest:
             bad.append("game/guest.cpp: not there: " + want)
+    if "bool worn_suit_web(std::uint32_t* id, unsigned* rgb);" not in (ROOT / "src/native/game/guest.h").read_text(encoding="utf8"):
+        bad.append("game/guest.h: no worn_suit_web")
     if "bool silk_known();" not in (ROOT / "src/native/game/guest.h").read_text(encoding="utf8"):
         bad.append("game/guest.h: no silk_known")
     for b in bad:
